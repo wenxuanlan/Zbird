@@ -1,0 +1,461 @@
+"""竹鸟2.0 任务系统：她手上没干完的活。
+
+对齐 db.py 的 tasks / task_steps 表，字段沿用 1.0 的语义（1.0 是 JSON 数组，2.0 进 SQLite）：
+    目标 goal / 下一步 next_step / where / 谁 / 开了 created_ms / 动了 updated_ms
+    状态 status（在干｜干完了｜算了）/ 自己接着干 self_continue / 续了几次 resumes / 步数 steps
+
+「卡住」不是状态，是由「搁了多久 + 续了几次」算出来的（1.0 的经验：状态越多越容易自欺）。
+
+镜像到 data/mirror/tasks.jsonl，格式与 1.0 的 tasks.json 元素一致（中文键），
+这样老脚本、老面板还能读。
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any, Sequence
+
+from .config import get_config
+from .mirror_projection import projected
+from .db import _write_scope
+from .db import mirror, one, rows, run, scalar, today_key, tx
+from .textutil import now_ms, ts_text, truncate
+
+OPEN = "在干"
+DONE = "干完了"
+GIVE_UP = "算了"
+SKIP = "跳过"
+
+STATUSES = (OPEN, DONE, GIVE_UP, SKIP)
+
+# 允许迁移（不新增状态）：
+# finish: OPEN/GIVE_UP/SKIP -> DONE；DONE -> DONE 可补写结果，不重复计数。
+# give_up: OPEN/SKIP -> GIVE_UP；GIVE_UP -> GIVE_UP 可补写原因；DONE 不得降级。
+# sweep: 仅仍为 OPEN 且 updated_ms 未变的过期候选 -> GIVE_UP。
+
+
+def _new_tid() -> str:
+    return f"t{uuid.uuid4().hex}"
+
+
+# --------------------------------------------------------------------------
+# 开 / 看
+# --------------------------------------------------------------------------
+
+
+@projected
+def create(
+    goal: str,
+    *,
+    next_step: str = "",
+    where_key: str = "",
+    who: str = "",
+    self_continue: bool = False,
+    priority: int = 0,
+    engine: str = "self",
+    allow_over: bool = False,
+    _batch=None,
+) -> dict[str, Any]:
+    """开一个活；任务数量不设业务上限。"""
+
+    with _write_scope(_batch) as conn:
+        tid = _new_tid()
+        ts = now_ms()
+        conn.execute(
+            "INSERT INTO tasks(tid, goal, next_step, where_key, who, created_ms, updated_ms, status, "
+            "self_continue, resumes, steps, priority, engine) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                tid, goal, next_step, where_key, who,
+                ts, ts, OPEN, 1 if self_continue else 0, 0, 0, int(priority), engine,
+            ),
+        )
+    _mirror_task(tid, _batch)
+    return {"ok": True, "tid": tid, "目标": goal, "状态": OPEN, "下一步": next_step}
+
+
+@projected
+def delegate(goal: str, jid: str, *, tid: str = "", where_key: str = "", who: str = "", _batch=None) -> dict[str, Any]:
+    """登记或复用当前委托人的任务；后台分身结束后仍由主代理核验目标。"""
+    if tid:
+        task = _batch.execute("SELECT * FROM tasks WHERE tid=?", (tid,)).fetchone()
+        if not task or task["where_key"] != where_key or task["who"] != who or task["status"] != OPEN:
+            return {"ok": False, "为什么": "任务不存在、已结束或不属于当前委托人/会话"}
+        if str(task["engine"]).startswith("subagent:"):
+            job = _batch.execute("SELECT status FROM jobs WHERE jid=?", (task["engine"].split(":", 1)[1],)).fetchone()
+            if job is None or job["status"] == OPEN:
+                return {"ok": False, "为什么": "任务已有分身执行或回执未确认，勿重复委派"}
+    else:
+        created = create(goal, where_key=where_key, who=who, self_continue=False, _batch=_batch)
+        if not created.get("ok"):
+            return created
+        tid = created["tid"]
+    ts = now_ms()
+    _batch.execute(
+        "INSERT INTO jobs (jid, ts_ms, updated_ms, task, where_key, status, engine, rounds) VALUES (?,?,?,?,?,?,?,0)",
+        (jid, ts, ts, truncate(goal, 200), where_key, OPEN, "subagent"),
+    )
+    _batch.execute("UPDATE tasks SET engine=?, self_continue=0 WHERE tid=?", (f"subagent:{jid}", tid))
+    advance(tid, next_step=f"等待后台分身 {jid} 的回执，再核验原始目标", _batch=_batch)
+    return {"ok": True, "tid": tid}
+
+
+@projected
+def close_delegate(jid: str, status: str, result: str, rounds: int, seconds: float, *, _batch=None) -> None:
+    linked = _batch.execute("SELECT tid FROM tasks WHERE engine=? AND status=?", (f"subagent:{jid}", OPEN)).fetchone()
+    if linked:
+        advance(linked["tid"], next_step="核验分身结论与原始目标；执行类需求等待授权能力" if status == DONE else "分身未完成，核实原因后再决定是否委派",
+                note=f"分身 {jid} {status}：{truncate(result, 600)}", _batch=_batch)
+    _batch.execute(
+        "UPDATE jobs SET status=?, result=?, rounds=?, seconds=?, updated_ms=? WHERE jid=?",
+        (status, truncate(result, 2000), rounds, seconds, now_ms(), jid),
+    )
+
+
+def get(tid: str) -> dict[str, Any] | None:
+    t = one("SELECT * FROM tasks WHERE tid=?", (tid,))
+    if t:
+        t["步骤"] = steps_of(tid)
+    return t
+
+
+def require_owned(tid: str, context=None) -> dict[str, Any]:
+    from . import execution, work_runs
+    context = context or execution.current()
+    task = get(tid)
+    if context is None or not task or task["who"] != context.actor:
+        raise PermissionError("任务不存在或不属于当前执行身份")
+    run = work_runs.get(context.id)
+    if run and run.get("tid") != tid:
+        raise PermissionError("当前工作回合不能改动其他任务")
+    return task
+
+
+def open_tasks() -> list[dict[str, Any]]:
+    return rows("SELECT * FROM tasks WHERE status=? ORDER BY priority DESC, updated_ms DESC", (OPEN,))
+
+
+def listing(*, status: str = "", limit: int = 50) -> list[dict[str, Any]]:
+    if status:
+        out = rows("SELECT * FROM tasks WHERE status=? ORDER BY updated_ms DESC LIMIT ?", (status, int(limit)))
+    else:
+        out = rows("SELECT * FROM tasks ORDER BY updated_ms DESC LIMIT ?", (int(limit),))
+    for t in out:
+        t["步骤数"] = int(scalar("SELECT COUNT(*) FROM task_steps WHERE tid=?", (t["tid"],), default=0) or 0)
+    return out
+
+
+def steps_of(tid: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    return rows("SELECT * FROM task_steps WHERE tid=? ORDER BY n ASC LIMIT ?", (tid, int(limit)))
+
+
+def recent_steps(tid: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    """最近 N 步，仍按执行顺序展示；不改变 steps_of 的旧语义。"""
+    latest = rows(
+        "SELECT * FROM task_steps WHERE tid=? ORDER BY n DESC, id DESC LIMIT ?",
+        (tid, max(0, int(limit))),
+    )
+    return list(reversed(latest))
+
+
+def all_steps(tid: str) -> list[dict[str, Any]]:
+    """分页读完步骤，保留导出所需的列表与字段格式，不设总条数上限。"""
+    out: list[dict[str, Any]] = []
+    page_size = 500
+    while True:
+        page = rows(
+            "SELECT * FROM task_steps WHERE tid=? ORDER BY n ASC, id ASC LIMIT ? OFFSET ?",
+            (tid, page_size, len(out)),
+        )
+        out.extend(page)
+        if len(page) < page_size:
+            return out
+
+
+def open_count() -> int:
+    return int(scalar("SELECT COUNT(*) FROM tasks WHERE status=?", (OPEN,), default=0) or 0)
+
+
+def can_open() -> tuple[bool, str]:
+    return True, ""
+
+
+# --------------------------------------------------------------------------
+# 走一步 / 收尾
+# --------------------------------------------------------------------------
+
+
+@projected
+def add_step(tid: str, tool: str, args: Any = "", result: str = "", *, ok: bool = True, _batch=None) -> int:
+    """框架自动记一步（不是模型自己调的）。"""
+
+    with _write_scope(_batch) as conn:
+        if not conn.execute("SELECT id FROM tasks WHERE tid=?", (tid,)).fetchone():
+            return 0
+        n = int(conn.execute("SELECT COALESCE(MAX(n),0) FROM task_steps WHERE tid=?", (tid,)).fetchone()[0] or 0) + 1
+        ts = now_ms()
+        if not isinstance(args, str):
+            try:
+                args = json.dumps(args, ensure_ascii=False)
+            except (TypeError, ValueError):
+                args = str(args)
+        conn.execute(
+            "INSERT INTO task_steps(tid, n, tool, args, result, ts, ts_ms, ok) VALUES(?,?,?,?,?,?,?,?)",
+            (tid, n, tool, truncate(args, 800, ""), truncate(result, 800, ""), ts_text(ts), ts, 1 if ok else 0),
+        )
+        conn.execute(
+            "UPDATE tasks SET steps=?, updated_ms=? WHERE tid=?",
+            (n, ts, tid),
+        )
+    _mirror_task(tid, _batch)
+    return n
+
+
+@projected
+def advance(tid: str, *, next_step: str = "", note: str = "", who: str = "", _batch=None) -> dict[str, Any]:
+    """往前走一步：更新「下一步」，刷新「动了」时间。"""
+
+    if not _batch.execute("SELECT id FROM tasks WHERE tid=?", (tid,)).fetchone():
+        return {"ok": False, "为什么": "没有这个活"}
+    from . import task_scene
+    scene = task_scene.load(tid, _batch)
+    scene["checkpoint"]["next_step"] = next_step or scene["checkpoint"]["next_step"]
+    if note:
+        scene["checkpoint"]["note"] = note
+    scene["verification"] = dict(status="unknown", evidence="进度已更新，需重新核验", updated_ms=now_ms())
+    task_scene.save(tid, scene, _batch)
+    ts = now_ms()
+    if next_step:
+        _batch.execute("UPDATE tasks SET next_step=?, updated_ms=? WHERE tid=?", (next_step, ts, tid))
+    else:
+        _batch.execute("UPDATE tasks SET updated_ms=? WHERE tid=?", (ts, tid))
+    if note:
+        add_step(tid, "note", "", note, _batch=_batch)
+    _mirror_task(tid, _batch)
+    return {"ok": True, "tid": tid, "下一步": next_step}
+
+
+@projected
+def finish(tid: str, result: str = "", *, _verified: bool = False, _batch=None) -> dict[str, Any]:
+    with _write_scope(_batch) as conn:
+        task = conn.execute("SELECT status FROM tasks WHERE tid=?", (tid,)).fetchone()
+        if not task:
+            return {"ok": False, "为什么": "没有这个活"}
+        if task["status"] not in STATUSES:
+            return {"ok": False, "为什么": f"这个活状态是「{task['status']}」，不能完成"}
+        from . import task_scene
+        scene = task_scene.load(tid, conn)
+        if _verified:
+            from . import work_runs
+            active = task_scene.latest_run(tid)
+            if task["status"] != OPEN or active and active["status"] not in ("queued", "running"):
+                return {"ok": False, "为什么": "任务已停止、等待或结束，不能完成"}
+            verification = scene["verification"]
+            if not isinstance(result, str) or not result.strip() or verification["status"] != "verified" or not verification["evidence"].strip():
+                return {"ok": False, "为什么": "完成须有非空结果和最新 verified 证据，请先调用 verify_task"}
+        else:
+            scene["verification"] = dict(status="unknown", evidence="人工完成，未核验", updated_ms=now_ms())
+            task_scene.save(tid, scene, conn)
+        ts = now_ms()
+        stored = truncate(result, 800, "")
+        changed = conn.execute(
+            "UPDATE tasks SET status=?, result=?, updated_ms=?, done_ms=? WHERE tid=? AND status<>?",
+            (DONE, stored, ts, ts, tid, DONE),
+        ).rowcount
+        if changed:
+            d = today_key()
+            conn.execute("INSERT INTO stats_daily(date) VALUES(?) ON CONFLICT(date) DO NOTHING", (d,))
+            conn.execute("UPDATE stats_daily SET tasks_done=tasks_done+1 WHERE date=?", (d,))
+        else:
+            # 已完成仍允许覆盖结果和时间，但不重复计数。
+            conn.execute(
+                "UPDATE tasks SET result=?, updated_ms=?, done_ms=? WHERE tid=? AND status=?",
+                (stored, ts, ts, tid, DONE),
+            )
+    _mirror_task(tid, _batch)
+    return {"ok": True, "tid": tid, "状态": DONE, "结果": result}
+
+
+@projected
+def give_up(tid: str, reason: str = "", *, _batch=None) -> dict[str, Any]:
+    with _write_scope(_batch) as conn:
+        task = conn.execute("SELECT status FROM tasks WHERE tid=?", (tid,)).fetchone()
+        if not task:
+            return {"ok": False, "为什么": "没有这个活"}
+        if task["status"] not in (OPEN, GIVE_UP, SKIP):
+            return {"ok": False, "为什么": f"这个活状态是「{task['status']}」，不能算了"}
+        ts = now_ms()
+        conn.execute(
+            "UPDATE tasks SET status=?, fail_reason=?, updated_ms=?, done_ms=? WHERE tid=? AND status=?",
+            (GIVE_UP, truncate(reason, 500, ""), ts, ts, tid, task["status"]),
+        )
+    _mirror_task(tid, _batch)
+    return {"ok": True, "tid": tid, "状态": GIVE_UP, "为什么算了": reason}
+
+
+@projected
+def set_self_continue(tid: str, flag: bool = True, *, _batch=None) -> None:
+    _batch.execute("UPDATE tasks SET self_continue=? WHERE tid=?", (1 if flag else 0, tid))
+    _mirror_task(tid, _batch)
+
+
+@projected
+def bump_resume(tid: str, *, _batch=None) -> int:
+    """被署理自动推了一轮。"""
+
+    with _write_scope(_batch) as conn:
+        row = conn.execute("SELECT resumes FROM tasks WHERE tid=?", (tid,)).fetchone()
+        n = int((row[0] if row else 0) or 0) + 1
+        conn.execute("UPDATE tasks SET resumes=?, updated_ms=? WHERE tid=?", (n, now_ms(), tid))
+    _mirror_task(tid, _batch)
+    return n
+
+
+# --------------------------------------------------------------------------
+# 谁该被推一把
+# --------------------------------------------------------------------------
+
+
+def stalled(*, min_idle_min: int = 20, max_resumes: int = 3, limit: int = 5) -> list[dict[str, Any]]:
+    """该接着干的活：自己接着干 && 续的次数没满 && 搁得够久。"""
+
+    cutoff = now_ms() - max(1, min_idle_min) * 60_000
+    out = rows(
+        "SELECT * FROM tasks WHERE status=? AND self_continue=1 AND resumes<? AND updated_ms<=? "
+        "ORDER BY priority DESC, updated_ms ASC LIMIT ?",
+        (OPEN, int(max_resumes), cutoff, int(limit)),
+    )
+    for t in out:
+        t["搁了分钟"] = int((now_ms() - int(t["updated_ms"])) / 60_000)
+    return out
+
+
+def aging(*, days: int = 7, limit: int = 20) -> list[dict[str, Any]]:
+    """挂太久的活（要她给个交代，别一直吊着）。"""
+
+    cutoff = now_ms() - max(1, days) * 86_400_000
+    return rows(
+        "SELECT * FROM tasks WHERE status=? AND updated_ms<=? ORDER BY updated_ms ASC LIMIT ?",
+        (OPEN, cutoff, int(limit)),
+    )
+
+
+@projected
+def sweep(days: int = 30, *, _batch=None) -> dict[str, int]:
+    """把挂了很久又没动静的活标成「算了」，别让它烂在账上。"""
+
+    stuck = aging(days=days, limit=200)
+    closed = 0
+    for t in stuck:
+        from . import task_scene
+        if task_scene.latest_run(t["tid"]):
+            continue  # Managed tasks remain until explicit completion/cancellation.
+        with _write_scope(_batch) as conn:
+            changed = conn.execute(
+                "UPDATE tasks SET status=?, fail_reason=?, done_ms=? "
+                "WHERE tid=? AND status=? AND updated_ms=?",
+                (GIVE_UP, f"挂了 {days} 天没动静，自己收了", now_ms(), t["tid"], OPEN, t["updated_ms"]),
+            ).rowcount
+        if changed:
+            closed += changed
+            _mirror_task(str(t["tid"]), _batch)
+    return {"收了": closed, "清理": 0}
+
+
+# --------------------------------------------------------------------------
+# 汇报 / 镜像
+# --------------------------------------------------------------------------
+
+
+def brief(tid: str) -> str:
+    """给模型看的活情简报。"""
+
+    t = get(tid)
+    if not t:
+        return "没有这个活。"
+    lines = [
+        f"活：{t['goal']}",
+        f"状态：{t['status']}",
+        f"下一步：{t['next_step'] or '（没写）'}",
+        f"谁让干的：{t['who'] or '自己'}  开了：{ts_text(int(t['created_ms']))}  动了：{ts_text(int(t['updated_ms']))}",
+    ]
+    if t.get("resumes"):
+        lines.append(f"自己接了 {t['resumes']} 次")
+    st = recent_steps(tid, limit=8)
+    if st:
+        lines.append("走过这几步：")
+        for s in st[-8:]:
+            flag = "" if s["ok"] else "（失败）"
+            lines.append(f"  {s['n']}. {s['tool']}{flag} → {truncate(str(s['result']), 80)}")
+    if t["status"] == DONE:
+        lines.append(f"结果：{t['result']}")
+    if t["status"] == GIVE_UP:
+        lines.append(f"为什么算了：{t['fail_reason']}")
+    return "\n".join(lines)
+
+
+def open_block(*, limit: int = 5) -> str:
+    """手头没干完的活，拼成一段（塞进提示词）。"""
+
+    ts = open_tasks()[:limit]
+    if not ts:
+        return ""
+    lines = []
+    for t in ts:
+        idle = int((now_ms() - int(t["updated_ms"])) / 60_000)
+        lines.append(f"- [{t['tid']}] {t['goal']}｜下一步：{t['next_step'] or '（没写）'}｜搁了 {idle} 分钟")
+    return "\n".join(lines)
+
+
+def stats() -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    for r in rows("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status"):
+        counts[str(r["status"])] = int(r["n"])
+    done = counts.get(DONE, 0)
+    total = sum(counts.values())
+    return {
+        "总数": total,
+        "各状态": counts,
+        "完成率": f"{done / total:.0%}" if total else "—",
+        "手头": open_count(),
+        "步数合计": int(scalar("SELECT COUNT(*) FROM task_steps", default=0) or 0),
+    }
+
+
+def _mirror_task(tid: str, conn) -> None:
+    """按 1.0 的中文键格式镜像一条（老脚本还能读）。"""
+
+    t = conn.execute("SELECT * FROM tasks WHERE tid=?", (tid,)).fetchone()
+    if not t:
+        return
+    steps = conn.execute("SELECT * FROM task_steps WHERE tid=? ORDER BY n,id", (tid,)).fetchall()
+    conn.enqueue("tasks", {
+        "id": t["tid"],
+        "目标": t["goal"],
+        "下一步": t["next_step"],
+        "where": t["where_key"],
+        "谁": t["who"],
+        "开了": ts_text(int(t["created_ms"])),
+        "动了": t["updated_ms"],
+        "动了时刻": ts_text(int(t["updated_ms"])),
+        "状态": t["status"],
+        "自己接着干": bool(t["self_continue"]),
+        "续了几次": t["resumes"],
+        "步数": t["steps"],
+        "步骤": [
+            {"第几步": s["n"], "工具": s["tool"], "参数": s["args"], "结果": s["result"], "时间": s["ts"]}
+            for s in steps
+        ],
+        "结果": t["result"],
+        "为什么算了": t["fail_reason"],
+    })
+
+
+def export_all() -> list[dict[str, Any]]:
+    """全量导出（界面/备份用）。"""
+
+    out = []
+    for t in rows("SELECT * FROM tasks ORDER BY created_ms DESC"):
+        t["步骤"] = all_steps(str(t["tid"]))
+        out.append(t)
+    return out

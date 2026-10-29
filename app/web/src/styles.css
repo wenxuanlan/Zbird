@@ -1,0 +1,217 @@
+@import 'tailwindcss';
+
+/* 同一套语义 token 服务十九页；纸本与竹墨分别调色，不反色。 */
+@theme {
+  --color-ink: #e8dcc4;
+  --color-ink-2: #f0e5cf;
+  --color-ink-3: #dfd2b7;
+  --color-line: #c8baa0;
+  --color-line-2: #939e86;
+  --color-leaf: #285d40;
+  --color-leaf-2: #477052;
+  --color-body: #273c30;
+  --color-mute: #555e4d;
+  --color-bad: #a13f2b;
+  --color-warn: #806017;
+  --font-sans: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-mono: 'Cascadia Mono', 'Consolas', monospace;
+}
+:root {
+  color-scheme: light;
+  --gold: #927033;
+  --gold-soft: #d8c9a4;
+  --font-book: 'Noto Serif CJK SC', 'Source Han Serif SC', 'Songti SC', 'SimSun', Georgia, serif;
+  --paper-shadow: 0 2px 8px #273c3006;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-ink: #101d18;
+  --color-ink-2: #192b22;
+  --color-ink-3: #24392d;
+  --color-line: #3b5140;
+  --color-line-2: #6e8167;
+  --color-leaf: #b3d59b;
+  --color-leaf-2: #86b279;
+  --color-body: #e4e9d8;
+  --color-mute: #b0bca5;
+  --color-bad: #f0ab90;
+  --color-warn: #e2c37c;
+  --gold: #ceb375;
+  --gold-soft: #675d3d;
+  --paper-shadow: 0 2px 8px #00000015;
+}
+/* 尚未执行入口模块时按系统偏好铺底；保存偏好在 App 模块求值时同步覆盖。 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) { color-scheme: dark; --color-ink: #101d18; --color-body: #e4e9d8; }
+}
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-ink);
+  color: var(--color-body);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+* { scrollbar-width: thin; scrollbar-color: var(--color-line-2) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: var(--color-line-2); }
+::selection { background: var(--color-leaf); color: var(--color-ink-2); }
+:focus-visible { outline: 2px solid var(--color-leaf) !important; outline-offset: 3px; }
+.skip-link { position: fixed; left: 16px; top: -100px; z-index: 100; padding: 10px 16px; background: var(--color-ink-2); }
+.skip-link:focus { top: 12px; }
+
+[hidden] { display: none !important; }
+.botanical-shell { min-height: 100%; background-image: repeating-linear-gradient(0deg, transparent, transparent 5px, color-mix(in srgb, var(--gold) 2%, transparent) 6px); }
+.collection-header, .workbench { max-width: 1440px; margin: auto; padding: 0 48px; }
+.collection-masthead { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 32px 0 26px; }
+.archive-brand { display: flex; align-items: center; gap: 20px; text-decoration: none; }
+.archive-brand b { display: block; font: 32px/1.5 var(--font-book); letter-spacing: .12em; color: var(--color-leaf); }
+.archive-brand i, .collection-imprint { color: var(--color-mute); font: italic 12px/1.8 Georgia, var(--font-book); letter-spacing: .1em; }
+.brand-mark { width: 46px; height: 68px; flex-shrink: 0; background: var(--color-leaf); mask: url('/bamboo-study.svg') center / cover no-repeat; }
+.specimen-label, .page-kicker { display: block; font-size: 10px; letter-spacing: .16em; color: var(--color-mute); }
+.chapter-navigation { display: grid; grid-template-columns: repeat(5, 1fr); border-block: 1px solid var(--gold-soft); }
+.chapter-navigation > a { display: flex; gap: 14px; padding: 16px 20px; text-decoration: none; border-right: 1px solid var(--gold-soft); transition: background-color 700ms, color 700ms; font: 17px var(--font-book); }
+.chapter-navigation > a:first-child { border-left: 1px solid var(--gold-soft); }
+.chapter-navigation i { display: block; font: italic 11px/1.8 Georgia, serif; color: var(--color-mute); }
+.chapter-navigation a:hover, .chapter-navigation a[aria-current] { background: var(--color-ink-3); color: var(--color-leaf); }
+.nav-number { font: 10px/2 var(--font-mono); color: var(--gold); }
+.nav-toggle { display: none; }
+.workbench-bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--color-line); }
+.status-strip, .action-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.status-strip > .specimen-label { margin-right: 8px; }
+.workbench-bar .specimen-tag { border-color: transparent; padding: 0; }
+.workbench-bar .specimen-tag::before { content: '·'; margin-right: 5px; }
+.workbench { min-width: 0; }
+.section-index { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 18px; padding: 20px 0; }
+.section-index > .specimen-label { margin-right: 12px; }
+.nav-entry { display: flex; align-items: center; gap: 8px; padding: 5px 0; color: var(--color-mute); border-bottom: 1px solid transparent; text-decoration: none; transition: color 700ms, border-color 700ms; }
+.nav-entry:hover, .nav-entry[aria-current='page'] { color: var(--color-leaf); border-color: var(--gold); }
+.workspace { min-width: 0; padding: 14px 0 64px; }
+.page-frontispiece { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 36px; }
+h1 { font: 36px/1.5 var(--font-book); letter-spacing: .08em; margin: 6px 0 0; }
+.folio-stamp { flex-shrink: 0; color: var(--gold); font-family: var(--font-book); text-align: right; letter-spacing: .15em; }
+.folio-stamp span { display: block; font: 9px/2 var(--font-mono); letter-spacing: .14em; }
+.collection-footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding: 24px 0; border-top: 1px solid var(--gold-soft); color: var(--color-mute); font-size: 11px; }
+.collection-footer i { font-family: Georgia, serif; }
+.bamboo { height: 1px; background: var(--gold-soft); position: relative; }
+.bamboo::before, .bamboo::after { content: ''; position: absolute; top: -2px; width: 1px; height: 5px; background: var(--gold); }
+.bamboo::before { left: 22%; }
+.bamboo::after { left: 68%; }
+.botanical-card { min-width: 0; border-top: 1px solid var(--gold-soft); background: transparent; padding-bottom: 16px; }
+.card-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; border-bottom: 1px solid var(--gold-soft); padding: 16px 0; }
+.card-heading h3 { font: 16px/1.6 var(--font-book); color: var(--color-body); overflow-wrap: anywhere; }
+
+.card-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.card-body { padding: 8px 0 16px; min-width: 0; overflow-wrap: anywhere; }
+.specimen-tag { display: inline-block; border: 1px solid; border-radius: 2px; padding: 1px 6px; font-size: 11px; line-height: 1.6; }
+.specimen-stat { min-width: 0; border-left: 1px solid var(--gold-soft); background: transparent; padding: 12px 20px; overflow-wrap: anywhere; }
+.specimen-stat > :first-child { letter-spacing: .06em; }
+.specimen-stat > :nth-child(2) { font: 19px/1.6 var(--font-book); }
+table.zb { width: 100%; border-collapse: collapse; }
+table.zb th { text-align: left; font-weight: 500; color: var(--color-mute); font-size: 11px; letter-spacing: .05em; padding: 9px 10px; border-bottom: 1px solid var(--gold-soft); white-space: nowrap; position: sticky; top: 0; background: var(--color-ink-3); }
+table.zb td { padding: 8px 10px; border-bottom: 1px solid var(--color-line); vertical-align: top; }
+table.zb tr:hover td { background: var(--color-ink-3); }
+input, textarea, select, button { font: inherit; color: inherit; }
+input, textarea, select { max-width: 100%; background: var(--color-ink); border: 1px solid var(--color-line-2); border-radius: 2px; padding: 6px 9px; }
+input::placeholder, textarea::placeholder { color: var(--color-mute); opacity: 1; }
+input:focus, textarea:focus, select:focus { border-color: var(--color-leaf-2); }
+button { cursor: pointer; background: var(--color-ink-3); border: 1px solid var(--color-line-2); border-radius: 2px; padding: 5px 11px; transition: border-color 180ms, color 180ms, background-color 180ms; }
+button:hover:not(:disabled) { border-color: var(--gold); color: var(--color-leaf); }
+button:active:not(:disabled) { background: var(--color-line); }
+button:disabled, input:disabled, textarea:disabled, select:disabled { opacity: .55; cursor: not-allowed; }
+button.primary { border-color: var(--color-leaf-2); color: var(--color-leaf); background: color-mix(in srgb, var(--color-leaf) 9%, var(--color-ink-2)); }
+button.danger { color: var(--color-bad); }
+button.danger:hover:not(:disabled) { border-color: var(--color-bad); background: color-mix(in srgb, var(--color-bad) 10%, var(--color-ink-2)); }
+.theme-toggle { border-color: var(--gold-soft); }
+.theme-toggle span { color: var(--gold); margin-right: 4px; }
+.state-note { margin: 8px 0; padding: 24px 16px; text-align: center; border: 1px dashed var(--gold-soft); color: var(--color-mute); background: var(--color-ink-2); }
+.state-error { border-color: var(--color-bad); color: var(--color-bad); text-align: left; }
+.botanical-modal { margin: auto; padding: 0; max-width: calc(100vw - 32px); max-height: 85dvh; overflow: auto; color: var(--color-body); background: var(--color-ink-2); border: 1px solid var(--gold); border-radius: 4px; box-shadow: 0 12px 60px #0004; }
+.botanical-modal::backdrop { background: #07150fd1; }
+.botanical-modal > header { position: sticky; top: 0; background: var(--color-ink-2); z-index: 1; }
+.botanical-modal > header b { font: 18px var(--font-book); }
+.botanical-tabs { display: flex; flex-wrap: wrap; gap: 5px; padding-bottom: 10px; border-bottom: 1px solid var(--gold-soft); }
+.toast-stack { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; flex-direction: column; gap: 8px; max-width: calc(100vw - 32px); }
+pre { font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 0; }
+
+.page-content, .page-content > *, .editorial-main, .editorial-aside, .chapter-workspace, .archive-reader { min-width: 0; }
+.botanical-page { display: flex; flex-direction: column; gap: 28px; }
+.chapter-intro, .page-intro { max-width: 760px; margin-bottom: 24px; color: var(--color-mute); line-height: 1.9; }
+.page-intro h2, .chapter-intro h2 { font: 25px/1.6 var(--font-book); color: var(--color-body); }
+.editorial-layout { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(240px, 1fr); gap: 48px; align-items: start; }
+.editorial-aside { padding-left: 28px; border-left: 1px solid var(--gold-soft); }
+.editorial-aside > * + * { margin-top: 24px; }
+.chapter-layout, .archive-layout, .specimen-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 40px; align-items: start; }
+.chapter-nav, .archive-index, .specimen-sidebar { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding-right: 24px; border-right: 1px solid var(--gold-soft); }
+.chapter-nav button { text-align: left; background: transparent; border-color: transparent; border-bottom-color: var(--color-line); padding: 12px 4px; }
+.chapter-nav button[aria-current], .chapter-nav button[aria-selected='true'] { color: var(--color-leaf); border-color: var(--gold-soft); background: var(--color-ink-3); }
+.chapter-panel { min-width: 0; }
+.plate-grid, .specimen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 32px; }
+.specimen-plate { min-width: 0; margin: 0; padding: 16px; background: var(--color-ink-2); border: 1px solid var(--gold-soft); }
+.specimen-image { width: 100%; min-height: 160px; max-height: 320px; object-fit: contain; background: var(--color-ink); }
+.specimen-caption { border-top: 1px solid var(--gold-soft); padding-top: 14px; margin-top: 14px; overflow-wrap: anywhere; }
+.specimen-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.overview-opening { display: grid; grid-template-columns: 1.6fr 1fr; align-items: center; gap: 32px; padding: 8px 0 40px; }
+.overview-narrative h2 { font: 44px/1.6 var(--font-book); letter-spacing: .08em; margin: 18px 0; }
+.overview-narrative p { line-height: 2; margin: 16px 0; }
+.overview-narrative strong { color: var(--color-leaf); font: 24px var(--font-book); }
+.folio-link { display: inline-block; color: var(--color-leaf); border-bottom: 1px solid var(--gold-soft); padding-bottom: 4px; margin-top: 16px; }
+.overview-illustration { margin: 0; text-align: center; }
+.overview-illustration > span { display: block; height: 290px; background: var(--color-leaf); mask: url('/bamboo-study.svg') center / contain no-repeat; opacity: .78; }
+.overview-illustration figcaption { color: var(--color-mute); font-size: 10px; letter-spacing: .14em; }
+.overview-illustration i { font: italic 15px/2 Georgia, serif; }
+.collection-counts { display: grid; grid-template-columns: repeat(4, 1fr); border-block: 1px solid var(--gold-soft); margin-bottom: 48px; padding: 24px 0; }
+.collection-counts > div { border-right: 1px solid var(--gold-soft); padding: 0 24px; }
+.collection-counts > div:first-child { padding-left: 0; }
+.collection-counts > div:last-child { border: 0; }
+.collection-counts dt { color: var(--color-mute); font-size: 11px; letter-spacing: .1em; }
+.collection-counts dd { font: 32px/1.7 var(--font-book); color: var(--color-leaf); }
+.collection-counts small { font: 11px var(--font-sans); color: var(--color-mute); }
+.observation-list { display: grid; grid-template-columns: 1fr 1fr; gap: 20px 32px; }
+.observation-item { padding-bottom: 12px; border-bottom: 1px solid var(--color-line); }
+.conversation-leaf { display: grid; grid-template-columns: 60px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; padding: 16px 0; border-bottom: 1px solid var(--color-line); }
+.conversation-leaf > :last-child { grid-column: 2 / -1; overflow-wrap: anywhere; }
+@media (max-width: 1000px) {
+  .collection-header, .workbench { padding-inline: 24px; }
+  .chapter-navigation > a { padding: 14px 10px; gap: 8px; }
+  .editorial-layout { gap: 24px; }
+  .chapter-layout, .archive-layout, .specimen-layout { grid-template-columns: 180px minmax(0, 1fr); gap: 24px; }
+}
+@media (max-width: 700px) {
+  .collection-header, .workbench { padding-inline: 16px; }
+  .collection-masthead { padding: 20px 0; gap: 12px; }
+  .archive-brand { gap: 10px; }
+  .archive-brand b { font-size: 22px; }
+  .archive-brand i { font-size: 9px; }
+  .brand-mark { height: 44px; width: 30px; }
+  .collection-imprint { display: none; }
+  .nav-toggle { display: block; flex-shrink: 0; font-size: 11px; }
+  .chapter-navigation { display: none; }
+  .chapter-navigation.is-open { display: grid; grid-template-columns: 1fr 1fr; }
+  .chapter-navigation > a { border: 0; border-bottom: 1px solid var(--gold-soft); }
+  .chapter-navigation > a:first-child { border-left: 0; }
+  .workbench-bar { gap: 16px; }
+  .status-strip > .specimen-label { flex-basis: 100%; }
+  .section-index { gap: 8px 16px; }
+  .section-index > .specimen-label { flex-basis: 100%; }
+  .workspace { padding-top: 8px; }
+  .page-frontispiece { margin-bottom: 24px; }
+  h1 { font-size: 30px; }
+  .editorial-layout, .chapter-layout, .archive-layout, .specimen-layout { grid-template-columns: minmax(0, 1fr); }
+  .editorial-aside, .chapter-nav, .archive-index, .specimen-sidebar { border: 0; padding: 0; }
+  .chapter-nav { flex-direction: row; flex-wrap: wrap; gap: 8px; }
+  .overview-opening { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .overview-narrative h2 { font-size: 34px; }
+  .overview-illustration > span { height: 180px; }
+  .collection-counts { grid-template-columns: 1fr 1fr; gap: 24px 0; }
+  .collection-counts > div { padding: 0 16px; }
+  .collection-counts > div:nth-child(odd) { padding-left: 0; }
+  .collection-counts > div:nth-child(even) { border: 0; }
+  .card-tools > * { max-width: 100%; }
+  .botanical-field { flex-wrap: wrap; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}

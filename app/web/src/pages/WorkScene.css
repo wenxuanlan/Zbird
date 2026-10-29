@@ -1,0 +1,51 @@
+/* 只在工作现场压缩承载，保留其它页面布局。 */
+.work-scene-shell .collection-header, .work-scene-shell .workbench { max-width: none; padding-inline: 24px; }
+.work-scene-shell .collection-masthead { padding: 8px 0; }
+.work-scene-shell .archive-brand b { font-size: 20px; }
+.work-scene-shell .brand-mark { width: 20px; height: 30px; }
+.work-scene-shell .archive-brand i, .work-scene-shell .collection-imprint, .work-scene-shell .chapter-navigation i { display: none; }
+.work-scene-shell .chapter-navigation > a { padding: 5px 12px; font-size: 13px; }
+.work-scene-shell .workbench-bar, .work-scene-shell .section-index { padding-block: 5px; gap: 8px; }
+.work-scene-shell .workspace { padding: 0; }
+.work-scene-shell .page-frontispiece, .work-scene-shell .collection-footer { display: none; }
+.work-scene-layout { display: flex; flex-direction: column; height: calc(100dvh - 180px); min-height: 400px; border: 1px solid var(--color-line); background: var(--color-ink); }
+.work-scene-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 18px; border-bottom: 1px solid var(--color-line); }
+.work-scene-heading > div:first-of-type { min-width: 0; }
+.work-scene-heading h1 { font: 18px/1.5 var(--font-book); margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: 0; }
+.work-scene-transcript { flex: 1; min-height: 0; overflow: auto; padding: 16px 24px; scroll-behavior: auto; }
+.work-scene-empty { max-width: 520px; margin: 8vh auto; color: var(--color-mute); line-height: 1.9; }
+.work-scene-empty h2 { font: 25px/1.8 var(--font-book); color: var(--color-body); }
+.work-scene-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.work-scene-actions select { min-width: 0; max-width: 100%; }
+.work-scene-hint { margin: 5px 0; color: var(--color-mute); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.work-scene-notice { margin: 8px 0; padding: 8px 10px; color: var(--color-warn); background: var(--color-ink-2); border: 1px dashed var(--color-warn); overflow-wrap: anywhere; font-size: 12px; }
+.work-scene-event { padding: 12px 0; border-bottom: 1px solid var(--color-line); }
+.work-scene-event-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.work-scene-time { color: var(--color-mute); font: 11px/1.6 var(--font-mono); }
+.work-scene-text { margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.work-scene-event summary { cursor: pointer; font-size: 12px; overflow-wrap: anywhere; }
+.work-scene-event summary b { font-weight: 500; }
+.work-scene-summary { display: block; margin: 5px 0 0 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--color-mute); }
+.work-scene-event details[open] > .work-scene-time { margin-top: 10px; }
+.work-scene-event[data-kind='subagent_message'] { border-left: 2px solid var(--gold-soft); padding-left: 12px; }
+.work-scene-meta { margin-top: 5px; color: var(--color-mute); font-size: 10px; overflow-wrap: anywhere; }
+.work-scene-status { display: flex; flex-wrap: wrap; gap: 10px; padding: 8px 18px; color: var(--color-mute); font-size: 11px; border-bottom: 1px solid var(--color-line); }
+.work-scene-thinking { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; padding: 8px 18px; border-bottom: 1px solid var(--color-line); font-size: 12px; }
+.work-scene-thinking strong { color: var(--color-body); }
+.work-scene-thinking small { flex-basis: 100%; color: var(--color-mute); }
+.work-scene-thinking[data-state='active'] strong { animation: work-scene-thinking-glow 2.4s ease-in-out infinite; }
+@keyframes work-scene-thinking-glow { 0%, 100% { opacity: .72; text-shadow: none; } 50% { opacity: 1; text-shadow: 0 0 8px currentColor; } }
+/* styles.css 的全局 prefers-reduced-motion 规则禁用此动画。 */
+.work-scene-metrics { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 8px 18px; border-bottom: 1px solid var(--color-line); font-size: 12px; font-variant-numeric: tabular-nums; }
+.work-scene-metrics small { flex-basis: 100%; color: var(--color-mute); overflow-wrap: anywhere; }
+.work-scene-layout > footer { padding: 8px 18px; border-top: 1px solid var(--color-line); }
+@media (max-width: 700px) {
+  .work-scene-shell .collection-header, .work-scene-shell .workbench { padding-inline: 8px; }
+  .work-scene-shell .status-strip { display: none; }
+  .work-scene-shell .section-index > .specimen-label { display: none; }
+  .work-scene-heading { flex-wrap: wrap; padding: 8px 10px; }
+  .work-scene-heading > div:first-of-type { flex: 1; }
+  .work-scene-heading > .work-scene-actions { flex-basis: 100%; }
+  .work-scene-transcript { padding: 12px; }
+  .work-scene-layout { height: calc(100dvh - 160px); }
+}

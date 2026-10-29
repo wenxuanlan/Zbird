@@ -1,0 +1,84 @@
+{
+  "name": "zbird-web",
+  "private": true,
+  "version": "2.1.0",
+  "type": "module",
+  "description": "竹鸟 2.1 软件界面（翠竹植物学 · 纸本与竹墨双主题）",
+  "author": "竹鸟",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite --config vite.config.ts",
+    "build": "tsc -b && vite build --config vite.config.ts",
+    "preview": "vite preview --config vite.config.ts",
+    "check": "tsc -b",
+    "desktop": "electron .",
+    "desktop:smoke": "electron . --smoke",
+    "desktop:dir": "node build-public.cjs"
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "electron",
+      "electron-winstaller"
+    ]
+  },
+  "build": {
+    "appId": "com.zhuniao.desktop",
+    "productName": "竹鸟",
+    "asar": true,
+    "npmRebuild": false,
+    "forceCodeSigning": false,
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/main.cjs",
+      "electron/preload.cjs",
+      "electron/smoke.cjs",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "extraMetadata": {
+      "dependencies": null,
+      "pnpm": null
+    },
+    "extraResources": [
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signAndEditExecutable": false
+    }
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "electron": "44.7.2",
+    "electron-builder": "^26.15.3",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.0.0"
+  }
+}

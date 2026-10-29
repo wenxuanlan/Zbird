@@ -1,0 +1,81 @@
+name: Public Windows prerelease
+on:
+  push:
+    tags: ['v2.1.0']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Validate tag and versions
+        run: |
+          if ($env:GITHUB_REF -ne 'refs/tags/v2.1.0') { throw 'Expected v2.1.0 tag' }
+          $version = (Get-Content app/web/package.json -Raw | ConvertFrom-Json).version
+          if ($version -ne '2.1.0') { throw 'Package version mismatch' }
+          python -I -B -c "import pathlib,tomllib; assert tomllib.loads(pathlib.Path('app/zhuniao2/pyproject.toml').read_text(encoding='utf-8'))['project']['version']=='2.1.0'"
+          if ($LASTEXITCODE) { throw 'Backend version check failed' }
+      - name: Offline synthetic checks
+        run: |
+          python -I -B tests/check_public_defaults.py
+          if ($LASTEXITCODE) { throw 'Public defaults check failed' }
+          node tests/check_release.cjs
+          if ($LASTEXITCODE) { throw 'Release mock check failed' }
+      - name: Build from locked dependencies
+        working-directory: app/web
+        run: |
+          corepack enable
+          if ($LASTEXITCODE) { throw 'Corepack failed' }
+          corepack prepare pnpm@10.11.0 --activate
+          if ($LASTEXITCODE) { throw 'pnpm activation failed' }
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { throw 'Dependency install failed' }
+          @'
+          const fs = require('node:fs');
+          const { createRequire } = require('node:module');
+          const expected = { react: '19.3.1', 'react-dom': '19.3.1', scheduler: '0.28.0', tailwindcss: '4.3.3' };
+          const fromReactDom = createRequire(require.resolve('react-dom/package.json'));
+          const notice = fs.readFileSync('../../THIRD_PARTY_NOTICES.md', 'utf8');
+          const labels = { react: 'React', 'react-dom': 'React DOM', scheduler: 'Scheduler', tailwindcss: 'Tailwind CSS' };
+          for (const [name, version] of Object.entries(expected)) {
+            const installed = name === 'scheduler' ? fromReactDom(name + '/package.json') : require(name + '/package.json');
+            if (installed.version !== version || !notice.includes(labels[name] + ' ' + version)) throw new Error('Notice/version mismatch: ' + name);
+          }
+          '@ | node
+          if ($LASTEXITCODE) { throw 'Third-party notice verification failed' }
+          pnpm build
+          if ($LASTEXITCODE) { throw 'Frontend build failed' }
+          pnpm desktop:dir
+          if ($LASTEXITCODE) { throw 'Desktop build failed' }
+      - name: Package reviewed inputs
+        run: |
+          python -I -B scripts/package-public.py
+          if ($LASTEXITCODE) { throw 'Public packaging failed' }
+      - name: Create prerelease without replacing existing releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = 'v2.1.0'
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { throw 'Release already exists; refusing replacement' }
+          gh release create $tag public-artifacts/Zbird-2.1.0-windows-x64.zip public-artifacts/SHA256SUMS public-artifacts/manifest.json --repo $env:GITHUB_REPOSITORY --verify-tag --prerelease --title '竹鸟 2.1.0 预发布' --notes '由公开净源码在 GitHub Actions 重建。未完成净机运行验收；未签名。请核对本次 CI 的 SHA256SUMS 和 manifest，勿使用本地构建哈希替代。需要自行安装 Python 3.12 x64 并运行初始化脚本。'
+          if ($LASTEXITCODE) { throw 'Release creation failed; no retry or replacement attempted' }

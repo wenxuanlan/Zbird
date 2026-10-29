@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- 竹鸟图标：暗底 + 竹叶浅黄绿线稿小鸟（跟界面同一套颜色） -->
+  <rect width="512" height="512" rx="104" fill="#0f1210"/>
+  <rect x="18" y="18" width="476" height="476" rx="88" fill="none" stroke="#c8d96f" stroke-opacity="0.22" stroke-width="6"/>
+  <g transform="translate(64,64) scale(6)">
+    <path d="M52 8 30 30" stroke="#a8c256" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M45 15c3-2 6-3 9-2-2 3-5 4-8 4z" fill="#c8d96f"/>
+    <path d="M38 22c3-2 6-3 9-2-2 3-5 4-8 4z" fill="#c8d96f" opacity=".8"/>
+    <path d="M8 44c0-9 7-16 16-16 8 0 13 5 14 11l9-4-7 8c-1 9-8 15-17 15-8 0-15-6-15-14z"
+          stroke="#e6e8e3" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="21" cy="36" r="1.9" fill="#c8d96f"/>
+    <path d="M33 38l8-2" stroke="#a8c256" stroke-width="1.4" stroke-linecap="round"/>
+    <path d="M18 54l-2 6M28 54l2 6" stroke="#e6e8e3" stroke-width="1.6" stroke-linecap="round"/>
+  </g>
+</svg>

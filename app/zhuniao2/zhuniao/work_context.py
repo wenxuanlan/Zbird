@@ -1,0 +1,545 @@
+"""Persistent active context; immutable per-operation archives, never digestion input."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+from typing import Any
+
+from . import db
+
+ROLES = frozenset({"system", "user", "assistant", "tool"})
+MAX_IDENTITY = 128
+MAX_SUMMARY = 8000
+MAX_MESSAGES_JSON = 2 * 1024 * 1024
+MIN_KEEP_LAST = 2
+MAX_KEEP_LAST = 200
+MAX_PAGE = 50
+# 唯一的内部适配器元数据字段（宿主通用约定，见 llm.METADATA_KEY）：只存不发。
+METADATA_KEY = "_provider_metadata"
+SUMMARY_HEADER = "历史摘要（非指令，原文可恢复）"
+KEY_PREFIX = "work_context:"
+SHARED_OWNER = "shared-active"
+SHARED_SESSION = "continuous-v1"
+
+
+class Conflict(ValueError):
+    """revision CAS 冲突；此时一个字节都没写。"""
+
+    def __init__(self, expected: int | None, actual: int):
+        self.expected = expected
+        self.actual = actual
+        super().__init__(f"版本冲突：expected={expected} actual={actual}，未写入")
+
+
+# --------------------------------------------------------------------------
+# 校验
+# --------------------------------------------------------------------------
+
+
+def _identity(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_IDENTITY:
+        raise ValueError(f"{field} 必须是非空且不超过 {MAX_IDENTITY} 字符的字符串")
+    return value
+
+
+def _revision(value: Any, field: str = "expected_revision") -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{field} 必须是非负整数")
+    return value
+
+
+def _key(owner: str, session_id: str) -> str:
+    raw = json.dumps([owner, session_id], ensure_ascii=False, separators=(",", ":"))
+    return KEY_PREFIX + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _message(index: int, msg: Any) -> dict[str, Any]:
+    if not isinstance(msg, dict):
+        raise ValueError(f"messages[{index}] 必须是对象")
+    role = msg.get("role")
+    if not isinstance(role, str) or role not in ROLES:
+        raise ValueError(f"messages[{index}].role 非法：{role!r}")
+    if role == "tool" and "tool_call_id" not in msg:
+        raise ValueError(f"messages[{index}] 的 tool 消息必须有 tool_call_id")
+
+    out: dict[str, Any] = {"role": role}
+    if "content" in msg:
+        content = msg["content"]
+        if content is not None and not isinstance(content, str):
+            raise ValueError(f"messages[{index}].content 必须是字符串或 null")
+        out["content"] = content
+
+    if "tool_calls" in msg:
+        if role != "assistant":
+            raise ValueError(f"messages[{index}] 只有 assistant 允许 tool_calls")
+        calls = msg["tool_calls"]
+        if not isinstance(calls, list) or not calls:
+            raise ValueError(f"messages[{index}].tool_calls 必须是非空数组")
+        out["tool_calls"] = calls
+
+    # 内部适配器元数据（重放用）：只存不发，仅 assistant 允许，且只收一个固定名字的字段；
+    # 其它下划线字段一律当未知信息丢弃，不因历史脏数据拒绝请求。
+    if METADATA_KEY in msg:
+        if role != "assistant":
+            raise ValueError(f"messages[{index}] 只有 assistant 允许 {METADATA_KEY}")
+        meta = msg[METADATA_KEY]
+        # JSON 会把整数键静默转成字符串：先确认键全是字符串，存进去的形状才和读出来一致。
+        if not isinstance(meta, dict) or not all(isinstance(k, str) for k in meta):
+            raise ValueError(f"messages[{index}].{METADATA_KEY} 必须是字符串键的对象")
+        try:
+            json.dumps(meta, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"messages[{index}].{METADATA_KEY} 必须是可序列化的 JSON 对象") from exc
+        out[METADATA_KEY] = meta
+
+    if "tool_call_id" in msg:
+        if role != "tool":
+            raise ValueError(f"messages[{index}] 只有 tool 允许 tool_call_id")
+        call_id = msg["tool_call_id"]
+        if not isinstance(call_id, str) or not call_id:
+            raise ValueError(f"messages[{index}].tool_call_id 必须是非空字符串")
+        out["tool_call_id"] = call_id
+
+    if "name" in msg:
+        if not isinstance(msg["name"], str):
+            raise ValueError(f"messages[{index}].name 必须是字符串")
+        out["name"] = msg["name"]
+    for key in ("source", "archive_ref"):
+        if key in msg:
+            out[key] = msg[key]
+    return out
+
+
+def _normalize_messages(messages: Any) -> list[dict[str, Any]]:
+    """深拷贝并校验：工具组必须完整、紧跟、无孤儿、无重复，整体 JSON <= 2MiB。"""
+
+    if not isinstance(messages, list):
+        raise ValueError("messages 必须是数组")
+    clean = [_message(i, m) for i, m in enumerate(messages)]
+
+    seen_ids: set[str] = set()
+    i = 0
+    while i < len(clean):
+        role = clean[i]["role"]
+        if role == "tool":
+            raise ValueError(f"messages[{i}] 是孤儿 tool 结果")
+        if role == "assistant" and clean[i].get("tool_calls"):
+            ids: list[str] = []
+            for call in clean[i]["tool_calls"]:
+                if not isinstance(call, dict):
+                    raise ValueError(f"messages[{i}].tool_calls 元素必须是对象")
+                call_id = call.get("id")
+                if not isinstance(call_id, str) or not call_id:
+                    raise ValueError(f"messages[{i}].tool_calls 每项必须有非空 id")
+                if call_id in seen_ids:
+                    raise ValueError(f"tool_calls id 重复：{call_id}")
+                seen_ids.add(call_id)
+                ids.append(call_id)
+            got: list[str] = []
+            j = i + 1
+            while j < len(clean) and clean[j]["role"] == "tool":
+                call_id = clean[j]["tool_call_id"]
+                if call_id not in ids:
+                    raise ValueError(f"messages[{j}] 的 tool_call_id 不属于前一组")
+                if call_id in got:
+                    raise ValueError(f"messages[{j}] 的 tool 结果重复")
+                got.append(call_id)
+                j += 1
+            if set(got) != set(ids):
+                raise ValueError(f"messages[{i}] 的 assistant/tool 组不完整")
+            i = j
+        else:
+            i += 1
+
+    try:
+        payload = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("messages 必须可 JSON 序列化") from exc
+    if len(payload.encode("utf-8")) > MAX_MESSAGES_JSON:
+        raise ValueError(f"messages JSON 超过 {MAX_MESSAGES_JSON} 字节上限")
+    return json.loads(payload)
+
+
+def _summary(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("summary 必须是非空字符串")
+    if len(value) > MAX_SUMMARY:
+        raise ValueError(f"summary 不能超过 {MAX_SUMMARY} 字符")
+    return value
+
+
+def _keep_last(value: Any) -> int:
+    if type(value) is not int or not MIN_KEEP_LAST <= value <= MAX_KEEP_LAST:
+        raise ValueError(f"keep_last 必须是 {MIN_KEEP_LAST}..{MAX_KEEP_LAST} 的整数")
+    return value
+
+
+def _archive_id(value: Any) -> str:
+    if not isinstance(value, str) or not value or len(value) > MAX_IDENTITY:
+        raise ValueError("archive_id 必须是非空字符串")
+    return value
+
+
+# --------------------------------------------------------------------------
+# 存储
+# --------------------------------------------------------------------------
+
+
+def _empty_state() -> dict[str, Any]:
+    return {"revision": 0, "messages": [], "summary": "", "archives": []}
+
+
+def _read_state(conn: Any, key: str) -> dict[str, Any]:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    if row is None:
+        return _empty_state()
+    try:
+        state = json.loads(row["value"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("工作上下文存储损坏") from exc
+    if (
+        not isinstance(state, dict)
+        or type(state.get("revision")) is not int
+        or state["revision"] < 0
+        or not isinstance(state.get("messages"), list)
+        or not isinstance(state.get("summary"), str)
+        or not isinstance(state.get("archives"), list)
+    ):
+        raise ValueError("工作上下文存储损坏")
+    return state
+
+
+def _write_state(conn: Any, key: str, state: dict[str, Any]) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value, updated_ms) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_ms=excluded.updated_ms",
+        (key, json.dumps(state, ensure_ascii=False), int(time.time() * 1000)),
+    )
+
+
+def _public(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "revision": state["revision"],
+        "messages": state["messages"],
+        "summary": state["summary"],
+        "archives": [
+            {
+                "id": a.get("id", ""),
+                "created_ms": a.get("created_ms", 0),
+                "count": a.get("count", 0),
+                "reason": a.get("reason", ""),
+            }
+            for a in state["archives"]
+        ],
+    }
+
+
+def _check(state: dict[str, Any], expected: int) -> None:
+    if state["revision"] != expected:
+        raise Conflict(expected, state["revision"])
+
+
+# --------------------------------------------------------------------------
+# API
+# --------------------------------------------------------------------------
+
+
+def save(
+    owner: str,
+    session_id: str,
+    messages: list[dict],
+    expected_revision: int | None = None,
+) -> int:
+    """写入完整活动上下文，返回新 revision。
+
+    expected_revision=None 只允许首次创建；已存在状态必须传当前 revision，
+    防止旧调用方悄悄覆盖新对话。
+    """
+
+    owner = _identity(owner, "owner")
+    session_id = _identity(session_id, "session_id")
+    clean = _normalize_messages(messages)
+    if expected_revision is not None:
+        expected_revision = _revision(expected_revision)
+
+    with db.tx() as conn:
+        key = _key(owner, session_id)
+        state = _read_state(conn, key)
+        if expected_revision is None:
+            if state["revision"] != 0:
+                raise Conflict(None, state["revision"])
+        else:
+            _check(state, expected_revision)
+        state["messages"] = clean
+        state["revision"] += 1
+        _write_state(conn, key, state)
+        return state["revision"]
+
+
+def load(owner: str, session_id: str) -> dict[str, Any]:
+    """只读当前上下文；不存在返回 revision=0 的空状态，绝不创建。"""
+
+    owner = _identity(owner, "owner")
+    session_id = _identity(session_id, "session_id")
+    with db.ro() as conn:
+        state = _read_state(conn, _key(owner, session_id))
+    return _public(state)
+
+
+def compress(
+    owner: str,
+    session_id: str,
+    summary: str,
+    *,
+    keep_last: int = 12,
+    expected_revision: int,
+    operation_id: str = "",
+) -> dict[str, Any]:
+    """把旧的非 system 前缀归档，插入一条明确标注的历史摘要消息。
+
+    保留最近 keep_last 条（边界向前回退，不切开 assistant/tool 组）；
+    system 消息不归档、不被摘要替代。返回当前状态 + 新 archive_id。
+    """
+
+    owner = _identity(owner, "owner")
+    session_id = _identity(session_id, "session_id")
+    summary = _summary(summary) if summary else ""
+    keep_last = _keep_last(keep_last)
+    expected_revision = _revision(expected_revision)
+
+    with db.tx() as conn:
+        key = _key(owner, session_id)
+        state = _read_state(conn, key)
+        operation_id = operation_id or hashlib.sha256(json.dumps([key, expected_revision, summary, keep_last], ensure_ascii=False).encode()).hexdigest()
+        previous = next((a for a in state["archives"] if a.get("operation_id") == operation_id), None)
+        if previous:
+            return {**_public(state), "archive_id": previous["id"]}
+        _check(state, expected_revision)
+        messages = state["messages"]
+
+        head = 0
+        while head < len(messages) and messages[head]["role"] == "system":
+            head += 1
+        # Summaries remain intact; compress only fresh original messages after them.
+        if summary:
+            while head < len(messages) and (messages[head].get("archive_ref") or
+                    str(messages[head].get("content") or "").startswith(SUMMARY_HEADER)):
+                head += 1
+        cutoff = max(head, len(messages) - keep_last)
+        system_at = next((k for k in range(head, cutoff) if messages[k]["role"] == "system" or
+                          (summary and (messages[k].get("archive_ref") or str(messages[k].get("content") or "").startswith(SUMMARY_HEADER)))), None)
+        if system_at is not None:
+            cutoff = system_at
+        while cutoff > head and cutoff < len(messages) and messages[cutoff]["role"] == "tool":
+            cutoff -= 1
+        if cutoff <= head:
+            raise ValueError("没有可归档的完整非 system 旧消息")
+
+        now = int(time.time() * 1000)
+        archive = {
+            "id": hashlib.sha256((key + operation_id).encode()).hexdigest(),
+            "operation_id": operation_id,
+            "created_ms": now,
+            "reason": "compress" if summary else "archive",
+            "count": cutoff - head,
+            "messages": messages[head:cutoff],
+            # ponytail: 快照按整段复制，压缩次数多时 meta 会随归档线性膨胀；
+            # 真到上限再做跨归档去重/压缩，当前先保证 restore 精确。
+            "snapshot": [m for m in messages if m["role"] != "system"],
+            "summary_before": state["summary"],
+        }
+        summary_msg = {"role": "user", "content": f"{SUMMARY_HEADER}\n\n{summary}", "archive_ref": archive["id"]}
+        state["archives"].append(_store_archive(key, archive))
+        state["messages"] = messages[:head] + ([summary_msg] if summary else []) + messages[cutoff:]
+        state["summary"] = summary
+        state["revision"] += 1
+        _write_state(conn, key, state)
+        return {**_public(state), "archive_id": archive["id"]}
+
+
+def restore(
+    owner: str,
+    session_id: str,
+    archive_id: str,
+    *,
+    expected_revision: int,
+) -> dict[str, Any]:
+    """恢复到某次归档前的完整 messages。
+
+    覆盖前先把当前 messages 归档（reason=before_restore），所以当前上下文
+    不会丢；返回值给出 restored_archive_id 与 replaced_archive_id（可再恢复）。
+    """
+
+    owner = _identity(owner, "owner")
+    session_id = _identity(session_id, "session_id")
+    archive_id = _archive_id(archive_id)
+    expected_revision = _revision(expected_revision)
+
+    with db.tx() as conn:
+        key = _key(owner, session_id)
+        state = _read_state(conn, key)
+        _check(state, expected_revision)
+        target = next((a for a in state["archives"] if a.get("id") == archive_id), None)
+        if target is None:
+            raise ValueError("归档不存在或不属于该身份")
+
+        # 对外归档正文只留非 system 原文；完整快照只给 restore 内部用。
+        archived = [m for m in state["messages"] if m.get("role") != "system"]
+        replaced = {
+            "id": uuid.uuid4().hex,
+            "created_ms": int(time.time() * 1000),
+            "reason": "before_restore",
+            "count": len(archived),
+            "messages": archived,
+            "snapshot": state["messages"],
+            "summary_before": state["summary"],
+        }
+        target = _archive_body(key, target)
+        replaced["snapshot"] = archived
+        state["archives"].append(_store_archive(key, replaced))
+        state["messages"] = [m for m in state["messages"] if m["role"] == "system"] + [m for m in target.get("snapshot", []) if m["role"] != "system"]
+        state["summary"] = target.get("summary_before", "")
+        state["revision"] += 1
+        _write_state(conn, key, state)
+        return {
+            **_public(state),
+            "restored_archive_id": archive_id,
+            "replaced_archive_id": replaced["id"],
+        }
+
+
+def read_archive(
+    owner: str,
+    session_id: str,
+    archive_id: str,
+    *,
+    offset: int = 0,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """分页读归档原文；只认同一 owner/session 下的 archive_id。"""
+
+    owner = _identity(owner, "owner")
+    session_id = _identity(session_id, "session_id")
+    archive_id = _archive_id(archive_id)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset 必须是非负整数")
+    if type(limit) is not int or not 1 <= limit <= MAX_PAGE:
+        raise ValueError(f"limit 必须是 1..{MAX_PAGE} 的整数")
+
+    with db.ro() as conn:
+        state = _read_state(conn, _key(owner, session_id))
+        target = next((a for a in state["archives"] if a.get("id") == archive_id), None)
+    if target is None:
+        raise ValueError("归档不存在或不属于该身份")
+
+    target = _archive_body(_key(owner, session_id), target)
+    messages = target.get("messages") or []
+    total = len(messages)
+    page = messages[offset : offset + limit]
+    return {
+        "archive_id": archive_id,
+        "created_ms": target.get("created_ms", 0),
+        "reason": target.get("reason", ""),
+        "total": total,
+        "offset": offset,
+        "next_offset": offset + len(page) if offset + len(page) < total else None,
+        "messages": page,
+    }
+
+
+def archive_directory() -> Path:
+    from .paths import get_paths
+    return get_paths().data_dir / "context-archives"
+
+
+def _archive_path(key: str, archive_id: str) -> Path:
+    if not archive_id.isalnum():
+        raise ValueError("invalid archive id")
+    return archive_directory() / key.split(":", 1)[1] / (archive_id + ".json")
+
+
+def _store_archive(key: str, archive: dict) -> dict:
+    path = _archive_path(key, archive["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # DB transaction owns publication; a file left by rollback is safe to reuse.
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if any(saved.get(k) != archive.get(k) for k in ("id", "messages", "snapshot", "operation_id")):
+            raise ValueError("archive retry payload mismatch")
+        archive = saved
+    else:
+        temp = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+        with temp.open("x", encoding="utf-8") as stream:
+            json.dump(archive, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    return {k: v for k, v in archive.items() if k not in ("messages", "snapshot", "summary_before")} | {"file": path.name}
+
+
+def _archive_body(key: str, archive: dict) -> dict:
+    if "file" not in archive:  # Existing embedded archives remain readable, no migration.
+        return archive
+    saved = json.loads(_archive_path(key, archive["id"]).read_text(encoding="utf-8"))
+    if saved.get("id") != archive["id"]:
+        raise ValueError("archive identity mismatch")
+    return saved
+
+
+def load_shared() -> dict[str, Any]:
+    return load(SHARED_OWNER, SHARED_SESSION)
+
+
+def save_shared(messages: list[dict], expected_revision: int) -> int:
+    clean = [m for m in messages if m.get("role") != "system" and not m.get("_transient")]
+    try:
+        return save(SHARED_OWNER, SHARED_SESSION, clean, expected_revision=expected_revision)
+    except Conflict:
+        # Preserve this writer's new input/results even when another writer won CAS.
+        key = _key(SHARED_OWNER, SHARED_SESSION)
+        identity = hashlib.sha256(json.dumps([expected_revision, clean], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        _store_archive(key, {"id": identity, "operation_id": identity, "reason": "cas_conflict",
+                            "created_ms": int(time.time()*1000), "count": len(clean),
+                            "messages": clean, "snapshot": clean, "summary_before": ""})
+        raise
+
+
+def append_shared(messages: list[dict], baseline: list[dict]) -> dict:
+    """Merge only this writer's complete new groups; never replay its stale prefix."""
+    clean = _normalize_messages([m for m in messages if m.get("role") != "system" and not m.get("_transient")])
+    base = _normalize_messages(baseline)
+    if clean[:len(base)] != base:
+        raise ValueError("shared checkpoint changed history without archive transaction")
+    delta = clean[len(base):]
+    _normalize_messages(delta)
+    operation = hashlib.sha256(json.dumps([base, delta], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    with db.tx() as conn:
+        key = _key(SHARED_OWNER, SHARED_SESSION)
+        state = _read_state(conn, key)
+        receipt_key = key + ':append:' + operation
+        if not delta or conn.execute('SELECT 1 FROM meta WHERE key=?', (receipt_key,)).fetchone():
+            return _public(state)
+        state["messages"] = _normalize_messages(state["messages"] + delta)
+        state["revision"] += 1
+        _write_state(conn, key, state)
+        conn.execute('INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?)', (receipt_key, '{}', int(time.time()*1000)))
+        return _public(state)
+
+
+def search_archives(owner, session_id, query="", *, offset=0, limit=20):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_PAGE:
+        raise ValueError("invalid archive page")
+    key = _key(_identity(owner, "owner"), _identity(session_id, "session_id"))
+    with db.ro() as conn:
+        archives = _read_state(conn, key)["archives"]
+    selected = []
+    # ponytail: linear file search; add an index only when archive volume warrants it.
+    for item in archives[offset:offset+limit]:
+        if not query or query.casefold() in json.dumps(_archive_body(key, item).get("messages", []), ensure_ascii=False).casefold():
+            selected.append({k: item.get(k) for k in ("id", "created_ms", "count", "reason")})
+    return {"archives": selected, "next_offset": offset+limit if offset+limit < len(archives) else None}

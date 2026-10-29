@@ -1,0 +1,25 @@
+# Preserve reviewed source bytes across checkout and release builds.
+* -text
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.pdf binary
+*.zip binary
+*.7z binary
+*.gz binary
+*.exe binary
+*.dll binary
+*.pyd binary
+*.wav binary
+*.mp3 binary
+*.mp4 binary
+*.webm binary

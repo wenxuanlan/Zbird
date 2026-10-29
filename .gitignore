@@ -1,0 +1,54 @@
+# Defense in depth only: publishing still requires an explicit reviewed allowlist.
+data/
+config/
+logs/
+cache/
+tmp/
+workspace/
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+
+# Generated packages and build output; app/web/build contains authored icons.
+dist/
+release/
+public-artifacts/
+build/
+!/app/web/build/
+!/app/web/build/**
+desktop/
+*.egg-info/
+*.map
+*.tsbuildinfo
+
+# Local state, backups, environment and credentials.
+*.bak
+*.backup
+backups/
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+*-wal
+*-shm
+*.wal
+*.shm
+*.pfx
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
+*.der
+*.p7b
+*.p7c
+codesign/
+
+# Browser and Electron user-data directories.
+zb-profile/
+browser-profile/
+browser-profiles/
+user-data/
+User Data/
