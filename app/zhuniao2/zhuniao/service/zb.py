@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse
 
 from .. import brain, corpus, diary as diary_mod, faces, gallery, humanize, llm
 from .. import memory, mutes, people, persona, tasks, textutil
-from ..config import DEFAULTS, clean_hours, get_config, patch_config, save_config
+from ..config import DEFAULTS, get_config, patch_config, save_config, set_group_reception, set_group_participation
 from ..db import bump_stat, db_info, one, rows, scalar, stat_snapshot
 from ..logx import get_logger, tail_snapshot
 from ..paths import get_paths, media_file
@@ -70,6 +70,63 @@ _RETIRED_PROXY = (
 
 def _retired(text: str) -> None:
     raise HTTPException(status_code=410, detail=text)
+
+
+@router.get("/groups")
+def groups() -> dict[str, Any]:
+    from ..tools import qq as qq_tools
+
+    try:
+        available, data, error = qq_tools._ask("get_group_list", {})
+    except Exception:
+        available, data, error = False, None, "群列表暂不可用"
+    if available and not isinstance(data, list):
+        available, error = False, "群列表格式错误"
+    cfg = get_config()
+    disabled = cfg.get("qq_disabled_groups", [])
+    participation = {item["id"]: item for item in cfg.get("qq_group_participation", [])}
+    merged: dict[str, dict[str, Any]] = {}
+    for item in data if available else []:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("group_id", item.get("groupCode"))
+        gid = str(raw_id) if type(raw_id) in (str, int) else ""
+        if not re.fullmatch(r"[1-9][0-9]*", gid):
+            continue
+        name = item.get("group_name", item.get("groupName"))
+        merged[gid] = dict(id=gid, name=name if type(name) is str and name else gid,
+                           receive_enabled=gid not in disabled)
+    for gid in disabled:
+        merged.setdefault(gid, dict(id=gid, name=gid, receive_enabled=False))
+    for gid in participation:
+        merged.setdefault(gid, dict(id=gid, name=gid, receive_enabled=gid not in disabled))
+    for gid, group in merged.items():
+        setting = participation.get(gid, {})
+        group.update(participation_enabled=setting.get("enabled", False),
+                     participation_probability=setting.get("probability", 30))
+    return _ok(groups=list(merged.values()), available=bool(available), error="" if available else str(error or "群列表暂不可用"))
+
+
+@router.post("/groups/{group_id}")
+def group_reception(group_id: str, data: Any = Body(default=None)) -> dict[str, Any]:
+    if type(data) is not dict or set(data) != {"receive_enabled"} or type(data["receive_enabled"]) is not bool:
+        raise HTTPException(status_code=400, detail="只接受 receive_enabled bool")
+    try:
+        set_group_reception(group_id, data["receive_enabled"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _ok(id=group_id, receive_enabled=data["receive_enabled"])
+
+
+@router.post("/groups/{group_id}/participation")
+def group_participation(group_id: str, data: Any = Body(default=None)) -> dict[str, Any]:
+    if type(data) is not dict or set(data) != {"enabled", "probability"}:
+        raise HTTPException(status_code=400, detail="只接受 enabled bool 和 probability 数值")
+    try:
+        set_group_participation(group_id, data["enabled"], data["probability"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _ok(id=group_id, enabled=data["enabled"], probability=data["probability"])
 
 
 # --------------------------------------------------------------------- 总览
@@ -458,7 +515,7 @@ def kb_add(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
 
 
 @router.delete("/kb/{kid}")
-def kb_delete(kid: int) -> dict[str, Any]:
+def kb_delete(kid: str) -> dict[str, Any]:
     return _ok(删了=corpus.kb_forget(kid))
 
 
@@ -530,6 +587,14 @@ def gallery_file(gid: int) -> Any:
 @router.delete("/gallery/{gid}")
 def gallery_delete(gid: int, delete_file: bool = Query(False)) -> dict[str, Any]:
     return _ok(删了=gallery.remove(gid, delete_file=delete_file))
+
+
+@router.get("/face-pool")
+def face_pool_snapshot() -> dict[str, Any]:
+    """独立收图箱的只读元数据，不提供图片预览。"""
+    from .. import face_pool
+
+    return _ok(**face_pool.snapshot())
 
 
 @router.get("/faces")
@@ -855,6 +920,9 @@ def settings() -> dict[str, Any]:
         默认值={k: DEFAULTS[k] for k in sorted(DEFAULTS)},
         人格=persona.persona_text(),
         人格四字段=persona.persona_sections(),
+        自言=persona.self_words_text(),
+        记忆库关键词=persona.memory_keywords_text(),
+        记忆库关键词文件=str(get_paths().memory_keywords_file),
         规矩=persona.rules_text(),
         规矩条数=len(persona.active_rules()),
         主人的规矩=persona.active_rules(limit=50),
@@ -867,16 +935,20 @@ def settings() -> dict[str, Any]:
 
 @router.put("/settings")
 def settings_put(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    if "自言" in body and not isinstance(body["自言"], str):
+        raise HTTPException(status_code=400, detail="自言必须是字符串")
+    if "记忆库关键词" in body and not isinstance(body["记忆库关键词"], str):
+        raise HTTPException(status_code=400, detail="记忆库关键词必须是字符串")
     changed: list[str] = []
     changes: dict[str, Any] = {}
     cfg_in = body.get("竹鸟配置")
     if cfg_in is not None:
         if not isinstance(cfg_in, dict):
             raise HTTPException(status_code=400, detail="竹鸟配置必须是对象")
-        if "webapi_token" in cfg_in:
-            raise HTTPException(status_code=400, detail="管理令牌只能在本机配置中修改")
         if "work_permission_mode" in cfg_in:
             raise HTTPException(status_code=400, detail="权限档位只能通过权限管理入口修改")
+        if "webapi_token" in cfg_in:
+            raise HTTPException(status_code=400, detail="管理令牌只能在本机配置中修改")
         changes.update(cfg_in)
         changed += [f"配置:{k}" for k in cfg_in]
     mute = body.get("说话闸")
@@ -900,6 +972,12 @@ def settings_put(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             patch_config(changes)  # 所有配置字段一次校验、一次原子提交
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if "自言" in body:
+        persona.save_self_words(body["自言"])
+        changed.append("自言")
+    if "记忆库关键词" in body:
+        persona.save_memory_keywords(body["记忆库关键词"])
+        changed.append("记忆库关键词")
     if "人格" in body:
         persona.save_persona(str(body["人格"]))
         changed.append("人格")
@@ -1019,73 +1097,28 @@ def owner_study_records(uid: str, limit: int = Query(default=20, ge=1, le=100)) 
 @router.post('/owner/study')
 def owner_study(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     from ..study_owner import uid as validate_uid
-    from ..study_runtime import owner_page_if_bound
-    from ..execution import bind, service_context
+    from ..db import ro
+    from ..persona import master_uid
+
     if set(body) != {'uid', 'confirm'} or body.get('confirm') is not True:
         raise HTTPException(400, '需要固定uid及显式确认；不接受where/force')
     try:
         owner_uid = validate_uid(body['uid'])
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    # Runtime independently validates identity against its borrowed business DB.
-    with bind(service_context('local-management', 'private:' + owner_uid, names=())):
-        try:
-            return owner_page_if_bound(owner_uid)
-        except Exception:
-            # A lost store/commit response is not a safe retry permission.
-            return {'ok': False, 'status': 'commit_unknown', 'uid': owner_uid}
+    # Keep the owner identity check and the management route authentication.
+    # The retired operation must never be widened to global/UID history access.
+    with ro() as conn:
+        actual = conn.execute('SELECT uid FROM people WHERE is_master=1 LIMIT 2').fetchall()
+    if len(actual) != 1 or str(actual[0][0]) != owner_uid or str(master_uid()) != owner_uid:
+        raise HTTPException(403, '主人身份已变更或未确认')
+    raise HTTPException(410, '旧主人私聊单页整理已退役；历史记录仅供查看。')
 
 
 @router.get("/study/status")
 def study_status() -> dict[str, Any]:
-    """绑定时只读持久汇总；分页启用时只读分页快照；否则旧全局标记。"""
-    from ..study_runtime import delegate_report_if_bound
-
-    delegated = delegate_report_if_bound()
-    if delegated is not None:
-        return {**delegated, 'scope': 'persistent', 'learn_enabled': None,
-                'planned_hour': None, 'planned_hours': None,
-                'last_auto_attempt_ms': None, 'message_cursor_ms': None}
-
-    from .. import study_paged
-
-    # 开关读不出来就是未知：直接报错，不能悄悄回落到 legacy 全局口径。
-    try:
-        paged_on = study_paged.enabled()
-    except Exception:
-        raise HTTPException(status_code=503, detail="分页开关状态读不出来，暂不能判断消化模式")
-    if paged_on:
-        paged = study_paged.status_snapshot()
-        if paged.get("enabled") is True:
-            return _ok(**paged)
-        raise HTTPException(status_code=503, detail="分页状态读不出来，暂不能判断消化模式")
-
-    from ..db import meta_get
-    # schedule.KEY_STUDY == "last_study_ms"；不导入调度模块或调用 tick/status。
-
-    def bounded_int(raw: Any, low: int, high: int) -> int | None:
-        # 不截断小数，不把 bool 当数字；空、坏值及超界均为 unknown (null)。
-        if type(raw) is int:
-            value = raw
-        elif isinstance(raw, str) and re.fullmatch(r"[0-9]{1,16}", raw.strip()):
-            value = int(raw.strip())
-        else:
-            return None
-        return value if low <= value <= high else None
-
-    cfg = get_config()
-    enabled = cfg.get("learn_enabled")
-    return _ok(
-        scope="global",
-        paged_available=True,
-        paged_enabled=False,
-        learn_enabled=enabled if type(enabled) is bool else None,
-        planned_hour=None,
-        planned_hours=clean_hours(cfg.get("consolidate_hours")),
-        # JS Date 的有效范围；0 是未记录哨兵，不显示为 epoch 成功时间。
-        last_auto_attempt_ms=bounded_int(meta_get("last_study_ms"), 1, 8640000000000000),
-        message_cursor_ms=bounded_int(meta_get("last_consolidate_ms"), 1, 8640000000000000),
-    )
+    """Read the daily host schedule markers without scheduling any work."""
+    return study_report()
 
 
 @router.get("/study/report")
@@ -1097,11 +1130,10 @@ def study_report() -> dict[str, Any]:
 
 @router.post("/study/now")
 def study_now(body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    """现在就消化一轮（把最近的对话变成印象/档案/语料）。"""
+    """Manually run the daily six-class host without advancing its automatic cutoff."""
     from .. import study
 
-    got = study.consolidate(force=bool(body.get("强制", True)))
-    return _ok(**got)
+    return study.manual(body)
 
 
 @router.get("/helpers/relay/restart")
@@ -1196,7 +1228,7 @@ def log_files() -> dict[str, Any]:
 
 @router.post("/plan")
 def plan(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    """试一句：如果现在有人这样说，她会怎么接（不真发）。"""
+    """试一句的输入准备；不调用主模型，不预测是否回复，也不真发。"""
     text = str(body.get("说") or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="得给一句话")
@@ -1210,7 +1242,7 @@ def plan(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
 def grouped_plan(where: str, text: str) -> dict[str, Any]:
     uid = where.split(":")[-1]
     got = advisor_plan(where, uid, text, is_group=where.startswith("group:"))
-    return got
+    return {**got, "输入准备": True, "说明": "这里只展示输入准备结果，未调用主模型；是否参与、回复内容及工具选择由主模型自主决定。"}
 
 
 def advisor_plan(where: str, uid: str, text: str, *, is_group: bool) -> dict[str, Any]:
@@ -1225,6 +1257,7 @@ def advisor_plan(where: str, uid: str, text: str, *, is_group: bool) -> dict[str
         is_group=is_group,
         is_master=persona.is_master(uid),
         remember=False,
+        auto_recall=False,  # 管理预览不做模型/向量召回，也不写召回使用记录。
     )
 
 
@@ -1240,7 +1273,9 @@ def think(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     where = str(body.get("在哪") or f"private:{master_uid}")
     uid = where.split(":")[-1]
     from ..execution import management_context
-    out = brain.think(text, context=management_context(where), purpose="主人在界面上试的", max_rounds=int(body.get("几轮") or 3))
+    from .manual import current_manual_owner
+    out = current_manual_owner().turn_loop.main_runtime.submit_wait_sync(
+        text, context=management_context(where), purpose="主人在界面上试的", max_rounds=int(body.get("几轮") or 3))
     return _ok(话=out.text, 轮数=out.rounds, 工具=[c.get("name") for c in (out.calls or [])], 错误=out.error, 明细=out.as_dict())
 
 
@@ -1249,8 +1284,6 @@ def humanize_report(text: str = Query("在忙什么呢"), where: str = Query("")
     """拟人化：这句话她会分几条、隔多久发。"""
     where = where or f"private:{persona.master_uid()}"
     got = humanize.humanize_report(text, is_group=where.startswith("group:"), mentioned=False)
-    got["她的沉默概率"] = humanize.silence_probability(text=text, is_group=where.startswith("group:"), mentioned=False)
-    got["距她上次说话（分钟）"] = humanize.minutes_since_bot_spoke(where)
     got["表情包闸"] = humanize.face_gate(where)
     return _ok(**got)
 
@@ -1275,7 +1308,7 @@ def time_now() -> dict[str, Any]:
 
 @router.get("/models/test")
 def models_test() -> dict[str, Any]:
-    """真打一次模型（界面上的「测一下」走这里，不吃那 60 秒缓存）。"""
+    """真打一次模型（界面上的「测一下」走这里，不吃那 300 秒缓存）。"""
 
     return _ok(模型=llm.health(force=True))
 
@@ -1301,7 +1334,7 @@ def model_profiles_list() -> dict[str, Any]:
 
 @router.post("/models/profiles")
 def model_profiles_save(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    """保存一组方案并立即应用；先把当前配置存成历史，再原子写方案，最后 patch。"""
+    """保存方案。省略 apply 时同步应用到当前配置。"""
 
     from .. import model_profiles
 
@@ -1311,6 +1344,8 @@ def model_profiles_save(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=_CORRUPT_DETAIL) from None
     except model_profiles.ModelProfileNotFound:
         raise HTTPException(status_code=404, detail="没有这个模型方案") from None
+    except model_profiles.ModelProfileSelectionStorage as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from None
     except model_profiles.ModelProfileApply:
         raise HTTPException(status_code=500,
                             detail="方案历史已保存，但当前配置未切换；原配置保持不变") from None
@@ -1323,22 +1358,66 @@ def model_profiles_save(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail="模型方案保存失败；原配置未确认改变") from None
 
 
-@router.post("/models/profiles/{profile_id}/activate")
-def model_profiles_activate(profile_id: int) -> dict[str, Any]:
-    """把某个历史方案切回当前配置（密钥也一起复原）。"""
-
+@router.post("/models/profiles/discover")
+def model_profiles_discover(body: Any = Body(...)) -> dict[str, Any]:
+    """Manually fetch the draft provider model directory without changing settings."""
     from .. import model_profiles
+    from ..outbound_gate import GateClosed
 
     try:
-        return _ok(**model_profiles.activate(profile_id))
+        return _ok(models=model_profiles.discover(body))
+    except GateClosed:
+        raise HTTPException(status_code=503, detail="服务正在停止") from None
     except model_profiles.ModelProfileCorrupt:
         raise HTTPException(status_code=409, detail=_CORRUPT_DETAIL) from None
     except model_profiles.ModelProfileNotFound:
         raise HTTPException(status_code=404, detail="没有这个模型方案") from None
-    except model_profiles.ModelProfileSwitch:
-        raise HTTPException(status_code=500, detail="模型方案切换失败；原配置保持不变") from None
+    except model_profiles.ModelProfileDiscovery as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    except model_profiles.ModelProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     except Exception:
-        raise HTTPException(status_code=500, detail="模型方案切换失败；原配置保持不变") from None
+        raise HTTPException(status_code=500, detail="模型探测失败") from None
+
+
+@router.delete("/models/profiles/{profile_id}")
+def model_profiles_delete(profile_id: int) -> dict[str, Any]:
+    """只删已存方案，不改当前配置，也不向模型发起请求。"""
+    from .. import model_profiles
+
+    try:
+        return _ok(**model_profiles.delete(profile_id))
+    except model_profiles.ModelProfileCorrupt:
+        raise HTTPException(status_code=409, detail=_CORRUPT_DETAIL) from None
+    except model_profiles.ModelProfileNotFound:
+        raise HTTPException(status_code=404, detail="没有这个模型方案") from None
+    except model_profiles.ModelProfileStorage:
+        raise HTTPException(status_code=500, detail="模型方案删除保存失败；当前配置保持不变") from None
+    except model_profiles.ModelProfileError:
+        raise HTTPException(status_code=400, detail="模型方案删除参数无效") from None
+    except Exception:
+        raise HTTPException(status_code=500, detail="模型方案删除失败；当前配置保持不变，请刷新列表确认") from None
+
+
+@router.post("/models/profiles/{profile_id}/activate")
+def model_profiles_activate(profile_id: int, body: Any = Body(None)) -> dict[str, Any]:
+    """应用保存的方案，可选择该方案目录中的模型。"""
+
+    from .. import model_profiles
+
+    try:
+        return _ok(**model_profiles.activate(profile_id, body))
+    except model_profiles.ModelProfileCorrupt:
+        raise HTTPException(status_code=409, detail=_CORRUPT_DETAIL) from None
+    except model_profiles.ModelProfileNotFound:
+        raise HTTPException(status_code=404, detail="没有这个模型方案") from None
+    except (model_profiles.ModelProfileSwitch, model_profiles.ModelProfileStorage,
+            model_profiles.ModelProfileSelectionStorage) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+    except model_profiles.ModelProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(status_code=500, detail="模型方案切换失败；请刷新列表确认") from None
 
 
 # --------------------------------------------------------------------- 主人动手补的口（印象增删、脏行清理）
@@ -1347,12 +1426,18 @@ def model_profiles_activate(profile_id: int) -> dict[str, Any]:
 @router.post("/impressions")
 def impression_add(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     """主人在界面上手写一条印象/承诺（1.0 面板就有这功能）。"""
+    from ..profile_entries import validate_section
+    try:
+        section = validate_section(body.get("栏目"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     content = str(body.get("内容") or "").strip()
     if not content:
         raise HTTPException(status_code=400, detail="内容是空的")
     who = str(body.get("谁") or "").strip() or persona.master_uid()
     kind = str(body.get("类型") or "印象")
-    rid = memory.add_impression(who, content, nickname=str(body.get("昵称") or ""), kind=kind if kind in ("印象", "承诺") else "印象")
+    rid = memory.add_impression(who, content, nickname=str(body.get("昵称") or ""),
+                                kind=kind if kind in ("印象", "承诺") else "印象", section=section)
     return _ok(id=rid)
 
 

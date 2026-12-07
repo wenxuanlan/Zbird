@@ -25,15 +25,22 @@ def create_context_app(context):
                 return JSONResponse({'ok': False, '为什么': '口令不对'}, status_code=401)
         return await call_next(request)
 
+    @app.on_event('startup')
+    async def start():
+        loop.start(gate)
+
     @app.on_event('shutdown')
     async def close():
         import asyncio
+        import time
+        deadline = time.monotonic() + 5
         gate.close()
         for task in tuple(active):
             task.cancel()
         if active:
-            await asyncio.wait(tuple(active), timeout=5)
-        app.state.clean_shutdown = not active and not loop._tracker.snapshot()
+            await asyncio.wait(tuple(active), timeout=max(0.0, deadline - time.monotonic()))
+        state = await loop.stop(deadline=deadline)
+        app.state.clean_shutdown = not active and state['clean']
         if not app.state.clean_shutdown:
             raise RuntimeError('independent turn app still owns active work')
 
@@ -53,8 +60,9 @@ def create_context_app(context):
         active.add(task)
         try:
             with bind_operation(token), execution.bind(context.permission('web-management', where)):
-                thought = await loop._tracker.run(context.think, text,
-                    context=execution.current(), tools=bool(payload.get('tools', True)))
+                thought = await loop.main_runtime.submit_wait(text,
+                    context=execution.current(), dependencies=context.model,
+                    tools=bool(payload.get('tools', True)))
             return {'ok': thought.ok, '她说': thought.text,
                 '用了工具': [{'名字': c.get('name'), '参数': c.get('args'), '成不成': c.get('ok'), '结果': c.get('text')} for c in thought.calls],
                 '轮数': thought.rounds, '错误': thought.error}

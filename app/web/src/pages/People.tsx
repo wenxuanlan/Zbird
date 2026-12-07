@@ -124,7 +124,7 @@ export default function People() {
               {String(one.data?.['她的说法'] || '') && (
                 <p className="border-l-2 border-leaf-2 pl-2 text-[12px] text-mute">她这么说这人：{cut(one.data?.['她的说法'], 200)}</p>
               )}
-              <ProfileOverview value={one.data?.['七段画像']} uid={String(detail['uid'])} />
+              <ProfileOverview value={one.loading || one.err ? null : one.data?.['七段画像']} uid={String(detail['uid'])} onChanged={() => { one.reload(); list.reload(); }} />
               <div className="grid gap-3 lg:grid-cols-2">
                 {LEDGERS.map((L) => {
                   const p2 = (one.data?.['人物'] as Person) || detail;
@@ -228,12 +228,12 @@ export default function People() {
       {studyUid && (
         <Confirm
           question={`让竹鸟专门学一学「${studyUid.name}」？`}
-          note="她会翻跟这人的最近对话，总结出特点/事实/话题/待办，再写一句印象。要花一点模型时间。"
+          note="她会参考这人的近期相关对话，整理有依据的新印象，不会新增档案。要花一点模型时间。"
           yesLabel="学"
           onClose={() => setStudyUid(null)}
           onYes={async () => {
             const got = await api.post<Record<string, any>>(`/people/${studyUid.uid}/study`, {});
-            toast(`学完了：新记 ${Number(got['新增'] || 0)} 笔${got['印象'] ? ` · ${cut(String(got['印象']), 60)}` : ''}`, 'ok');
+            toast(`学完了：新增 ${Number(got['新增'] || 0)} 条印象`, 'ok');
             list.reload();
           }}
         />

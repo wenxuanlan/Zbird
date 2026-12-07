@@ -261,9 +261,8 @@ def run_prepared(conn, prepared, *, render_page, ask_json, request_products,
                  diagnostics=None, retry_reason=None):
     """Recover original receipt first; otherwise request outside the write tx.
 
-    db_committed=False before commit means this adapter did not call commit;
-    it is not a guarantee about side effects of a protocol-violating callback.
-    All ordinary exceptions after entering commit are conservatively unknown.
+    At the commit stage, db_committed=False requires confirmed rollback before
+    apply and COMMIT. Other commit exceptions are conservatively unknown.
     Optional ``input_budget``/``diagnostics``/``retry_reason`` default to the old
     behaviour; diagnostics never receives source text, only fixed codes.
     """
@@ -429,14 +428,18 @@ def run_prepared(conn, prepared, *, render_page, ask_json, request_products,
         writer._impression_evidence = source_evidence
         return batch_api.ApplyResult(apply_products(data, apply_names, batch.where_key, _batch=writer))
 
-    try:
-        result = batch_api.commit_batch(
-            conn, batch, apply,
-            committed_ms=committed_ms)
-    except Exception as exc:
-        return _outcome('commit_unknown', batch, db_committed=None,
-                        retry_action='recover_connection_then_lookup_original',
-                        stage='commit', error_type=type(exc).__name__)
+    with batch_api.observe_rollback() as rollback_errors:
+        try:
+            result = batch_api.commit_batch(
+                conn, batch, apply,
+                committed_ms=committed_ms)
+        except Exception as exc:
+            if rollback_errors and rollback_errors[-1] is exc:
+                return _outcome('precondition_failed', batch, db_committed=False,
+                                stage='commit', error_type=type(exc).__name__)
+            return _outcome('commit_unknown', batch, db_committed=None,
+                            retry_action='recover_connection_then_lookup_original',
+                            stage='commit', error_type=type(exc).__name__)
     return _outcome('receipt_replayed' if result.replayed else 'committed', batch,
                     db_committed=True, replayed=result.replayed,
                     retry_action='none', products=result.value)

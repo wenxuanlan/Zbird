@@ -7,6 +7,7 @@
 - 媒体按源路径复制进 bundle，manifest 记「源路径 → bundle 内路径」，不改库里存的路径。
 - 缺项、复制中变动的文件一律写进 ``manifest.missing``；该次备份不标 complete，
   也不推进成功时钟（成功只由 ``complete=true`` 的 manifest 权威认定）。
+- 采集正常结束并发布即推进 48h 周期（可有缺项）；未完成/发布失败才短退避。
 - 每次一个「时间-uuid」目录，先在同根 ``.partial-`` 目录里做，成功后原子 rename；
   失败目录保留，不删任何历史备份。
 - import 无 IO、不起线程、不联网；调度由外部心跳调 ``run_if_due()``（进程内锁防重入）。
@@ -17,8 +18,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -26,7 +29,7 @@ from contextlib import closing
 from pathlib import Path
 
 INTERVAL_MS = 48 * 3600 * 1000      # 每两天一次
-RETRY_MS = 5 * 60 * 1000            # 失败后最短重试间隔：心跳不会忙循环
+RETRY_MS = 5 * 60 * 1000            # 采集未完成/发布失败短退避，心跳不会忙循环
 TIMEOUT_S = 600.0                   # 单次备份总时限
 # 人设/规矩：persona.py:190-213 在文件缺失时会自动落一份默认值，所以「没有这个文件」
 # 不等于丢数据 —— 只记 optional_absent，绝不让它把备份永久钉在 incomplete 上。
@@ -103,24 +106,45 @@ def _copy_file(source: Path, stage: Path, rel: str, manifest: dict, check,
     try:
         manifest["entries"][rel] = _stable_copy(source, target, check)
         return True
+    except TimeoutError:
+        raise
     except (OSError, ValueError) as exc:
         try:
             target.unlink()             # 只删自己刚写的半成品
         except OSError:
             pass
-        manifest["missing"].append(fail_note or f"{rel} ({type(exc).__name__}: {exc})")
+        manifest["missing"].append(f"{fail_note or rel} ({type(exc).__name__}: {exc})")
         return False
 
 
-def _copy_tree(source: Path, stage: Path, prefix: str, manifest: dict, check) -> int:
+def _reject_links(path: Path) -> os.stat_result:
+    """知识路径逐级 lstat：先拒绝祖先链接，再检查子项，不解析链接目标。"""
+    for part in reversed((path, *path.parents)):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(f"knowledge link/reparse point refused: {part}")
+    return info
+
+
+def _copy_tree(source: Path, stage: Path, prefix: str, manifest: dict, check,
+               *, reject_links: bool = False) -> int:
     """整目录带走。遍历出错必须抛出：静默漏掉一个目录会被包装成「完整备份」。"""
     copied = 0
     source = Path(source)
+    if reject_links and not stat.S_ISDIR(_reject_links(source).st_mode):
+        raise NotADirectoryError(str(source))
 
     def fail(exc: OSError) -> None:
         raise exc
 
     for folder, dirs, files in os.walk(source, onerror=fail):
+        if reject_links:
+            check()
+            _reject_links(Path(folder))
+            for name in dirs + files:
+                info = _reject_links(Path(folder) / name)
+                if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                    raise OSError(f"knowledge special file refused: {Path(folder) / name}")
         dirs.sort()                              # 顺序稳定，便于比对
         for name in sorted(files):
             path = Path(folder) / name
@@ -188,6 +212,8 @@ def _archive_refs(db: Path) -> tuple[list[str], list[str]]:
         rows = conn.execute(
             "SELECT key, value FROM meta WHERE key LIKE 'work_context:%'").fetchall()
     for key, value in rows:
+        if not re.fullmatch(r"work_context:[0-9a-f]{64}", str(key)):
+            continue                    # append 回执不是状态 JSON；仍随完整 DB 备份
         where = f"meta[{key}]"
         try:
             state = json.loads(value)
@@ -263,6 +289,7 @@ def _copy_media(snapshot: Path, stage: Path, manifest: dict, check) -> None:
             note = f"{rel} (local media {table}.{column}={stored} unavailable)"
             if not source.is_file():
                 manifest["missing"].append(note)
+                rel = ""
             elif _copy_file(source, stage, rel, manifest, check, note):
                 seen[key] = rel
             else:
@@ -305,6 +332,43 @@ def _collect(stage: Path, manifest: dict, check) -> None:
             info["source"] = str(study)
             manifest["databases"]["data/study.db"] = info
             manifest["entries"]["data/study.db"] = _hash_file(stage / "data" / "study.db", check)
+
+    # 迁移 ledger 是不可重建状态；索引与向量 SQLite 只是缓存，不采集。
+    ledger_rel = "data/knowledge-migrations.sqlite3"
+    ledger = paths.data_dir / "knowledge-migrations.sqlite3"
+    try:
+        ledger_info = ledger.stat()
+    except FileNotFoundError:
+        manifest["optional_absent"].append(ledger_rel)
+    else:
+        if not stat.S_ISREG(ledger_info.st_mode):
+            raise OSError(f"knowledge ledger is not a regular file: {ledger}")
+        target = stage / ledger_rel
+        info = _snapshot_db(ledger, target, check)
+        info["source"] = str(ledger)
+        manifest["databases"][ledger_rel] = info
+        manifest["entries"][ledger_rel] = _hash_file(target, check)
+
+    # 权威 Markdown（含目录.md）；只允许不存在，不把访问错误当作缺失。
+    knowledge = paths.knowledge_dir
+    try:
+        _reject_links(knowledge)
+    except FileNotFoundError:
+        manifest["optional_absent"].append("knowledge/")
+    else:
+        manifest["stats"]["knowledge"] = _copy_tree(
+            knowledge, stage, "knowledge", manifest, check, reject_links=True)
+
+    keywords = paths.memory_keywords_file
+    keywords_rel = "workspace/记忆库关键词.md"
+    try:
+        keywords_info = _reject_links(keywords)
+    except FileNotFoundError:
+        manifest["optional_absent"].append(keywords_rel)
+    else:
+        if not stat.S_ISREG(keywords_info.st_mode):
+            raise OSError(f"memory keywords is not a regular file: {keywords}")
+        _copy_file(keywords, stage, keywords_rel, manifest, check)
 
     # 外部记忆目录：整目录带走，目录里多出来的文件也一起（不止索引点名的）
     archives = paths.data_dir / "context-archives"
@@ -426,20 +490,21 @@ def _last_success_ms(root: Path) -> int | None:
     return None
 
 
-def _latest_attempt_ms(root: Path) -> int | None:
+def _latest_attempt_ms(root: Path, *, completed_only: bool = False) -> int | None:
+    """已发布尝试；采集正常结束（可有 missing）才推进 48h 周期。"""
     for directory in _published(root):
         manifest = _read_manifest(directory)
-        if manifest is None:
+        if manifest is None or (completed_only and manifest.get("error")):
             continue
         try:
-            return int(manifest.get("finished_ms") or 0)
+            return int(manifest.get("finished_ms"))
         except (TypeError, ValueError):
             continue
     return None
 
 
 def run_if_due(now_ms: int | None = None) -> dict:
-    """到点（或从没成功过）就跑一次；重入直接返回 busy，绝不排队。"""
+    """距最近采集完成 48h 跑一次；未完成短退避，重入直接返回 busy。"""
     global _LAST_ATTEMPT_MS
 
     now = _now_ms() if now_ms is None else int(now_ms)
@@ -447,13 +512,12 @@ def run_if_due(now_ms: int | None = None) -> dict:
         return {"ran": False, "ok": False, "reason": "busy"}
     try:
         root = backup_root()
-        last_ok = _last_success_ms(root)
-        if last_ok is not None and now - last_ok < INTERVAL_MS:
+        last_completed = _latest_attempt_ms(root, completed_only=True)
+        if last_completed is not None and now - last_completed < INTERVAL_MS:
             return {"ran": False, "ok": True, "reason": "not_due",
-                    "next_due_ms": last_ok + INTERVAL_MS}
+                    "next_due_ms": last_completed + INTERVAL_MS}
         # 退避看「上一次尝试结束」：磁盘 manifest 与本进程记录取较晚者。
         # 发布失败时磁盘上根本没有目录可查，只靠内存那份也能挡住每心跳全量重抄。
-        # ponytail: 引用长期缺失仍每 5 分钟重试全量；备份开销明显时改指数退避
         last_try = _latest_attempt_ms(root)
         if _LAST_ATTEMPT_MS is not None:
             last_try = _LAST_ATTEMPT_MS if last_try is None else max(last_try, _LAST_ATTEMPT_MS)
@@ -494,11 +558,15 @@ def status() -> dict:
                 "error": bool(manifest.get("error")),
             }
     last_ok = _last_success_ms(root)
+    last_completed = _latest_attempt_ms(root, completed_only=True)
+    last_try = max(_latest_attempt_ms(root) or 0, _LAST_ATTEMPT_MS or 0)
+    next_due = max((last_completed + INTERVAL_MS) if last_completed is not None else 0,
+                   (last_try + RETRY_MS) if last_try else 0)
     return {
         "root": str(root),
         "exists": True,
         "count": len(dirs),
         "latest": latest,
         "last_success_ms": last_ok,
-        "due_in_ms": None if last_ok is None else max(0, last_ok + INTERVAL_MS - _now_ms()),
+        "due_in_ms": max(0, next_due - _now_ms()) if next_due else None,
     }

@@ -99,7 +99,7 @@ def _now():
             return value
 
 
-@register('ncm_now', '查看本机网易云当前歌曲及正在唱的歌词；需客户端已开启本地9222调试端口。仅主人可用，不控制播放。',
+@register('ncm_now', '查看本机网易云当前歌曲及正在唱的歌词；需客户端已开启本地9222调试端口，不控制播放。',
           scope='音乐', danger=True)
 def ncm_now():
     context = execution.current()

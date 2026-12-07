@@ -183,11 +183,19 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
     def plugin_settings_save(pid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         from .. import plugins
         try:
-            return plugins.plugin_settings(pid, payload)
+            result = plugins.plugin_settings(pid, payload)
+            if pid == "org.zhuniao.image-generation" and result.get("error_code") == "lora_revision_conflict":
+                return JSONResponse({"detail": "LoRA清单已更改，请刷新后重试"}, status_code=409)
+            return result
         except RuntimeError:
             raise HTTPException(409, "插件未启用、不支持设置或正在启停，请稍后重试") from None
         except Exception:
             raise HTTPException(400, "插件设置保存失败，请检查输入") from None
+
+    @app.post("/api/zb/image-loras/install")
+    async def image_loras_install(request: Request, filename: str = ""):
+        from .image_loras import install
+        return await install(request, filename)
 
     @app.post("/api/zb/plugins/{pid}/{action}")
     def plugins_action(pid: str, action: str) -> dict[str, Any]:
@@ -375,7 +383,9 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
         where = str(payload.get("where") or "web:console")
         if not text:
             raise HTTPException(status_code=400, detail="没说话")
-        thought = brain.think(text, context=management_context(where), tools=bool(payload.get("tools", True)))
+        from .manual import current_manual_owner
+        thought = current_manual_owner().turn_loop.main_runtime.submit_wait_sync(
+            text, context=management_context(where), tools=bool(payload.get("tools", True)))
         return {
             "ok": thought.ok,
             "她说": thought.text,
@@ -500,8 +510,14 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
 
     @app.post("/api/impressions")
     def impression_add(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from ..profile_entries import validate_section
+        try:
+            section = validate_section(payload.get("栏目"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         rid = memory.add_impression(
-            str(payload.get("谁") or ""), str(payload.get("印象") or ""), nickname=str(payload.get("昵称") or "")
+            str(payload.get("谁") or ""), str(payload.get("印象") or ""),
+            nickname=str(payload.get("昵称") or ""), section=section,
         )
         return {"ok": bool(rid), "id": rid}
     @app.get("/api/diary")
@@ -658,17 +674,10 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
 
     @app.post("/api/study")
     async def study_now(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-        """立刻消化一轮（界面上的「让她整理一下」按钮）。"""
-
-        import asyncio
-
+        """Manual daily run; reject legacy scope fields rather than widening them."""
         from .. import study as study_mod
 
-        return await run_manual_sync(
-            study_mod.consolidate,
-            str(payload.get("会话") or ""),
-            force=True,
-        )
+        return await run_manual_sync(study_mod.manual, payload)
 
     @app.get("/api/study/report")
     def study_report() -> dict[str, Any]:
@@ -727,6 +736,9 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
     from .activity_notes_api import router as activity_notes_router
 
     app.include_router(activity_notes_router)
+    from .planner_api import router as planner_router
+
+    app.include_router(planner_router)
 
     # 工作现场：只读真实事件流，以及沿 ManualRoute 准入的授权/开始/撤销/停止管理入口。
     from .work_scene_api import router as work_scene_router

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from .study_batch import BatchWrite
+from .profile_entries import CLASSIFICATION_SQL
 
 import json
 import os
@@ -37,6 +38,32 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_ms INTEGER NOT NULL DEFAULT 0
     )
     """,
+    # ---------- 独立候选收图池（保留后才进入 faces） ----------
+    """
+    CREATE TABLE IF NOT EXISTS face_pool (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL UNIQUE,
+        source_file TEXT NOT NULL DEFAULT '',
+        where_key TEXT NOT NULL DEFAULT '',
+        from_who TEXT NOT NULL DEFAULT '',
+        from_name TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL DEFAULT '',
+        local_file TEXT NOT NULL DEFAULT '',
+        fingerprint TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued'
+            CHECK(status IN ('queued','pending','kept','declined','failed')),
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        face_id INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_ms INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_face_pool_fingerprint ON face_pool(fingerprint) WHERE fingerprint<>''",
+    "CREATE INDEX IF NOT EXISTS idx_face_pool_status ON face_pool(status, next_retry_ms, id)",
     # ---------- 人物 ----------
     """
     CREATE TABLE IF NOT EXISTS people (
@@ -133,6 +160,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_corpus_dedup ON corpus(dedup)",
     "CREATE INDEX IF NOT EXISTS idx_corpus_section ON corpus(section, ts_ms DESC)",
+    # ---------- 人物七栏目分类（与独立旧库 writer 共用同一结构） ----------
+    CLASSIFICATION_SQL.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ', 1),
     # ---------- 印象 ----------
     """
     CREATE TABLE IF NOT EXISTS impressions (
@@ -513,6 +542,34 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_work_events_run ON work_events(run_id, id)",
     # 保留期按 ts_ms 淘汰：每次写入顺带删更早的行，读也按同一窗口过滤。
     "CREATE INDEX IF NOT EXISTS idx_work_events_ts ON work_events(ts_ms)",
+    """
+    CREATE TABLE IF NOT EXISTS calendar_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        date TEXT NOT NULL,
+        start_time TEXT NOT NULL DEFAULT '',
+        end_time TEXT NOT NULL DEFAULT '',
+        location TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_calendar_events_date ON calendar_events(date,start_time,id)",
+    """
+    CREATE TABLE IF NOT EXISTS weekly_classes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        weekday INTEGER NOT NULL CHECK(weekday BETWEEN 1 AND 7),
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        location TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_weekly_classes_day ON weekly_classes(weekday,start_time,id)",
 )
 
 SCHEMA_VERSION = 3

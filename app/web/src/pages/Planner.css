@@ -1,0 +1,20 @@
+.planner-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 12px; }
+.planner-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; border: 0; padding: 0; margin-block: 12px; min-width: 0; }
+.planner-fields label { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.planner-wide { grid-column: 1 / -1; }
+.planner-scroll { max-width: 100%; overflow-x: auto; margin-block: 12px; }
+.planner-month { width: 100%; min-width: 700px; table-layout: fixed; border-collapse: collapse; }
+.planner-month th { padding: 8px; color: var(--color-mute); font-weight: 500; }
+.planner-month td { border: 1px solid var(--color-line); padding: 3px; vertical-align: top; }
+.planner-month td button { display: block; width: 100%; min-height: 110px; text-align: left; padding: 8px; background: transparent; border-color: transparent; }
+.planner-month td button.primary { border-color: var(--color-leaf); background: var(--color-ink-3); }
+.planner-month td button[aria-current='date'] > span { color: var(--color-leaf); font-weight: 700; }
+.planner-month small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; margin-top: 5px; }
+.planner-outside { color: var(--color-mute); }
+.planner-week { display: grid; grid-template-columns: repeat(7, minmax(160px, 1fr)); min-width: 1120px; }
+.planner-day { min-width: 0; padding: 12px; border-right: 1px solid var(--color-line); }
+.planner-day > h3 { font-family: var(--font-book); color: var(--color-leaf); margin-bottom: 14px; }
+.planner-record { padding-block: 12px; border-bottom: 1px solid var(--color-line); overflow-wrap: anywhere; }
+.planner-record h4 { font-weight: 600; margin-block: 5px; }
+.planner-record p { margin-block: 5px; }
+@media (max-width: 540px) { .planner-fields { grid-template-columns: minmax(0, 1fr); } }

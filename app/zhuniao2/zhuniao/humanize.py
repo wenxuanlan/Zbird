@@ -1,7 +1,7 @@
 """竹鸟2.0 拟人化层。
 
-机器人不像人有三个破绽：回得太快、回得太长、回得太勤。
-这一层就治这三个：打字延迟、断句分段、该沉默时沉默。
+发送节奏：打字延迟、断句分段，以及既有主动发言和传输节奏。
+是否参与回复由主模型自主决定。
 
 所有阈值都来自 config（[humanize] / [proactive] / [face] 段），
 随机性集中在 `_rand` 一处，便于测试时替换成确定性函数。
@@ -14,7 +14,7 @@ import re
 import time
 import math
 import threading
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from .config import get_config
 from .db import one, rows, scalar
@@ -167,68 +167,10 @@ def messy_punctuation(text: str, *, p: float = 0.15) -> str:
     return out
 
 
-# --------------------------------------------------------------------------
-# 沉默判定
-# --------------------------------------------------------------------------
-
-
-def silence_probability(
-    *,
-    text: str = "",
-    is_group: bool = True,
-    mentioned: bool = False,
-    is_master: bool = False,
-    minutes_since_bot_spoke: float = 999.0,
-    pending_tasks: int = 0,
-) -> float:
-    """该不该不回。概率越低越该回。
-
-    参考因素：被叫到/主人在/刚说过话 → 概率降；群里闲聊/短消息 → 概率升。
-
-    群里有一段时间是**定值**：她刚在本群说过话（`group_recent_speech_min` 以内）时，
-    普通群消息的沉默率就是 `group_recent_silence_prob`，不叠加短消息/手头的活——
-    这段时间里她最该安静（master 要求 70%，别再被别的规则推到 80%+）。
-    """
-
-    cfg = get_config()
-    # 群里闲聊和私聊不是一个温度：私聊 0.06（几乎都接），群聊默认 0.45
-    # （master 反馈「农场物语3群」里讨论没涉及她的话题时她接得太勤）。
-    if mentioned:
-        return 0.0
-    if is_master:
-        return float(cfg.get("group_master_silence_prob")) if is_group else 0.0
-    recent_min = float(cfg.get("group_recent_speech_min") or 0.0)
-    if is_group and recent_min > 0.0 and minutes_since_bot_spoke < recent_min:
-        return max(0.0, min(1.0, float(cfg.get("group_recent_silence_prob"))))
-    p = float(cfg.get("silence_prob_group") if is_group else cfg.get("silence_prob"))
-    if not str(text or "").strip():
-        return 0.9
-    if len(str(text)) <= 2:
-        p += 0.12
-    if is_group:
-        p += 0.05
-    if pending_tasks:
-        p -= 0.10  # 手上有活要汇报
-    return max(0.0, min(0.95, p))
-
-
-def should_stay_silent(**kw: Any) -> bool:
-    return _rand() < silence_probability(**kw)
-
-
-def minutes_since_bot_spoke(where_key: str) -> float:
-    """距竹鸟上次在本会话说话过了多久。"""
-
-    ts = scalar("SELECT MAX(ts_ms) FROM messages WHERE where_key=? AND is_bot=1", (where_key,), default=0)
-    if not ts:
-        return 999.0
-    return max(0.0, (now_ms() - int(ts)) / 60000.0)
-
-
 def mark_bot_spoke(where_key: str, text: str = "") -> int:
     """记一笔「我说话了」。
 
-    消息一出闸就记账——主动限流、沉默判定都读这张表，
+    消息一出闸就记账——主动发言读这张表，
     等到平台回执再写就晚了（1.0 在这上面吃过亏：连发三条被主人骂了）。
     """
 
@@ -390,7 +332,6 @@ def humanize_stats() -> dict[str, Any]:
         "开关": bool(cfg.get("humanize_enabled", True)),
         "每字毫秒": int(cfg.get("typing_ms_per_char", 45)),
         "最多分段": int(cfg.get("split_max_parts", 3)),
-        "基础沉默概率": float(cfg.get("silence_prob", 0.06)),
         "主动发言": bool(cfg.get("proactive_enabled", False)),
         "主动间隔分钟": int(cfg.get("proactive_min_gap_min", 30)),
         "表情包": bool(cfg.get("face_enabled", True)),

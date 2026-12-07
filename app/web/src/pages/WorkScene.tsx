@@ -25,9 +25,10 @@ export const PAGE_LIMIT = 100;
 /** 页面上最多留最近 100 条，更早的明确说「没显示」，不假装还在。 */
 export const MAX_KEEP = 100;
 
-/** 事件类型只认合同里的 5 种；别的类型原样显示，不替它编含义。 */
+/** 已知事件类型；其他类型原样显示，不替它编含义。 */
 const KIND_LABEL: Record<string, string> = {
   message_received: '收到消息',
+  input_prepare: '消息进入准备阶段',
   turn_input: '消息进入执行上下文',
   message_sent: '发送记录',
   tool_start: '工具开始',
@@ -144,6 +145,30 @@ export function sendOutcome(status: unknown): { tone: Tone; label: string } {
 export function linkedIds(ev: Row): number[] {
   return arr<unknown>(eventDetails(ev).received_event_ids).filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0);
 }
+/** 仅解释白名单进度字段。 */
+function progressText(ev: Row): string {
+  const d = eventDetails(ev);
+  const phases: Record<string, string> = { video_material: '视频材料', model_callable_submission: '模型调用提交', model_callable_return: '模型调用返回' };
+  const states: Record<string, string> = {
+    'video_material:generated': '材料已生成',
+    'video_material:assembled': '材料已组装',
+    'video_material:failed': '材料处理失败',
+    'video_material:replaced': '前批材料已被替换',
+    'model_callable_submission:submitted': '模型调用已提交',
+    'model_callable_submission:not_submitted': '未提交模型调用',
+    'model_callable_return:completed': '模型调用已返回',
+    'model_callable_return:failed': '模型调用失败',
+  };
+  const stages: Record<string, string> = { generation: '材料生成', assembly: '材料组装', llm: '模型调用', thought: '模型思考', turn_ended: '本轮结束', stopped: '已停止', context_budget: '上下文预算限制', unknown_send: '发送结果未知', no_reply: '无回复', round_limit: '轮次上限' };
+  const phase = typeof d.phase === 'string' && typeof phases[d.phase] === 'string' ? phases[d.phase] : '未提供阶段（或未知）';
+  const stage = typeof d.stage === 'string' && typeof stages[d.stage] === 'string' ? stages[d.stage] : '';
+  const state = typeof d.phase === 'string' && typeof ev.status === 'string' ? states[`${d.phase}:${ev.status}`] : '';
+  const parts = [typeof ev.tool === 'string' && ev.tool.trim() ? ev.tool : '未提供工具', phase, state || '未提供状态（或未知）', stage];
+  for (const [key, label] of [['source_frames', '源画面'], ['source_subtitles', '源字幕'], ['image_parts', '图片部分'], ['subtitle_parts', '字幕部分']]) {
+    if (typeof d[key] === 'number' && Number.isSafeInteger(d[key]) && d[key] >= 0) parts.push(`${label} ${d[key]}`);
+  }
+  return parts.filter(Boolean).join(' · ');
+}
 export function eventText(ev: Row): string {
   if (eventDetails(ev).content_unavailable === true) return '内容不可用（原记录未提供正文）';
   if (ev.kind === 'message_sent' && ev.status === 'blocked') return '发送被阻止，未展示候选正文。';
@@ -152,32 +177,25 @@ export function eventText(ev: Row): string {
     if (text === 'llm_rate_limit') return '模型服务限流（HTTP 429）';
     if (text === 'llm') return '模型调用失败';
   }
-  return text;
+  return ev.kind === 'progress' && !text.trim() ? progressText(ev) : text;
 }
 export function sourceLabel(ev: Row): string {
   const d = eventDetails(ev);
   const where = typeof d.where_key === 'string' && d.where_key ? d.where_key : '';
   const address = where.replace(/^group:/, '群 ').replace(/^private:/, '私聊 ');
+  if (ev.kind === 'progress' && !d.source) return '程序内部进度' + (where ? ' · ' + address : '');
   if (ev.kind === 'message_sent') return where ? '发送到 QQ · ' + address : '发送目标未知';
   const source = d.source === 'qq' ? 'QQ' : d.source === 'untrusted' ? '非可信来源（不能视作真人 QQ）' : '来源未标明';
   return where ? source + ' · ' + address + (d.name ? ' · ' + String(d.name) : '') + (d.uid ? '（' + String(d.uid) + '）' : '') : '来源未知（事件未记录来源）';
 }
-export function inputLinks(events: Row[]): Map<string, number[]> {
-  const links = new Map<string, number[]>();
-  for (const ev of events) if (ev.kind === 'turn_input' && ev.run_id) {
-    links.set(String(ev.run_id), [...new Set([...(links.get(String(ev.run_id)) || []), ...linkedIds(ev)])]);
-  }
-  return links;
-}
 export function contentLabel(value: unknown): string {
   return ({text:'文字',mixed:'混合消息',image:'图片',file:'文件'} as Record<string,string>)[String(value)] || String(value || '类型未知');
 }
-function EventRow({ ev, results, events, links }: { ev: Row; results: Map<string, Row>; events: Row[]; links: Map<string, number[]> }) {
+function EventRow({ ev, results, events }: { ev: Row; results: Map<string, Row>; events: Row[] }) {
   const kind = String(ev.kind ?? '');
   const result = kind === 'tool_start' ? results.get(callKey(ev)) : undefined;
   const outcome = resultOutcome((result || ev).status);
-  const inputs = kind === 'turn_input' ? linkedIds(ev) : links.get(String(ev.run_id || '')) || [];
-  const showLinks = kind === 'turn_input' || kind === 'tool_start' || kind === 'tool_result' || kind === 'message_sent';
+  const inputs = kind === 'turn_input' || kind === 'input_prepare' ? linkedIds(ev) : [];
   const detail = (row: Row) => <><div className="work-scene-time">{ts(row.ts_ms)} · {kindLabel(row.kind)} · {row.status || '未提供状态'} {msText(row.ms)}</div>{eventText(row) && <div className="work-scene-text">{eventText(row)}</div>}{eventDetails(row).truncated === true && <Tag tone="warn">摘要已截断</Tag>}</>;
   return <article id={`runtime-event-${ev.id}`} className="work-scene-event" data-kind={kind || 'unknown'}>
     {kind === 'tool_start' || kind === 'tool_result' ? <details><summary>
@@ -185,10 +203,10 @@ function EventRow({ ev, results, events, links }: { ev: Row; results: Map<string
       <span className="work-scene-summary">{eventText(result || ev) || kindLabel(kind)}</span>
     </summary>{detail(ev)}{result && detail(result)}<div className="work-scene-meta">执行上下文 {ev.run_id || '未知'} · 调用 {ev.call_id || '未知'}{!result && kind === 'tool_start' ? ' · 没有回执的调用不能判定成功或失败' : ''}</div></details>
     : <><div className="work-scene-event-head"><span className="work-scene-time">{ts(ev.ts_ms)}</span><Tag tone={kindTone(kind)}>{kindLabel(kind)}</Tag>{kind === 'message_sent' && <Tag tone={sendOutcome(ev.status).tone}>{sendOutcome(ev.status).label}</Tag>}</div><div className="work-scene-text">{eventText(ev)}</div>{eventDetails(ev).truncated === true && <Tag tone="warn">摘要已截断</Tag>}</>}
-    {showLinks && <div className="work-scene-meta">关联收件：{inputs.length ? inputs.map(id => {
+    {inputs.length > 0 && <div className="work-scene-meta">{inputs.map(id => {
       const received = events.find(row => row.id === id && row.kind === 'message_received');
-      return received ? <button className="work-scene-link" key={id} onClick={() => document.getElementById(`runtime-event-${id}`)?.scrollIntoView({block:'center'})}>#{id} {sourceLabel(received)}</button> : <span key={id}>#{id} 不在已加载窗口 </span>;
-    }) : '未知（没有已加载的真实关联）'}</div>}
+      return received ? <button className="work-scene-link" key={id} onClick={() => document.getElementById(`runtime-event-${id}`)?.scrollIntoView({block:'center'})}>查看原消息 #{id} {sourceLabel(received)}</button> : <span key={id}>#{id} 不在已加载窗口 </span>;
+    })}</div>}
     <div className="work-scene-meta">{sourceLabel(ev)}{eventDetails(ev).content_type ? ' · ' + contentLabel(eventDetails(ev).content_type) : ''}{ev.run_id ? ' · 执行上下文 ' + String(ev.run_id) : ''}{ev.parent_id ? ' · 父上下文 ' + String(ev.parent_id) : ''}</div>
   </article>;
 }
@@ -278,7 +296,6 @@ export default function WorkScene() {
   }, [events, ready]);
   const results = resultMap(events);
   const items = timeline(events);
-  const links = inputLinks(events);
   const metrics = live?.metrics ?? {}, capacity = live?.capacity ?? {};
   return <section className="work-scene-layout" aria-label="运行现场">
     <header className="work-scene-heading"><div><h1>运行现场</h1><p className="work-scene-hint">只查看真实运行记录，不创建工作或发送消息。</p></div><div className="work-scene-actions"><a href="#settings">设置 → 运行设置</a><Btn disabled={manualRefreshing} onClick={() => kickRef.current()}>{manualRefreshing ? '刷新中…' : '刷新'}</Btn></div></header>
@@ -299,7 +316,7 @@ export default function WorkScene() {
     <div className="work-scene-transcript" ref={transcriptRef} onScroll={e => { followBottom.current = nearBottom(e.currentTarget); }} tabIndex={0} aria-label="按时间排列的运行记录">
       {err && <p role="status" className="work-scene-notice">{missingEndpoint(err) ? '读不到 /work-scene/events：后端没有此接口（404），需更新后端。' : '读不到新记录：' + err + '。现有记录可能已过期。'}</p>}
       {events.length >= MAX_KEEP && <p className="work-scene-hint">只显示最近 {MAX_KEEP} 条；更早的记录没有显示（不额外补历史）。</p>}
-      {!ready ? <Loading what="读运行记录" /> : items.length ? items.map(ev => <EventRow key={String(ev.id)} ev={ev} results={results} events={events} links={links} />) : <div className="work-scene-empty"><h2>尚无已加载运行记录</h2><p>真实工具执行及已接入的运行事件会在这里按时间显示，无需新建工作或签发授权。</p></div>}
+      {!ready ? <Loading what="读运行记录" /> : items.length ? items.map(ev => <EventRow key={String(ev.id)} ev={ev} results={results} events={events} />) : <div className="work-scene-empty"><h2>尚无已加载运行记录</h2><p>真实工具执行及已接入的运行事件会在这里按时间显示，无需新建工作或签发授权。</p></div>}
     </div>
     <footer className="work-scene-hint">每 2 秒串行读取；仅展示已接入的运行记录，不代表所有渠道的完整历史；图片与文件只展示摘要。没有回执不等于未执行；不展示隐藏推理。</footer>
   </section>;

@@ -16,6 +16,7 @@ from ..outbound_gate import bind_operation, start_service
 from .. import study_runtime as study_api
 from .. import daily_summary_runtime as daily_api
 from .. import free_activity_runtime as free_api
+from .. import main_runtime as main_api
 from .manual import AdmissionDenied, ManualOwner, run_manual_sync
 
 _reservation_lock = threading.Lock()
@@ -60,10 +61,13 @@ class ServiceOwner(ManualOwner):
         self._deadline: float | None = None
         self._plugins_owned = self._schedule_owned = self._qq_owned = False
         self._loop_owned = False
+        self._main_owned = False
         self.errors: dict[str, str] = {}
 
     def status(self) -> dict[str, Any]:
         return dict(phase=self.phase, manual=self.snapshot(), inbound=self.turn_loop.snapshot(),
+                    main_owned=self._main_owned,
+                    main_status=self.turn_loop.main_runtime.status(),
                     lifecycle_threads=self._lifecycle_tracker.snapshot(),
                     lifecycle_tasks=sum(not t.done() for t in self._jobs.values()),
                     startup_task=bool(self._startup_task and not self._startup_task.done()),
@@ -158,6 +162,8 @@ class ServiceOwner(ManualOwner):
             raise RuntimeError('daily runtime binding changed during startup')
         self._loop_owned = True  # includes partially created workers
         self.turn_loop.start(self.gate, self.settings)
+        main_api.install(self.turn_loop.main_runtime)
+        self._main_owned = True
         if self.free_activity_runtime is not None:
             # 时钟归 ServiceOwner 管：装了才走，没装（默认）行为与以前完全一致。
             free_api.install(self.free_activity_runtime, gate=self.gate)
@@ -340,6 +346,8 @@ class ServiceOwner(ManualOwner):
             self._schedule_owned = False
         if results.get('inbound') and results['inbound'].get('clean'):
             self._loop_owned = False
+            if self._main_owned and main_api.unbind(self.turn_loop.main_runtime):
+                self._main_owned = False
         if self.gate is not None:
             self.gate.close()
         self.cancel(include_controls=True)
@@ -363,7 +371,7 @@ class ServiceOwner(ManualOwner):
                       or any(not t.done() for t in self._jobs.values())
                       or self._request_tasks
                       or self._study_owned or self._daily_owned or self._free_activity_owned
-                      or self._host_commands_owned)
+                      or self._host_commands_owned or self._main_owned)
         transports_clean = not self._qq_owned
         if self._qq_owned:
             result = await self._job('transports', lambda: self.qq.close_transports(deadline=self._deadline))

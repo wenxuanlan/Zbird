@@ -24,6 +24,12 @@ from . import db
 _REVISION = re.compile(r'[0-9a-f]{64}')
 
 PRIVATE_NOTICE = '私有记忆：只给她自己维护用，记录原文不得转发给任何人。'
+KB_FILE_NOTICE = ('知识库以当前知识库目录内的 MD 为准，旧数据库仅保留历史；不在此用 edit_memory 改旧表。'
+                  '先 read_file 查看文件，edit_file 精确替换或 write_file 覆盖时传 expected_sha256 文件版本；'
+                  'revision/content_hash 就是该文件的 sha256，不是旧数据库 revision。'
+                  '归档用 move_file 移到知识库目录外、工作区内，或 trash_file 回收。'
+                  '知识库递归收录所有子目录 MD（现有目录.md 和 .zb-trash 除外）；'
+                  '仅命名为 _已合并备份 的子目录仍会被检索。')
 
 #: 主人定的规矩属于主人授权面，不是她自有记忆：明确排除，改不了。
 EXCLUDED = {
@@ -127,6 +133,11 @@ def catalog() -> list[dict[str, Any]]:
 
     out: list[dict[str, Any]] = []
     for kind, spec in KINDS.items():
+        if _file_kb(kind):
+            from . import corpus
+            out.append({'kind': kind, 'label': spec['label'], 'count': len(corpus._kb_documents()),
+                        'fields': [], 'file_backed': True, 'note': KB_FILE_NOTICE})
+            continue
         if not _table(db.scalar("SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name=?",
                                 (spec['table'],), default=0), 1):
             continue
@@ -136,6 +147,9 @@ def catalog() -> list[dict[str, Any]]:
         if spec.get('ledger'):
             item['ledger_fields'] = list(LEDGERS)
             item['ledger_edit'] = '{"ledger":"traits","index":0,"old":"旧","new":"新"}'
+            item['ledger_delete'] = '{"ledger":"traits","index":0,"old":"原文","delete":true}'
+        if kind == 'impressions':
+            item['delete'] = '{"delete":true}'
         out.append(item)
     return out
 
@@ -145,6 +159,17 @@ def page(kind: str, *, query: str = '', offset: Any = 0, limit: Any = 20) -> dic
     off = _bounded(offset, 'offset', 0, 1000000)
     lim = _bounded(limit, 'limit', 1, 50)
     q = str(query or '').strip()
+    if _file_kb(kind):
+        from . import corpus
+        docs = corpus._kb_documents()
+        if q:
+            # Match SQLite LIKE's existing ASCII-only case insensitivity, with literal %/_ still literal.
+            folded = q.translate(str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'))
+            docs = [doc for doc in docs if any(folded in str(doc.get(column) or '').translate(
+                str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')) for column in spec['search'])]
+        docs.sort(key=lambda doc: (int(doc.get('legacy_id') or 0), doc['doc_id']), reverse=True)
+        return {'kind': kind, 'label': spec['label'], 'query': q, 'total': len(docs), 'offset': off,
+                'limit': lim, 'items': [_kb_public(doc) for doc in docs[off:off + lim]], 'file_backed': True}
     where, params = _where(spec, q)
     total = int(db.scalar(f'SELECT COUNT(1) FROM {spec["table"]} {where}', tuple(params), default=0) or 0)
     got = db.rows(
@@ -157,6 +182,8 @@ def page(kind: str, *, query: str = '', offset: Any = 0, limit: Any = 20) -> dic
 
 def read(kind: str, record_id: Any) -> dict[str, Any]:
     spec = _need(kind)
+    if _file_kb(kind):
+        return _kb_read(record_id)
     rid = _rid(spec, record_id)
     row = db.one(f'SELECT * FROM {spec["table"]} WHERE {spec["pk"]}=?', (rid,))
     if row is None:
@@ -168,6 +195,12 @@ def edit(kind: str, record_id: Any, changes: Any, *, expected_revision: Any, act
     """按 revision 精确改一条；整段在 BEGIN IMMEDIATE 里，过期不覆盖。"""
 
     spec = _need(kind)
+    if _file_kb(kind):
+        item = _kb_read(record_id)
+        return {'kind': kind, 'label': spec['label'], 'id': item['id'], 'changed': [],
+                'revision': item['revision'], 'item': item, 'file_backed': True,
+                'path': item['path'], 'workspace_path': item['workspace_path'],
+                'expected_sha256': item['content_hash'], 'note': KB_FILE_NOTICE}
     if not isinstance(changes, dict) or not changes:
         raise ValueError('changes 必须是一个非空对象，写明要改的字段和新值')
     expected = str(expected_revision or '').strip()
@@ -184,6 +217,24 @@ def edit(kind: str, record_id: Any, changes: Any, *, expected_revision: Any, act
         full = _revision(row, spec)
         if full != expected:
             raise RevisionConflict('这条记录已经变过了（revision 过期），重新 inspect 再改，别覆盖别人的改动')
+        if 'delete' in changes and changes['delete'] is not True:
+            raise ValueError('delete 必须是布尔 true')
+        if kind == 'impressions' and 'delete' in changes:
+            if set(changes) != {'delete'}:
+                raise ValueError('删除印象要正好给 {"delete":true}，不能混合修改')
+            from . import profile_entries
+            uid, content = str(row['who']), str(row['content'])
+            if profile_entries.installed(conn):
+                profile_entries.change(conn, uid, 'impression', content, actor=who,
+                                       action='revoked', projection_id=rid)
+            _invalidate(conn, spec, rid, changes)
+            if profile_entries.classifications_installed(conn):
+                conn.execute('DELETE FROM profile_classifications WHERE uid=? AND source=? AND projection_id=?',
+                             (uid, 'impression', rid))
+            conn.execute('DELETE FROM impressions WHERE id=?', (rid,))
+            return {'kind': kind, 'label': spec['label'], 'id': rid, 'changed': ['delete'],
+                    'deleted': True, 'revision': None, 'item': None,
+                    'note': '这条印象已删除，来源绑定已失效；撤销历史保留，原始聊天未改。'}
         if spec.get('ledger') and 'ledger' in changes:
             changed = _edit_ledger(conn, spec, rid, row, changes, who)
         elif spec.get('manual'):
@@ -194,8 +245,11 @@ def edit(kind: str, record_id: Any, changes: Any, *, expected_revision: Any, act
         assert after is not None, 'row vanished inside its own write transaction'
         fresh = _public(after, spec)
     return {'kind': kind, 'label': spec['label'], 'id': rid, 'changed': changed,
+            'deleted': changes.get('delete') is True,
             'revision': fresh['revision'], 'item': fresh,
-            'note': '旧来源绑定/旧向量已在同一事务里失效；改后的正文按未验证对待，别拿旧证据说它已经核实过。'}
+            'note': ('这一账目已删除，剩余同文条目仍保留；最后一条移除时已记撤销历史并清除分类。'
+                     if changes.get('delete') is True else
+                     '旧来源绑定/旧向量已在同一事务里失效；改后的正文按未验证对待，别拿旧证据说它已经核实过。')}
 
 
 # ---------------------------------------------------------------- 写入细节
@@ -234,18 +288,23 @@ def _correct_profile(conn, spec: dict[str, Any], rid: Any, row: dict[str, Any],
     from . import profile_entries
     column = str(spec.get('profile') or '')
     old = str(row.get('content') or '')
-    if not column or not old or old == new or not profile_entries.installed(conn):
-        return
-    hit = conn.execute(
-        'SELECT 1 FROM profile_entries WHERE column_name=? AND projection_id=? '
-        "AND status='current' AND content=? LIMIT 1",
-        (column, rid, old),
-    ).fetchone()
-    if hit is None:
+    if not column or not old or old == new:
         return
     uid = str(row.get('who') or '').strip()
     if not uid:
         raise ValueError('这条印象没写是谁的，改正文前先别动档案')
+    section = profile_entries.classification_sections(conn, uid).get((column, old, rid))
+    if section is not None:
+        profile_entries.set_classification(conn, uid, column, new, section, projection_id=rid)
+    if not profile_entries.installed(conn):
+        return
+    hit = conn.execute(
+        'SELECT 1 FROM profile_entries WHERE uid=? AND column_name=? AND projection_id=? '
+        "AND status='current' AND content=? LIMIT 1",
+        (uid, column, rid, old),
+    ).fetchone()
+    if hit is None:
+        return
     entry_id = profile_entries.change(conn, uid, column, old, new, actor=actor, projection_id=rid)
     _clear_new_evidence(conn, entry_id)
 
@@ -266,8 +325,9 @@ def _clear_new_evidence(conn, entry_id: str) -> None:
 
 def _edit_ledger(conn, spec: dict[str, Any], uid: str, row: dict[str, Any],
                  changes: dict[str, Any], actor: str) -> list[str]:
-    if set(changes) != {'ledger', 'index', 'old', 'new'}:
-        raise ValueError('改四账要正好给 ledger/index/old/new 四项')
+    deleting = changes.get('delete') is True
+    if set(changes) != {'ledger', 'index', 'old', 'delete' if deleting else 'new'}:
+        raise ValueError('改四账要正好给 ledger/index/old/new；删单项要正好给 ledger/index/old/delete:true')
     ledger = changes['ledger']
     if not isinstance(ledger, str) or ledger not in LEDGERS:
         raise ValueError('ledger 只能是 traits/facts/topics/pending')
@@ -275,7 +335,7 @@ def _edit_ledger(conn, spec: dict[str, Any], uid: str, row: dict[str, Any],
     if type(index) is not int or index < 0:
         raise ValueError('index 必须是非负整数')
     old = _value('old', changes['old'], 1, 600, 'text')
-    new = _value('new', changes['new'], 1, 600, 'text')
+    new = None if deleting else _value('new', changes['new'], 1, 600, 'text')
     if old == new:
         raise ValueError('新旧值一样，没有要改的')
     try:
@@ -287,12 +347,32 @@ def _edit_ledger(conn, spec: dict[str, Any], uid: str, row: dict[str, Any],
     if index >= len(items) or items[index] != old:
         raise RevisionConflict('索引或旧值对不上（可能刚被改过），重新 inspect 再改')
     raw = row[ledger]
-    # 与既有账本同一套纠正历史：旧值标 corrected、新值进 current；actor 是真实维护身份。
+    if deleting:
+        del items[index]
+    else:
+        items[index] = new
     from . import profile_entries
     if profile_entries.installed(conn):
-        entry_id = profile_entries.change(conn, uid, ledger, old, new, actor=actor)
-        _clear_new_evidence(conn, entry_id)
-    items[index] = new
+        if old not in items:
+            entry_id = profile_entries.change(conn, uid, ledger, old, new, actor=actor,
+                                             action='revoked' if deleting else 'corrected')
+            if not deleting:
+                _clear_new_evidence(conn, entry_id)
+        elif not deleting and not any(r['column_name'] == ledger and r['content'] == new
+                                      and r['status'] == 'current' for r in profile_entries.latest(conn, uid)):
+            # 剩余同文旧项仍有效；只记录新项，不替它伪造一次旧值纠正。
+            conn.execute('INSERT INTO profile_entries VALUES (?,?,?,?,?,?,?,?,?,?)',
+                         (profile_entries.uuid.uuid4().hex, 1, uid, ledger, new, 'current',
+                          '[]', actor, None, None))
+    if deleting:
+        if old not in items and profile_entries.classifications_installed(conn):
+            conn.execute('DELETE FROM profile_classifications WHERE uid=? AND source=? AND content=? AND projection_id=-1',
+                         (uid, ledger, old))
+    else:
+        section = profile_entries.classification_sections(conn, uid).get((ledger, old, -1))
+        if section is None:
+            section = {'traits': 2, 'facts': 4, 'topics': 5, 'pending': 6}[ledger]
+        profile_entries.set_classification(conn, uid, ledger, new, section, projection_id=-1)
     cur = conn.execute(
         f'UPDATE people SET {ledger}=? WHERE uid=? AND {ledger}=?',
         (json.dumps(items, ensure_ascii=False), uid, raw),
@@ -330,6 +410,35 @@ def _invalidate(conn, spec: dict[str, Any], rid: Any, changed: dict[str, Any]) -
 # ---------------------------------------------------------------- 读取细节
 
 
+def _file_kb(kind: str) -> bool:
+    if kind.strip() != 'kb':
+        return False
+    from . import corpus
+    return not corpus._kb_safe_mode()
+
+
+def _kb_public(doc: dict[str, Any]) -> dict[str, Any]:
+    from pathlib import Path
+    from .paths import get_paths
+    return dict(doc, table='kb', revision=doc['content_hash'], file_backed=True,
+                expected_sha256=doc['content_hash'], when_ms=int(doc.get('ts_ms') or 0),
+                workspace_path=Path(doc['path']).relative_to(get_paths().workspace_dir).as_posix())
+
+
+def _kb_read(record_id: Any) -> dict[str, Any]:
+    from . import corpus
+    if isinstance(record_id, bool) or record_id is None or not str(record_id).strip():
+        raise ValueError('record_id 必填：旧数字 id 或完整 doc_id')
+    raw = str(record_id).strip()
+    if not _REVISION.fullmatch(raw):
+        raw = str(_rid(KINDS['kb'], record_id))
+    for doc in corpus._kb_documents():
+        if raw in (str(doc['id']), doc['doc_id']):
+            return _kb_public(doc)
+    raise LookupError(f'当前在用知识 MD 里没有这条记录：{record_id}；'
+                      '已移走或删除的条目不在用，旧数据库仅保留历史，不会重新导出。')
+
+
 def _public(row: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
     item = {k: v for k, v in row.items() if k != 'dedup'}
     item['id'] = row[spec['pk']]
@@ -352,6 +461,8 @@ def _need(kind: Any) -> dict[str, Any]:
     if spec is None:
         hint = '；'.join(f'{k}={v}' for k, v in EXCLUDED.items())
         raise ValueError('没有这个记忆类型：' + (key or '（空）') + '；可改的有：' + '、'.join(KINDS) + '。不在这里：' + hint)
+    if _file_kb(key):
+        return spec
     if not _table(db.scalar("SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name=?",
                            (spec['table'],), default=0), 1):
         raise ValueError(f'{spec["label"]}（{key}）这个类型还没启用：库里还没有它的表')

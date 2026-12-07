@@ -26,7 +26,7 @@ class DownloadError(ValueError):
     """Messages are fixed codes, never remote input."""
 
 
-def parse_url(url: str):
+def parse_url(url: str, *, allowed_ports=(80, 443)):
     try:
         if (not isinstance(url, str) or not url or len(url) > 8192
                 or any(ord(c) <= 32 or ord(c) == 127 for c in url) or '\\' in url):
@@ -37,7 +37,7 @@ def parse_url(url: str):
             raise ValueError
         host = p.hostname.encode('idna').decode('ascii')
         port = p.port if p.port is not None else (443 if p.scheme == 'https' else 80)
-        if port not in (80, 443) or p.netloc.endswith(':'):
+        if port not in allowed_ports or p.netloc.endswith(':'):
             raise ValueError
         authority = f'[{host}]' if ':' in host else host
         if port != (443 if p.scheme == 'https' else 80):
@@ -173,7 +173,7 @@ def download(url: str, root: Path, check=lambda: None) -> Path:
 
 
 def download_resource(url: str, root: Path, check=lambda: None, *, max_bytes=MAX_BYTES,
-                      deadline=DEADLINE, headers=None, allowed_host=None) -> Path:
+                      deadline=DEADLINE, headers=None, allowed_host=None, allowed_ports=(80, 443)) -> Path:
     """Service-controlled limits/headers; each redirect still uses pinned public DNS."""
     headers = dict(headers or {})
     if any(not isinstance(k, str) or not isinstance(v, str) or
@@ -195,10 +195,10 @@ def download_resource(url: str, root: Path, check=lambda: None, *, max_bytes=MAX
     path = None
     try:
         remaining()
-        parse_url(url)
+        parse_url(url, allowed_ports=allowed_ports)
         path = _reserve(Path(root))
         for hop in range(MAX_REDIRECTS + 1):
-            scheme, host, port, authority, target = parse_url(url)
+            scheme, host, port, authority, target = parse_url(url, allowed_ports=allowed_ports)
             if allowed_host is not None and not allowed_host(host):
                 raise DownloadError('file_host_blocked')
             family, socktype, proto, _, address = _resolve(host, port, remaining)
@@ -225,7 +225,7 @@ def download_resource(url: str, root: Path, check=lambda: None, *, max_bytes=MAX
                     if not location or hop == MAX_REDIRECTS:
                         raise DownloadError('file_redirect_limit')
                     url = urljoin(url, location)
-                    if scheme == 'https' and parse_url(url)[0] != 'https':
+                    if scheme == 'https' and parse_url(url, allowed_ports=allowed_ports)[0] != 'https':
                         raise DownloadError('file_redirect_downgrade')
                     continue
                 if response.status != 200:

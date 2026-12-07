@@ -17,6 +17,7 @@ from .study_batch import BatchWrite
 from .mirror_projection import projected, write_scope
 from .db import _batch_one, _write_scope
 
+import sqlite3
 from typing import Any, Iterable, Sequence
 
 from .db import bump_stat, mirror, one, rows, run, scalar, tx
@@ -369,7 +370,7 @@ def corpus_report() -> dict[str, Any]:
 
 
 @projected
-def kb_keep(title: str, body: str, *, source: str = "", tags: Sequence[str] | None = None,
+def _legacy_kb_keep(title: str, body: str, *, source: str = "", tags: Sequence[str] | None = None,
             where_key: str = "", _batch: BatchWrite | None = None, _evidence: str = "") -> int:
     """Write knowledge; duplicate returns id, never re-signs an existing row."""
     from contextlib import nullcontext
@@ -394,39 +395,104 @@ def kb_keep(title: str, body: str, *, source: str = "", tags: Sequence[str] | No
     return kid
 
 
+def kb_keep(title: str, body: str, *, source: str = "", tags: Sequence[str] | None = None,
+            where_key: str = "", _batch: BatchWrite | None = None, _evidence: str = "") -> int:
+    kid = _legacy_kb_keep(title, body, source=source, tags=tags, where_key=where_key,
+                          _batch=_batch, _evidence=_evidence)
+    if _batch is None:
+        _sync_kb_files()
+    return kid
+
+
+def _sync_kb_files() -> None:
+    from . import knowledge_files, kb_provenance
+    from .db import ro
+    with ro() as conn:
+        if kb_provenance.active(conn):
+            return  # Existing signed-source readers remain authoritative in safe mode.
+        result = knowledge_files.migrate_legacy(conn)
+    if result["sync"].get("complete") is False:
+        raise RuntimeError("knowledge file sync incomplete")
+    if result.get("conflicts"):
+        raise RuntimeError(f"knowledge migration conflicts: {result['conflicts']}")
+
+
+def _kb_documents() -> list[dict[str, Any]]:
+    from . import knowledge_files
+    _sync_kb_files()
+    return [dict(doc, doc_id=doc["id"], id=doc.get("legacy_id") or doc["id"])
+            for doc in knowledge_files._documents()]
+
+
+def _kb_safe_mode() -> bool:
+    from . import kb_provenance
+    from .db import ro
+    with ro() as conn:
+        return kb_provenance.active(conn)
+
+
 def kb_list(*, keyword: str = "", limit: int = 100) -> list[dict[str, Any]]:
+    if _kb_safe_mode():
+        if keyword:
+            return rows("SELECT * FROM kb WHERE title LIKE ? OR body LIKE ? ORDER BY ts_ms DESC LIMIT ?",
+                        (f"%{keyword}%", f"%{keyword}%", int(limit)))
+        return rows("SELECT * FROM kb ORDER BY ts_ms DESC LIMIT ?", (int(limit),))
+    docs = _kb_documents()
     if keyword:
-        return rows(
-            "SELECT * FROM kb WHERE title LIKE ? OR body LIKE ? ORDER BY ts_ms DESC LIMIT ?",
-            (f"%{keyword}%", f"%{keyword}%", int(limit)),
-        )
-    return rows("SELECT * FROM kb ORDER BY ts_ms DESC LIMIT ?", (int(limit),))
+        docs = [doc for doc in docs if keyword.lower() in (doc["title"] + " " + doc["body"]).lower()]
+    return sorted(docs, key=lambda doc: doc["ts_ms"], reverse=True)[:int(limit)]
 
 
-def kb_search(query: str, *, limit: int = 3, min_score: float = 0.02) -> list[dict[str, Any]]:
-    """查知识库：关键字粗筛 + jaccard 精排。"""
-
-    kws = extract_keywords(query, limit=6)
-    if not kws:
-        return []
-    clause = " OR ".join(["title LIKE ?"] * len(kws) + ["body LIKE ?"] * len(kws))
-    args = [f"%{k}%" for k in kws] + [f"%{k}%" for k in kws]
-    cands = rows(f"SELECT * FROM kb WHERE {clause} ORDER BY ts_ms DESC LIMIT 80", tuple(args))
-    scored = [(jaccard(query, f"{c['title']} {str(c['body'])[:400]}"), c) for c in cands]
-    scored.sort(key=lambda x: -x[0])
-    out = [c for s, c in scored[:limit] if s > min_score]
-    if out:
-        with tx() as conn:
-            for c in out:
-                conn.execute("UPDATE kb SET hits=hits+1 WHERE id=?", (int(c["id"]),))
-    return out
+def kb_search(query: str, *, limit: int = 3, min_score: float = 0.02, where_key: str = "") -> list[dict[str, Any]]:
+    """检索当前知识MD分块；向量失败时保留关键词检索。"""
+    if _kb_safe_mode():
+        kws = extract_keywords(query, limit=6)
+        if not kws:
+            return []
+        clause = " OR ".join(["title LIKE ?"] * len(kws) + ["body LIKE ?"] * len(kws))
+        args = [f"%{keyword}%" for keyword in kws] * 2
+        cands = rows(f"SELECT * FROM kb WHERE {clause} ORDER BY ts_ms DESC LIMIT 80", tuple(args))
+        scored = sorted(((jaccard(query, f"{row['title']} {str(row['body'])[:400]}"), row)
+                         for row in cands), key=lambda item: -item[0])
+        out = [row for score, row in scored[:limit] if score > min_score]
+        if out:
+            with tx() as conn:
+                for row in out:
+                    conn.execute("UPDATE kb SET hits=hits+1 WHERE id=?", (int(row["id"]),))
+        return out
+    from . import knowledge_files, knowledge_vectors
+    docs = {doc["doc_id"]: doc for doc in _kb_documents()}
+    chunks = knowledge_files._chunks()
+    try:
+        sims = knowledge_vectors.semantic_scores(query, chunks, where_key=where_key)
+    except Exception:
+        sims = {}
+    ranked = []
+    for chunk in chunks:
+        doc = docs.get(chunk["doc_id"])
+        if doc is None:
+            continue
+        score = max(jaccard(query, chunk["title"] + " " + chunk["heading"] + " " + chunk["content"]),
+                    float(sims.get(chunk["id"], 0)))
+        if score > min_score:
+            ranked.append((score, dict(doc, body=chunk["content"], heading=chunk["heading"])))
+    ranked.sort(key=lambda item: -item[0])
+    out, seen = [], set()
+    for score, doc in ranked:
+        if doc["doc_id"] not in seen:
+            seen.add(doc["doc_id"])
+            if knowledge_files.matches_hash(doc["doc_id"], doc["content_hash"]):
+                out.append(doc)
+        if len(out) >= max(0, int(limit)):
+            break
+    return out if limit > 0 else []
 
 
 def chat_kb_search(query: str, *, where_key: str = "", limit: int = 3, min_score: float = 0.02) -> list[dict[str, Any]]:
     """Shared knowledge references use the existing ranking implementation."""
     candidates = _shared_candidates('kb')
     if candidates is None:
-        return kb_search(query, limit=limit, min_score=min_score)
+        return kb_search(query, limit=limit, min_score=min_score, where_key=where_key)
     scored = sorted(((jaccard(query, c['title']+' '+c['body'][:400]), c) for c in candidates), key=lambda x: -x[0])
     return [c for score, c in scored[:limit] if score > min_score]
 
@@ -449,33 +515,43 @@ def _shared_candidates(kind):
         return out
 
 
-def kb_forget(kid: int) -> bool:
-    if not one("SELECT id FROM kb WHERE id=?", (int(kid),)):
-        return False
-    run("DELETE FROM kb WHERE id=?", (int(kid),))
-    return True
+def kb_forget(kid: int | str) -> bool:
+    if _kb_safe_mode():
+        if not one("SELECT id FROM kb WHERE id=?", (int(kid),)):
+            return False
+        run("DELETE FROM kb WHERE id=?", (int(kid),))
+        return True
+    from . import knowledge_files
+    for doc in _kb_documents():
+        if str(doc["id"]) == str(kid) or doc["doc_id"] == str(kid):
+            return knowledge_files.delete(doc["doc_id"])
+    return False
 
 
 def kb_block(query: str, *, limit: int = 2, max_chars: int = 700, where_key: str = "") -> str:
     """把命中的知识库条目拼成一段进提示词。"""
 
-    hits = chat_kb_search(query, limit=limit, where_key=where_key) if query else []
+    try:
+        hits = chat_kb_search(query, limit=limit, where_key=where_key) if query else []
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        return f"【知识库读取不可用：{type(exc).__name__}；未据此判断没有知识】"
     if not hits:
         return ""
-    lines = [f"- {h['title']}：{truncate(str(h['body']), 220)}" for h in hits]
+    lines = [f"- {h['title']}（{h.get('path') or '旧知识库'} / {h.get('heading') or '正文'}）：{truncate(str(h['body']), 220)}" for h in hits]
     return "【知识库里查到的】\n" + truncate("\n".join(lines), max_chars)
 
 
 def kb_stats() -> dict[str, Any]:
-    total = int(scalar("SELECT COUNT(*) FROM kb", default=0) or 0)
+    docs = (rows("SELECT * FROM kb ORDER BY ts_ms DESC") if _kb_safe_mode()
+            else sorted(_kb_documents(), key=lambda doc: doc["ts_ms"], reverse=True))
     tags: dict[str, int] = {}
-    for r in rows("SELECT tags FROM kb LIMIT 500"):
-        for t in str(r["tags"] or "").split(","):
-            t = t.strip()
-            if t:
-                tags[t] = tags.get(t, 0) + 1
+    for doc in docs:
+        values = doc["tags"] if isinstance(doc["tags"], list) else str(doc["tags"] or "").split(",")
+        for tag in values:
+            if tag.strip():
+                tags[tag.strip()] = tags.get(tag.strip(), 0) + 1
     return {
-        "总数": total,
-        "按标签": dict(sorted(tags.items(), key=lambda x: -x[1])[:12]),
-        "最近": [str(r["title"]) for r in rows("SELECT title FROM kb ORDER BY ts_ms DESC LIMIT 5")],
+        "总数": len(docs),
+        "按标签": dict(sorted(tags.items(), key=lambda item: -item[1])[:12]),
+        "最近": [str(doc["title"]) for doc in docs[:5]],
     }

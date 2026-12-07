@@ -166,6 +166,7 @@ def add_impression(
     who: str,
     content: str,
     *,
+    section: int | str,
     nickname: str = "",
     kind: str = "印象",
     ts_ms: int | None = None,
@@ -174,8 +175,9 @@ def add_impression(
     _evidence: str = "",
     _quotes: list | None = None,
 ) -> int:
-    """记一条印象；来源与正本同事务，schema/reader均须显式启用。"""
-
+    """记一条显式分栏印象；正文、分类、可选证据在同一事务提交。"""
+    from . import profile_entries
+    section = profile_entries.validate_section(section)
     content = (content or "").strip()
     if not content:
         return 0
@@ -185,7 +187,8 @@ def add_impression(
     from .message_provenance import existing_writer, _hash
     from .db import db_path
 
-    # Never install schema here; use the original batch transaction if supplied.
+    # Reuse the original transaction. Only the classification table may be created;
+    # provenance and evidence journals still require explicit installation.
     with (existing_writer(db_path()) if _batch is None else nullcontext(_batch._conn)) as conn:
         installed = provenance.schema_present(conn)
         key = (dedup_key("imp-v2", who, _hash([content, _evidence])) if installed
@@ -194,9 +197,11 @@ def add_impression(
                            'VALUES (?,?,?,?,?,?) ON CONFLICT(dedup) DO NOTHING',
                            (ts, str(who), nickname, kind, truncate(content, 600, ""), key))
         rid = cur.lastrowid if cur.rowcount == 1 else 0
+        stored = conn.execute('SELECT id,content FROM impressions WHERE dedup=?', (key,)).fetchone()
+        profile_entries.set_classification(conn, str(who), 'impression', stored[1], section,
+                                           projection_id=stored[0])
         if rid and installed and _evidence:
             provenance.persist(conn, rid, content, _evidence)
-        from . import profile_entries
         if rid and _evidence and profile_entries.installed(conn):
             profile_entries.add(conn, str(who), 'impression', truncate(content, 600, ''),
                                 quotes=_quotes, encoded=_evidence, projection_id=rid)
@@ -343,7 +348,7 @@ def recent_turns(where_key: str, limit: int = 8) -> list[dict[str, Any]]:
     """某个会话最近的几轮问答（按时间正序返回，装提示词用）。"""
 
     out = rows(
-        "SELECT ts_ms, who, text, reply FROM turns WHERE where_key=? AND reply<>'' ORDER BY ts_ms DESC LIMIT ?",
+        "SELECT ts_ms, who, text, reply, tags FROM turns WHERE where_key=? AND reply<>'' ORDER BY ts_ms DESC LIMIT ?",
         (where_key, int(limit)),
     )
     out.reverse()
@@ -448,7 +453,8 @@ def delete_impression(iid: int) -> int:
 
 def _current_impressions(conn, records):
     from . import profile_entries
-    return [r for r in records if profile_entries.visible_values(conn, str(r['who']), 'impression', [r['content']])]
+    return [r for r in records if profile_entries.visible_values(
+        conn, str(r['who']), 'impression', [r['content']], projection_id=r['id'])]
 
 
 def safe_impressions_active() -> bool:

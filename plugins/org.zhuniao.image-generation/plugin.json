@@ -2,7 +2,7 @@
   "id": "org.zhuniao.image-generation",
   "名字": "独立生图",
   "版本": "1.0.0",
-  "说明": "独立配置 OpenAI 兼容生图服务；保存到图库，不自动发送。",
+  "说明": "本地 ComfyUI MOSS/Anima 生图；保存到图库，不自动发送。",
   "入口": "main.py",
   "开关": true
 }

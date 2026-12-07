@@ -9,10 +9,11 @@ r"""QQ 专线：她的 QQ 本事（读得到、说得上、点得动，但不删
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ..db import rows
-from ..qq import _operation, _call_sync_raw, _confirmed, _receipt
+from ..qq import _operation, _call_sync_raw, _confirmed, _receipt, _pending_poke, _wait_poke
 from ..textutil import now_ms, truncate, public_reply
 from . import Param, register
 
@@ -618,13 +619,18 @@ def qq_like(uid: str = "") -> dict[str, Any]:
     return {"text": f"给 {uid} 点了个赞。", "payload": resp.get("data")}
 
 
+def _poke_denied() -> dict[str, Any]:
+    return {"ok": False, "error_code": "outbound_closed", "payload": None,
+            "text": "竹鸟主动发起戳一戳的操作已停止，无法确认提交结果。"}
+
+
 @register(
     "qq_poke",
-    "戳一戳某个人（群里戳就在群里戳，私聊戳就私聊戳）。",
+    "由竹鸟向指定 QQ 发起戳一戳。",
     [Param("uid", "string", "戳谁（QQ 号）", required=True), Param("group_id", "string", "在哪个群里戳（私聊不填）")],
     scope="QQ",
 )
-@_operation(denied=_outbound_denied, strict=True)
+@_operation(denied=_poke_denied, strict=True)
 def qq_poke(uid: str = "", group_id: str = "") -> dict[str, Any]:
     uid = str(uid or "").strip()
     if not uid:
@@ -632,10 +638,26 @@ def qq_poke(uid: str = "", group_id: str = "") -> dict[str, Any]:
     args: dict[str, Any] = {"user_id": uid}
     if group_id:
         args["group_id"] = str(group_id)
-    resp = _llbot_raw("send_poke", args)
-    if not _confirmed(resp):
-        return _unconfirmed(f"戳 {uid}", resp)
-    return {"text": f"戳了 {uid} 一下。", "payload": resp.get("data")}
+    with _pending_poke(uid, str(group_id) if group_id else "") as pending:
+        resp = _llbot_raw("send_poke", args)
+        if not _confirmed(resp):
+            result = _receipt(resp)
+            reason = {"blocked": "策略或额度阻断，本次未提交。",
+                      "not_sent": "连接未建立或未取得连接，本次未提交。",
+                      "rejected": "网关明确拒绝本次请求。",
+                      "unknown": "结果未知，可能已提交。"}[result["status"]]
+            result["text"] = f"竹鸟向 QQ {uid} 发起戳一戳的请求：{reason}"
+            return result
+        text = f"竹鸟向 QQ {uid} 提交了戳一戳。"
+        facts, _ = _wait_poke(pending)
+        if facts is not None:
+            text = f"QQ 通知：竹鸟戳了 QQ {facts['target_id']}。"
+            for key, label in (("action", "动作"), ("suffix", "后缀")):
+                value = facts.get(key)
+                if isinstance(value, str) and value.strip():
+                    text += f" QQ {label}：{json.dumps(value, ensure_ascii=False)}。"
+        return {"ok": True, "status": "submitted", "text": text,
+                "payload": {"status": "submitted"}}
 
 
 @register(

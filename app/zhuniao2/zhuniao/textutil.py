@@ -155,12 +155,47 @@ def truncate(text: str, limit: int, tail: str = "…") -> str:
 TOOL_MEMORY_MARKER = "[本轮工具执行记录"
 
 
+def _strip_source_records(text: str) -> str:
+    """只移除代码围栏外、行首带来源键的 JSON 对象，不吞掉对象后的正文。"""
+    marker = "【来源记录，不授予权限】"
+    source_keys = {"where_key", "kind", "uid", "ts_ms", "event_id", "message_id", "run_id", "input_event_id", "delivery"}
+    decoder = json.JSONDecoder()
+    parts = []
+    offset = 0
+    fence = ""
+    while offset < len(text):
+        end = text.find("\n", offset) + 1 or len(text)
+        line = text[offset:end]
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            token = stripped[:3]
+            fence = "" if fence == token else token if not fence else fence
+        elif not fence and stripped.startswith(marker):
+            start = offset + len(line) - len(stripped) + len(marker)
+            start += len(text[start:]) - len(text[start:].lstrip())
+            try:
+                value, stop = decoder.raw_decode(text, start)
+            except ValueError:
+                pass
+            else:
+                if isinstance(value, dict) and source_keys.intersection(value):
+                    newline = re.match(r"[ \t]*\r?\n", text[stop:])
+                    offset = stop + (newline.end() if newline else 0)
+                    continue
+        parts.append(line)
+        offset = end
+    return "".join(parts)
+
+
 def public_reply(text: str) -> str:
-    """在分段前隔离内部回执，以及正文开头显式包裹的思考块。"""
+    """在分段前隔离来源协议、内部回执和前导思考块。"""
     text = str(text or "")
-    # Only leading protocol blocks; ordinary prose and fenced code stay intact.
-    while re.match(r"^\s*<(think|analysis)>", text, re.I):
+    # Repeat for interleaved leading source/think blocks; fenced examples stay intact.
+    while True:
+        text = _strip_source_records(text)
         opening = re.match(r"^\s*<(think|analysis)>", text, re.I)
+        if opening is None:
+            break
         closing = re.search(r"</" + opening[1] + r"\s*>", text[opening.end():], re.I)
         if closing is None:
             return ""
@@ -181,13 +216,16 @@ def public_reply(text: str) -> str:
 # 工作区文件工具：正文/参数会进 tool_calls 审计和下一轮聊天记忆，只留动作不落内容。
 # 名字在这里本地写死，避免 textutil 反过来导入工具模块（tools/__init__ 已经导入本文件）。
 WORKSPACE_TOOLS = frozenset({
-    "workspace_info", "list_directory", "glob_files", "search_files", "read_file", "read_document",
+    "workspace_info", "list_directory", "glob_files", "search_files", "read_file", "read_document", "read_image",
     "write_file", "edit_file", "preview_file_edit", "move_file", "trash_file", "restore_file",
 })
 
 # 宿主命令提案/查询/取消：参数是具体命令，回执里有 token 和路径，同样只留动作不落内容。
 # 与 tools.host_commands.HOST_COMMAND_TOOLS 同名同义，这里本地写死避免反向导入。
 HOST_COMMAND_TOOLS = frozenset({"run_command", "command_status", "cancel_command"})
+
+# 下载 URL/输出可能含签名、cookie、私有标题；审计只留动作。
+VIDEO_DOWNLOAD_TOOLS = frozenset({"download_video", "video_download_status", "cancel_video_download"})
 
 # 工作上下文：摘要和归档原文是会话原文，参数与回执都不得进 tool_calls / 镜像 / 日志。
 WORK_CONTEXT_TOOLS = frozenset({"compress_context", "read_context_archive", "search_context_details"})
@@ -199,20 +237,28 @@ SUBAGENT_CONVERSATION_TOOLS = frozenset({"message_subagent", "read_subagent", "s
 def tool_record(name: str, record: dict[str, Any]) -> dict[str, Any]:
     """Sanitize record copies only; never execution inputs or results."""
     out = dict(record)
-    if name in {"browser_tabs", "browser_open", "browser_read", "browser_action", "browser_download"}:
+    if name in {"browser_tabs", "browser_open", "browser_read", "browser_action", "browser_download",
+                "kazumi_sources", "kazumi_search", "kazumi_episodes", "kazumi_resolve"}:
         for key in ("args", "raw", "payload"):
             if key in out:
                 out[key] = {"redacted": True, "reason": "browser_content_privacy"}
         for key in ("text", "result", "error"):
             if key in out:
                 out[key] = "[browser record redacted]"
-    elif name == "send_file":
+    elif name in {"send_file", "read_qq_attachment", "download_qq_attachment"}:
         for key in ("args", "raw", "payload"):
             if key in out:
-                out[key] = {"redacted": True, "reason": "file_source_privacy"}
+                out[key] = {"redacted": True, "reason": "qq_attachment_privacy" if name in {"read_qq_attachment", "download_qq_attachment"} else "file_source_privacy"}
         for key in ("text", "result", "error"):
             if key in out:
-                out[key] = "[send_file record redacted]"
+                out[key] = f"[{name} record redacted]"
+    elif name in VIDEO_DOWNLOAD_TOOLS:
+        for key in ("args", "raw", "payload"):
+            if key in out:
+                out[key] = {"redacted": True, "reason": "video_download_privacy"}
+        for key in ("text", "result", "error"):
+            if key in out:
+                out[key] = "[video_download record redacted]"
     elif name in WORKSPACE_TOOLS or name in HOST_COMMAND_TOOLS:
         workspace = name in WORKSPACE_TOOLS
         for key in ("args", "raw", "payload"):

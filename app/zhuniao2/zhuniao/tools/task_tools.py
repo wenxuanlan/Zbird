@@ -15,7 +15,7 @@ from . import Param, register
 
 @register(
     "start_task",
-    "登记多步任务；只有主人本轮真实交办可开启后台自续，false仅登记。",
+    "登记多步任务；本轮用户真实交办可开启后台自续，false仅登记。",
     [Param("goal", "string", "要干什么（一句话）", required=True),
      Param("next_step", "string", "下一步具体做什么", required=True),
      Param("self_continue", "bool", "没人催的时候要不要自己接着干", default=True)],

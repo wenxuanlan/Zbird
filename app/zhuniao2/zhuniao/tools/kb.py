@@ -14,18 +14,8 @@ from ..textutil import truncate
 from . import Param, register
 
 
-@register(
-    "save_knowledge",
-    "往自己的知识库里记一条能复用的知识（机制、做法、资料、结论，一两百字）。"
-    "只记「以后还用得上」的东西；闲聊里的事实属于记忆，不要往这里塞。",
-    [
-        Param("标题", "string", "这条知识叫什么，几个字", required=True),
-        Param("内容", "string", "知识正文，写清机制/做法/结论，100~300 字", required=True),
-        Param("标签", "string", "分类，比如 游戏/技术/生活"),
-    ],
-    scope="知识",
-)
 def save_knowledge(标题: str = "", 内容: str = "", 标签: str = "", *, where_key: str = "") -> dict[str, Any]:
+    """旧内部调用兼容；新知识用现有 write_file/edit_file 编辑知识库MD。"""
     title = str(标题 or "").strip()
     body = str(内容 or "").strip()
     if len(body) < 20:
@@ -56,6 +46,7 @@ def search_knowledge(关键词: str = "", 条数: int = 3, *, where_key: str = "
         return {"ok": True, "说明": f"知识库里没有跟「{truncate(q, 20)}」对得上的条目"}
     lines = [f"知识库里查到 {len(hits)} 条："]
     for h in hits:
-        lines.append(f"- #{h['id']}【{h['title']}】{truncate(str(h['body']), 200)}（来源：{h['source'] or '不清楚'}）")
+        location = str(h.get('path') or '旧知识库') + (f" / {h['heading']}" if h.get('heading') else '')
+        lines.append(f"- #{h['id']}【{h['title']}】{truncate(str(h['body']), 200)}（路径/章节：{location}；来源：{h['source'] or '不清楚'}）")
     return {"ok": True, "说明": "\n".join(lines), "条数": len(hits)}
 

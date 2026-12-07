@@ -3,7 +3,7 @@
 记录落在现有 SQLite 的 meta 表（固定命名空间 + uuid id），每次使用都重新读库校验；
 重启后仍有效，撤销幂等。
 
-只有可信管理入口（后续管理页 / QQ 主人入口）才能调用 issue / revoke。本模块不是 LLM
+issue / revoke 由可信入口绑定真实身份后调用。本模块不是 LLM
 工具，不得注册进 tools；模型或插件传来的位置参数/工具名不能改变 owner / session_id
 身份，身份只能由入口自己填。
 
@@ -21,7 +21,7 @@ import uuid
 from typing import Any
 
 from . import db
-from .textutil import HOST_COMMAND_TOOLS, WORKSPACE_TOOLS, now_ms as _now_ms
+from .textutil import now_ms as _now_ms
 
 #: meta 键固定命名空间，后接 uuid4 hex；list 用同一前缀扫描。
 KEY_PREFIX = "work_authorization:"
@@ -29,17 +29,8 @@ KEY_PREFIX = "work_authorization:"
 #: 授权上限 24 小时；到期由 require 现场判断，不在写路径自动续期。
 MAX_TTL_MS = 24 * 60 * 60 * 1000
 
-#: 明确允许的额外工具。除此之外一律拒绝，不因工具注册表出现新 danger 而自动放行。
-#: 续聊三件套与可恢复上下文的实际注册名（2026-10-24 负责人确认）；任务工具取
-#: tools/task_tools.py 实际注册名。restore/回滚类上下文工具只留给管理入口，不在此处，
-#: 避免模型自己回滚丢进度；resume_task 会把引擎递归再跑一轮，也不放行；start_task 未获授权。
-EXTRA_TOOLS = frozenset({
-    "current_time", "web_search", "web_read", "spawn_subagent",
-    "message_subagent", "read_subagent", "stop_subagent",
-    "compress_context", "read_context_archive",
-    "my_tasks", "task_progress", "advance_task", "finish_task", "give_up_task",
-})
-ALLOWED_TOOLS = frozenset(WORKSPACE_TOOLS) | frozenset(HOST_COMMAND_TOOLS) | EXTRA_TOOLS
+# 工具能力取当前注册表，包含 danger、消息与任务工具；不另设静态研究或递归限制。
+# record.tools 仅是该任务的显式选择，不是身份等级；新增注册工具不会扩大旧授权。
 
 _FIELDS = ("id", "owner", "session_id", "scope_note", "tools", "issued_ms",
            "expires_ms", "revoked_ms", "host_full_account_ack")
@@ -67,9 +58,11 @@ def _tools(value: Any) -> list[str]:
         raise ValueError("tools 必须全部是字符串")
     if len(set(value)) != len(value):
         raise ValueError("tools 不允许重复")
-    unknown = sorted(set(value) - ALLOWED_TOOLS)
+    from .tools import tool_snapshot  # 延迟导入，避免工具登记与执行上下文的循环依赖。
+
+    unknown = sorted(set(value) - tool_snapshot().keys())
     if unknown:
-        raise ValueError("tools 含未白名单工具: " + ", ".join(unknown))
+        raise ValueError("tools 含未注册工具: " + ", ".join(unknown))
     return list(value)
 
 
@@ -226,6 +219,8 @@ def require(
     expires_ms = record.get("expires_ms")
     if type(expires_ms) is not int or moment >= expires_ms:
         raise PermissionError("授权已过期")
-    if tool not in ALLOWED_TOOLS or tool not in (record.get("tools") or []):
+    from .tools import tool_snapshot
+
+    if tool not in (record.get("tools") or []) or tool not in tool_snapshot():
         raise PermissionError("工具不在授权范围内")
     return _copy(record)

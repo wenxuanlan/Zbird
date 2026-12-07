@@ -45,7 +45,7 @@ export default function Tools() {
       const got=await api.post<Record<string,any>>(路径,{ 说: 试话 });
       set问答(got);
       if(路径==='/think') set对话(String(got['话']||''));
-      toast(路径==='/think'? '她想完了':'参谋算完了','ok');
+      toast(路径==='/think'? '她想完了':'已查看准备信息','ok');
     } catch(e) {
       toast(errText(e),'bad');
     } finally {
@@ -105,7 +105,7 @@ export default function Tools() {
             ):<p className="text-mute">尚无回执。执行工具后在这里核对结果。</p>}
           </Card>
 
-          <Card title="试一试：她会怎么接话" extra={<span className="text-mute">先说参谋怎么想，再让她真开口</span>}>
+          <Card title="试一试：输入准备与模型试答" extra={<span className="text-mute">准备信息不预测是否回复；模型试答会真实调用模型与工具</span>}>
             <textarea
               aria-label="试说内容" value={试话}
               onChange={(e) => set试话(e.target.value)}
@@ -114,7 +114,7 @@ export default function Tools() {
             />
             <div className="mt-2 flex gap-2">
               <Btn disabled={跑着} onClick={() => 问她('/plan')}>
-                参谋怎么说
+                查看准备信息
               </Btn>
               <Btn kind="primary" disabled={跑着} onClick={() => 问她('/think')}>
                 让她真的想一遍
@@ -129,7 +129,7 @@ export default function Tools() {
                 </div>
               </div>
             ):null}
-            {问答?.['沉默']!==undefined? (
+            {问答?.['输入准备']===true? (
               <pre className="mt-2 max-h-[26vh] overflow-auto border border-line bg-ink px-2 py-1 font-mono whitespace-pre-wrap">
                 {cut(JSON.stringify(问答,null,2),2000)}
               </pre>

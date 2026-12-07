@@ -8,11 +8,9 @@
 - stop_subagent 独立停止：只发停止信号，不 cancel 共享 parent budget；线程真没停
   就如实显示 stopping，不假 clean；
 - 干净上下文——仅显式任务和背景，不自动继承聊天、人格或私人记忆；
-- 只读工具白名单——默认研究三项，不改记忆、不外发、不操作手机、不递归派生或委派 DSH；
-- 显式执行型——调用方明确传 tools 点名工作区文件工具时，分身可以在父已授予、此刻
-  仍放行的范围里改工作目录文件；tools 只收非空字符串数组，名单里任何一项父此刻没有
-  （研究项也算）就整次拒绝，不静默少给；不新增批准、不换批准来源、不扩工具表
-  （权限面只有 execution.DELEGATED_TOOLS 一处，改它等于改权限）；
+- 默认使用父上下文当前 permits 的全部工具；显式 tools 只缩小本次任务的工具选择；
+- tools 只收非空字符串数组，每项都必须是父已授予且此刻仍放行的能力；
+  任何一项不通过就整次拒绝，不静默少给；不新增批准，保留父可信来源用于底层授权复核；
 - 结论进存档，完成后由 Loop 的内部回执回合交给主脑（不外发、不重放）。
 
 持久事实（状态/结论/会话）只写在 meta 表 subagent_conversation:<jid> 与 jobs/tasks 表；
@@ -37,15 +35,9 @@ from zhuniao.textutil import truncate
 
 log = logging.getLogger(__name__)
 
-# 默认拒绝新工具；不能用 where_key="" 代替权限控制（工具可显式指定收件人）。
-# 网页查询保留既有缓存写入；不允许改人格记忆、外发、手机操作或再次委派。
-# read_corpus / recall_memory 会 mark_used 改记忆计数，不能当作纯读取放行。
-# 研究型分身只拿这三项；执行型必须在调用时显式点名，且上限仍是 execution.DELEGATED_TOOLS。
-_READ_ONLY_TOOLS = execution.CHILD_TOOLS
-
 # 存档里的 system 一律不采信；每次续聊由这里重建这一条，brain 也会在 memory_scope
 # 为 none 时强制重建，两处文字保持一致。
-_FIXED_SYSTEM = "完成委派任务，只使用授予的工具；不访问私人记忆，不外发，不再次委派。"
+_FIXED_SYSTEM = "完成委派任务，只使用授予的工具；不自动注入人格或私人历史。"
 _META_PREFIX = "subagent_conversation:"
 _JID_RE = re.compile(r"\Asa[0-9a-f]{32}\Z")
 
@@ -79,11 +71,11 @@ def _injected(job) -> list[dict[str, Any]]:
             for text in subagent_runtime.drain(job.jid)]
 
 
-def _tool_names(raw) -> frozenset[str] | None:
-    """tools 只收非空字符串数组：不传(None)=研究三项；空数组、字符串、其它类型返回 None（整次拒绝）。"""
+def _tool_names(raw, parent) -> frozenset[str] | None:
+    """不传 tools 取父当前全部可用工具；显式只收非空字符串数组。"""
 
     if raw is None:
-        return frozenset(_READ_ONLY_TOOLS)
+        return frozenset(n for n, spec in parent.grants.items() if parent.permits(spec))
     if not isinstance(raw, list) or not raw:
         return None
     names = set()
@@ -95,32 +87,28 @@ def _tool_names(raw) -> frozenset[str] | None:
 
 
 def _check_tools(parent, names: frozenset[str]) -> dict[str, Any] | None:
-    """整次校验：超出权限面、或父上下文此刻不放行，都拒绝；绝不静默少给一个当成放宽。"""
+    """逐项复核父实际 grants、同名 spec 与当前 permits；任何一项不放行就整次拒绝。"""
 
-    outside = sorted(names - execution.DELEGATED_TOOLS)
-    if outside:
-        return {"ok": False,
-                "text": "分身不能用这些工具：" + "、".join(outside)
-                        + "。允许范围只有研究三项与工作区文件工具（read_file、write_file、edit_file 等）。",
-                "payload": None}
     blocked = sorted(n for n in names
-                     if n not in parent.grants or not parent.permits(parent.grants[n]))
+                     if n not in parent.grants or parent.grants[n].name != n
+                     or not parent.permits(parent.grants[n]))
     if blocked:
         return {"ok": False, "text": "父上下文没有授予这些工具：" + "、".join(blocked) + "。",
                 "error_code": "execution_capability_denied", "payload": None}
     return None
 
 
-def _archive_tools(meta: dict[str, Any]) -> frozenset[str] | None:
-    """从存档恢复工具范围：缺字段按老研究三项；损坏、重复或超出权限面返回 None。"""
+def _archive_tools(meta: dict[str, Any], parent) -> frozenset[str] | None:
+    """恢复已存工具名单；旧存档缺字段取父当前全部可用工具，损坏或重复拒绝。"""
 
     if "tools" not in meta:
-        return frozenset(_READ_ONLY_TOOLS)
+        return _tool_names(None, parent)
     raw = meta.get("tools")
-    if not isinstance(raw, list) or not raw or any(not isinstance(n, str) or not n for n in raw):
+    if not isinstance(raw, list) or not raw or any(
+            not isinstance(n, str) or not n.strip() or n != n.strip() for n in raw):
         return None
     names = frozenset(raw)
-    if len(names) != len(raw) or not names <= execution.DELEGATED_TOOLS:
+    if len(names) != len(raw):
         return None
     return names
 
@@ -251,7 +239,7 @@ def _resumable(raw: Any) -> list[dict[str, Any]] | None:
 def _parent_spec(parent, name: str):
     """入口授权：父上下文当前必须仍持有同名 spec（撤销/换版本即拒），防直接调 handler 绕过 guard。"""
 
-    if parent is None or parent.depth != 0:
+    if parent is None:
         return None
     spec = parent.grants.get(name)
     if spec is None or spec.name != name or not parent.permits(spec):
@@ -306,20 +294,16 @@ class Subagent:
         parent = execution.current()
         if _parent_spec(parent, "spawn_subagent") is None:
             return {"ok": False, "text": "分身需要父执行上下文授权。", "error_code": "execution_capability_denied"}
-        names = _tool_names(tools)
+        names = _tool_names(tools, parent)
         if names is None:
-            return {"ok": False, "text": "tools 格式不对：给非空的工具名字符串数组，或不传（默认研究三项）。", "payload": None}
-        executing = bool(names - _READ_ONLY_TOOLS)
-        if tools is not None:
-            # 显式名单研究/执行都整次校验：父此刻没有的工具直接拒绝，不交给 child 静默丢弃。
-            refused = _check_tools(parent, names)
-            if refused is not None:
-                return refused
+            return {"ok": False, "text": "tools 格式不对：给非空的工具名字符串数组，或不传（默认父当前全部可用工具）。", "payload": None}
+        refused = _check_tools(parent, names)
+        if refused is not None:
+            return refused
         try:
-            # 研究型仍走 child()：默认语义一字不变（父没授的研究工具自然拿不到）。
-            child = parent.delegated_child(names) if executing else parent.child(names)
+            child = parent.delegated_child(names)
         except execution.BudgetExceeded:
-            return {"ok": False, "text": "分身深度或共享预算不足。", "error_code": "execution_budget_exhausted"}
+            return {"ok": False, "text": "分身共享预算不足。", "error_code": "execution_budget_exhausted"}
         except PermissionError:
             return {"ok": False, "text": "分身工具授权已失效（撤销、到期或身份不符），没有派出。", "error_code": "execution_capability_denied"}
         if not self._active():
@@ -354,7 +338,7 @@ class Subagent:
             "status": "queued",
             "reason": "",
             "tool_count": 0,
-            "tools": sorted(child.grants),  # 记实际到手名单：默认研究被父收窄时续聊不会自拒
+            "tools": sorted(child.grants),  # 记实际到手名单，续聊严格按存档复核
         }
         raw = _meta_save(jid, meta, "")
         if not raw:
@@ -373,14 +357,14 @@ class Subagent:
             return {"ok": False, "text": "后台执行器没有接住这个分身，没有派出；需人工核实。",
                     "payload": {"tid": tid, "jid": jid}}
         summary = (
-            f"已派出{'执行型' if executing else '只读'}分身：子会话 {jid}（任务 #{tid}）。"
+            f"已派出委派分身：子会话 {jid}（任务 #{tid}）。"
             "它在后台跑，结论出来会作为内部回执交给你，不用在这里等、也不要重复派。"
             "要追问用 message_subagent（运行中会排队，空闲会续接同一份存档）；要停用 stop_subagent；"
             "要看最新结论用 read_subagent。"
         )
         return {"ok": True, "text": summary, "payload": {
             "tid": tid, "jid": jid, "status": "queued", "轮数": rounds,
-            "类型": "执行" if executing else "研究", "工具": sorted(child.grants)}}
+            "类型": "委派", "工具": sorted(child.grants)}}
 
     def message_subagent(self, jid: str, message: str, 轮数上限: int = 8) -> dict[str, Any]:
         """接着问同一个分身：运行中进 FIFO，空闲开新线程续接同一份存档。"""
@@ -407,10 +391,10 @@ class Subagent:
         if status in ("stopped", "unknown"):
             return {"ok": False, "text": "这个子会话已停止或状态未知，不能续聊；需人工核实后重新委派。",
                     "payload": payload}
-        names = _archive_tools(meta)
+        names = _archive_tools(meta, parent)
         if names is None:
-            return {"ok": False, "text": "子会话存档里的工具范围不可信（损坏或超出权限面），不能续聊；需人工核实。", "payload": payload}
-        refused = _check_tools(parent, names)  # 存档名单研究/执行一律严格复核：撤销即拒，不缩不给
+            return {"ok": False, "text": "子会话存档里的工具范围不可信（名单损坏或重复），不能续聊；需人工核实。", "payload": payload}
+        refused = _check_tools(parent, names)  # 存档名单严格复核：撤销即拒，不缩不给
         if refused is not None:
             return {**refused, "payload": payload}
         conversation = None
@@ -419,11 +403,10 @@ class Subagent:
             conversation = _resumable(meta.get("conversation"))
             if conversation is None:
                 return {"ok": False, "text": "子会话存档不完整（有工具调用没有回执），不能安全续聊；需人工核实。", "payload": payload}
-        executing = bool(names - _READ_ONLY_TOOLS)
         try:
-            child = parent.delegated_child(names) if executing else parent.child(names)
+            child = parent.delegated_child(names)
         except execution.BudgetExceeded:
-            return {"ok": False, "text": "分身深度或共享预算不足。", "error_code": "execution_budget_exhausted", "payload": payload}
+            return {"ok": False, "text": "分身共享预算不足。", "error_code": "execution_budget_exhausted", "payload": payload}
         except PermissionError:
             return {"ok": False, "text": "分身当初的工具授权已失效（撤销、到期或身份不符），不能续聊；需重新委派。",
                     "error_code": "execution_capability_denied", "payload": payload}
@@ -847,13 +830,13 @@ class Subagent:
         return [
             {
                 "名字": "spawn_subagent",
-                "说明": "登记任务并在后台派出分身，立即返回 jid；结论出来会作为内部回执交给你。默认研究型只读，不能下载、命令、外发或改文件。要它改工作目录里的文件，必须显式传 tools 点名工作区文件工具（父上下文已授权才有效）。已有start_task任务时必须传tid复用；回执不等于原始目标完成，核验后再finish_task。要追问同一个分身用message_subagent，不要重复派。",
+                "说明": "登记任务并在后台派出分身，立即返回 jid；结论出来会作为内部回执交给你。默认使用父上下文当前允许的全部工具；显式 tools 仅缩小本次任务的工具选择，每项均复核父当前授权。不自动继承聊天、人格或私人历史。已有start_task任务时必须传tid复用；回执不等于原始目标完成，核验后再finish_task。要追问同一个分身用message_subagent，不要重复派。",
                 "参数": [
                     {"名字": "任务", "type": "string", "说明": "要分身干的事，写具体", "必填": True},
                     {"名字": "背景", "type": "string", "说明": "分身不知道的当前聊天前情（可选）"},
                     {"名字": "轮数上限", "type": "int", "说明": "最多几轮工具调用，默认 8"},
                     {"名字": "tid", "type": "string", "说明": "已有任务编号；必须属于当前委托人和会话，空则自动登记"},
-                    {"名字": "tools", "type": "array", "说明": "可选：非空字符串数组，只给这些工具；不传才默认研究三项（current_time、web_search、web_read），空数组或字符串不合法。名单里任何一项父上下文此刻没有（含研究项）都整次拒绝，不静默缩。要改文件须显式写 read_file、write_file、edit_file 等，且父必须有授权。"},
+                    {"名字": "tools", "type": "array", "说明": "可选：非空字符串数组，仅缩小本次任务的工具选择；不传则使用父上下文当前 permits 的全部工具。空数组或字符串不合法；名单里任何一项父上下文此刻未授权都整次拒绝，不静默缩。命令按宿主账户执行，不是工作区沙箱。"},
                 ],
                 "处理": self.spawn_subagent,
                 "分栏": "帮手",

@@ -4,6 +4,7 @@ import { Btn, Card, Err, Loading, Tag, useLoad, useToast } from '../components/u
 import { arr, bytes, cut, num, ts } from '../lib/format';
 import FreeActivityTimeline from '../components/FreeActivityTimeline';
 import InitialSetup from '../components/InitialSetup';
+import { studyCounts } from '../components/StudyStatusCard';
 
 export default function Overview() {
   const toast = useToast();
@@ -27,7 +28,11 @@ export default function Overview() {
   const 快速 = async (路径: string, body?: unknown, 名字 = '') => {
     try {
       const got = await api.post<Record<string, any>>(路径, body);
-      toast(`${名字}：${cut(JSON.stringify(got), 160)}`, 'ok');
+      if (路径 === '/study/now') {
+        const counts = studyCounts(got?.['分类新增'], got?.['文件写入成功']);
+        if (got?.ok === true && counts) toast(`${名字}：${counts}`, 'ok');
+        else toast(`${名字}：${String(got?.['为什么'] || '没有可确认的整理结果')}${counts ? `（已写入：${counts}）` : ''}`, 'bad');
+      } else toast(`${名字}：${cut(JSON.stringify(got), 160)}`, 'ok');
       reload();
     } catch (e) {
       toast(errText(e), 'bad');
@@ -64,7 +69,7 @@ export default function Overview() {
             <Btn kind="primary" onClick={() => 快速('/tick', { 重活: true }, '署理走了一圈')}>
               让署理现在走一圈
             </Btn>
-            <Btn onClick={() => 快速('/study/now', { 强制: false }, '消化一轮')}>消化一轮</Btn>
+            <Btn onClick={() => 快速('/study/now', {}, '手动整理')}>手动整理记忆</Btn>
           </>
         }
       >

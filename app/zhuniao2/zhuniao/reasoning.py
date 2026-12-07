@@ -36,7 +36,8 @@ def apply(payload, url, value):
     path = urlsplit(url).path
     gemini = path.endswith(":generateContent") and isinstance(payload.get("contents"), list) and "messages" not in payload
     openai = path.rstrip("/").endswith("/chat/completions") and isinstance(payload.get("messages"), list) and "contents" not in payload
-    if (mode.startswith("gemini-") and not gemini) or (mode in ("openai", "deepseek") and not openai):
+    responses = path.rstrip("/").endswith("/responses") and isinstance(payload.get("input"), list) and "messages" not in payload and "contents" not in payload
+    if (mode.startswith("gemini-") and not gemini) or (mode == "deepseek" and not openai) or (mode == "openai" and not (openai or responses)):
         raise ValueError("思考模式与最终请求协议不匹配")
     out = dict(payload)
     if gemini:
@@ -48,7 +49,10 @@ def apply(payload, url, value):
         generation["thinkingConfig"] = thinking
         out["generationConfig"] = generation
     elif mode == "openai":
-        out["reasoning_effort"] = cfg["effort"]
+        if responses:
+            out["reasoning"] = {"effort": cfg["effort"]}
+        else:
+            out["reasoning_effort"] = cfg["effort"]
     else:
         off = cfg["effort"] == "off"
         out["thinking"] = {"type": "disabled" if off else "enabled"}

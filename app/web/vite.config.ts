@@ -14,7 +14,8 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    emptyOutDir: true,
+    // Existing desktop pages can still request a previous hashed entry.
+    emptyOutDir: false,
     chunkSizeWarningLimit: 1200,
   },
 });

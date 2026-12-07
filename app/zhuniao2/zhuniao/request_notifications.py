@@ -264,6 +264,8 @@ def _record(rid: str, raw: Any) -> dict[str, Any] | None:
             return None
     if _strict_id(data["self_id"]) is None or _strict_id(data["owner"]) is None:
         return None
+    if "handled_by" in data and (not isinstance(data["handled_by"], str) or not data["handled_by"].strip()):
+        return None
     if _strict_id(data["user_id"]) is None:
         return None
     if kind == "friend":
@@ -354,16 +356,17 @@ def claim_request(rid: str, *, owner: str, self_id: str) -> dict[str, Any] | Non
     事务是 BEGIN IMMEDIATE：并发调用只有一个拿到记录，另一个拿到 None，绝不重复提交。
     """
 
+    if not isinstance(owner, str) or not owner.strip():
+        return None
     with db.tx() as conn:
         row = conn.execute("SELECT value FROM meta WHERE key=?", (_pending_key(rid),)).fetchone()
         record = _record(rid, row["value"] if row else "")
-        if record is None:
-            return None
-        if record["owner"] != str(owner) or record["self_id"] != str(self_id):
+        if record is None or record["self_id"] != str(self_id):
             return None
         if record["state"] != "pending":
             return None
         record["state"] = "processing"
+        record["handled_by"] = owner
         record["updated_ms"] = now_ms()
         _write(conn, record)
         return record
@@ -372,14 +375,14 @@ def claim_request(rid: str, *, owner: str, self_id: str) -> dict[str, Any] | Non
 def finish_request(rid: str, state: str, *, owner: str, self_id: str) -> bool:
     """把 processing 落成终态。只认 completed/failed/unknown；写不进去就保持 processing。"""
 
-    if state not in ("completed", "failed", "unknown"):
+    if state not in ("completed", "failed", "unknown") or not isinstance(owner, str) or not owner.strip():
         return False
     with db.tx() as conn:
         row = conn.execute("SELECT value FROM meta WHERE key=?", (_pending_key(rid),)).fetchone()
         record = _record(rid, row["value"] if row else "")
         if record is None or record["state"] != "processing":
             return False
-        if record["owner"] != str(owner) or record["self_id"] != str(self_id):
+        if record.get("handled_by") != owner or record["self_id"] != str(self_id):
             return False
         record["state"] = state
         record["updated_ms"] = now_ms()
@@ -391,14 +394,14 @@ def status_of(rid: str, *, owner: str, self_id: str) -> dict[str, Any] | None:
     """按 request_id 读当前状态（不带 flag），供审批拒绝时如实说明。"""
 
     record = _load(rid)
-    if record is None or record["owner"] != str(owner) or record["self_id"] != str(self_id):
+    if record is None or record["self_id"] != str(self_id):
         return None
     return {"request_id": record["id"], "state": record["state"], "kind": record["kind"],
             "user_id": record["user_id"], "group_id": record["group_id"]}
 
 
 def list_pending(owner: str, self_id: str) -> list[dict[str, Any]]:
-    """列出这个账号下属于这个主人、还没处理完的申请；只给 request_id 与事实，绝不给 flag。"""
+    """列出这个账号下还没处理完的申请；只给 request_id 与事实，绝不给 flag。"""
 
     width = len(PENDING_PREFIX)
     out: list[dict[str, Any]] = []
@@ -407,7 +410,7 @@ def list_pending(owner: str, self_id: str) -> list[dict[str, Any]]:
         record = _record(rid, row["value"])
         if record is None:
             continue
-        if record["owner"] != str(owner) or record["self_id"] != str(self_id):
+        if record["self_id"] != str(self_id):
             continue
         if record["state"] in _CLOSED:  # 已处理完的不再列；要看状态就按编号再问一次
             continue

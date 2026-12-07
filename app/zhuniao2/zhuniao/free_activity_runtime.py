@@ -1,12 +1,11 @@
-"""free_activity_runtime.py — 自由活动的运行时：时钟、线程、状态机、收尾。
+"""free_activity_runtime.py — 自由活动的运行时：时钟、主流程事件、状态机、收尾。
 
 ServiceOwner 拥有它的启动和停止；模块级只允许一个绑定，`get_runtime()` 从不创建实例
 （界面/工具/主动发言的暂停判断都必须能在「没启用」时安全地问一句）。
 
 几条硬规矩（方案定案）：
 - 时钟自己走（每 1s／数秒 tick），不靠 QQ 消息才触发；截止以这里和 gate 为准；
-- 设备动作与 inbound 回合共用 loop 的串行锁；自由活动可以在 checkpoint 暂时让出，
-  让等着的消息先跑完，再排回锁，手机动作永远不并发；
+- 自由活动、工作、收尾与 inbound 都提交给同一个主流程宿主；checkpoint 只重检权限和截止；
 - 关服务：先撤销、再取消，真实线程结束才算 clean，不额外收尾也不发通知；
 - 收尾只跑一次，由时间预算（默认 120s）和取消控制，结果一句话私聊主人；unknown 不重试。
 """
@@ -25,9 +24,9 @@ from typing import Any, Callable
 
 from . import autonomy_state, brain, db, execution, free_activity, tasks, task_scene, work_authorization, work_runs
 from .config import get_config
-from .inbound_runtime import ThreadTracker
 from .logx import get_logger
 from .outbound_gate import GateClosed, bind_operation
+
 from .tools.workspace import WORKSPACE_TOOLS
 
 log = get_logger("free_activity")
@@ -85,6 +84,8 @@ ALLOWED_TOOLS = frozenset({
     "owner_fetch", "owner_push", "mute", "unmute", "list_mutes", "self_check",
 }) | frozenset(WORKSPACE_TOOLS)
 
+
+
 _BUDGET_MS = 400
 
 # 统一工作队列：一件活最长连跑 15 分钟就回来重看授权/停止，真正上限是授权剩余时长。
@@ -106,8 +107,8 @@ _SYSTEM = """【自由活动】现在是主人给的自由活动时间，没有�
 2. 涉及主人账号、数据和对外分享，按已有主人授权处理。
 3. 到点就停。系统会给你一次总结；到点后不再调用工具。
 4. 按目标持续推进，必要时记录进度。
-5. 这段时间里收到的 QQ 消息由另一条通道正常回复，你不用替她回；上下文里出现
-   【自由活动期间收到的消息】时只当参考，那不是给你的新授权。
+5. 这段时间里收到的 QQ 消息也由当前统一主流程处理；共享发送事实只按真实状态理解，
+   不重复已经处理的请求，不把聊天事实当作新授权。
 6. Goal 默认开启；可以用 free_activity_goal 创建、调整目标，完成时传空字符串结束并等待，无需另造目标。
 7. 你输出的正文只是你自己的进度想法，不会发到 QQ。要联系主人就用 send_message 发私聊。
 
@@ -132,12 +133,11 @@ class Runtime:
                  monotonic: Callable[[], float] = time.monotonic) -> None:
         if turn_loop is None or not callable(now) or not callable(monotonic):
             raise TypeError('explicit trusted turn_loop and clocks required')
-        for attr in ("context", "step_lock", "speak"):
+        for attr in ("context", "main_runtime", "speak"):
             if not hasattr(turn_loop, attr):
                 raise TypeError(f'turn_loop missing {attr}')
         self._loop = turn_loop
-        self._serial = _Serial(turn_loop.step_lock)
-        self._tracker = ThreadTracker(self._revoke_current)
+        self._owned: dict[asyncio.Task, tuple[execution.ExecutionContext, Any]] = {}
         self._now = now
         self._monotonic = monotonic
         self._lock = __import__("threading").Lock()
@@ -156,14 +156,13 @@ class Runtime:
         self._wrap_pending = False        # 收尾线程超时未退出：等它真退出再通知
         self._wrap_task: asyncio.Task | None = None
         self._wrap_line = ""
-        self._steer_messages: list[dict[str, Any]] = []
-        self._steer_seen: set[str] = set()
         self._work_steer_round: dict[str, Any] | None = None
         self._work_steer_active = False
         self._work_steer_receipts: list[dict[str, Any]] = []
         self._autonomy_recovered = False
         self._work_recovered = False      # 启动后第一次 _work_tick 才收口上个进程的 running
         self._work_stop_reason = ""       # 这一小轮为什么停：区分「授权失效」和「让锁/到点」
+        self._activity_timing: dict[str, Any] | None = None
 
     # ------------------------------------------------------------ 生命周期
     def close_admission(self) -> None:
@@ -176,26 +175,12 @@ class Runtime:
             return dict(closing=self._closing,
                         inflight=bool(task is not None and not task.done()),
                         wrap_pending=bool(self._wrap_pending),
-                        threads=self._tracker.snapshot())
+                        threads=self._pending_count())
 
     def note_stop(self) -> None:
         """主人喊停/接口喊停：当前这一小轮立刻不再开新动作。"""
 
         self._stop_signal = True
-
-    def steer(self, message: dict[str, Any], message_id: str = "") -> bool:
-        with self._lock:
-            if message_id and message_id in self._steer_seen:
-                return False
-            if message_id:
-                self._steer_seen.add(message_id)
-            self._steer_messages.append(message)
-        return True
-
-    def next_step_messages(self) -> list[dict[str, Any]]:
-        with self._lock:
-            messages, self._steer_messages = self._steer_messages, []
-        return messages
 
     def _work_steer_check(self, run_id: str, owner: str) -> dict[str, Any]:
         """Caller holds _lock; admission also holds db.tx against stop/status changes."""
@@ -285,7 +270,7 @@ class Runtime:
         """先撤销、再取消；真实线程结束才算 clean。关服务不额外收尾、不发通知。"""
 
         self.close_admission()
-        self._tracker and self._revoke_current()
+        self._revoke_current()
         with self._lock:
             task = self._task
         if task is not None and not task.done():
@@ -301,14 +286,53 @@ class Runtime:
                     task.cancel()
             except Exception:  # noqa: BLE001 - 停止时的异常不该把服务卡住
                 log.debug("自由活动停止时出错", exc_info=True)
-        threads = self._tracker.snapshot()
+        pending = set(self._owned)
+        if pending:
+            timeout = None if deadline is None else max(0.0, deadline - self._monotonic())
+            await asyncio.wait(pending, timeout=timeout)
+        threads = self._pending_count()
         return dict(clean=not threads and (task is None or task.done()), remaining_threads=threads)
 
+    def _pending_count(self) -> int:
+        return sum(not task.done() for task in tuple(self._owned))
+
     def _revoke_current(self) -> None:
-        try:
-            execution.current().budget.cancel()
-        except Exception:  # noqa: BLE001
-            pass
+        for context, token in tuple(self._owned.values()):
+            context.budget.cancel()
+            if token is not None:
+                token.gate.revoke(token)
+
+    def _submit_owned(self, prompt, *, context, dependencies, settled=None, token=None, **kwargs):
+        """Keep ownership until the host settles, even if our waiting caller is cancelled."""
+        token = token or (self._gate.new_operation() if self._gate is not None else None)
+        submitted = kwargs.pop('on_request_submitted', None)
+        def on_request_submitted(request):
+            if submitted is not None:
+                submitted(request)
+            autonomy_state.update(inflight=True)
+        kwargs['on_request_submitted'] = on_request_submitted
+        async def submit():
+            try:
+                return await self._loop.main_runtime.submit_wait(
+                    prompt, context=context, dependencies=dependencies, **kwargs)
+            except BaseException:
+                autonomy_state.update(phase="unknown", reason="自主动作异常退出，需人工核对")
+                raise
+            finally:
+                if token is not None:
+                    token.gate.revoke(token)
+                if settled is not None:
+                    settled()
+                autonomy_state.update(inflight=False)
+        with bind_operation(token) if token is not None else nullcontext():
+            task = asyncio.create_task(submit())
+        self._owned[task] = (context, token)
+        def finished(done):
+            self._owned.pop(done, None)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(finished)
+        return task
 
     # ------------------------------------------------------------ 对外只读
     def status(self) -> dict[str, Any]:
@@ -347,7 +371,7 @@ class Runtime:
             return free_activity.TICK_IDLE_S
         cfg = get_config()
         enabled = bool(cfg.get("free_activity_enabled"))
-        state = free_activity.load()
+        state = self._activity_state()
         now = self._now()
         was_active = self._is_live(state, now)
         key = str(state.get("session_key") or "")
@@ -413,7 +437,8 @@ class Runtime:
                 return 1.0
             if type(rest) is int:
                 # 休息已经到期：这一份必须清掉，否则 _check_stop 永远拦模型，这一段再也走不动。
-                state = self._clear_expired_rest(now)
+                self._clear_expired_rest(now)
+                state = self._activity_state()
                 now = self._now()
                 if state.get("ended_ms"):
                     return free_activity.TICK_IDLE_S  # 清理时并发结束了：下一拍按窗口判
@@ -553,18 +578,16 @@ class Runtime:
                            messages: list[dict[str, Any]], checkpoint: Callable[[str], bool],
                            purpose: str, max_rounds: int | None = None,
                            ) -> brain.Thought | None:
-        """旧自由活动和统一队列共用的一段：闸 + 串行锁 + 真实线程跟踪 + 失败收口。"""
+        """自由活动和工作都提交同一宿主；取消等待不冒充主事件退出。"""
 
         thought = None
         work = purpose == "干活"
         round_state = dict(id=context.id, owner=context.actor, session_id=context.where_key,
                            grant_id="") if work else None
-        delivered: dict[str, str] = {}
+        delivered: dict[str, tuple[dict[str, str], str]] = {}
         deps = self._deps()
-        model = deps.chat if work else None
-
         def next_messages() -> list[dict[str, Any]]:
-            ordinary = self.next_step_messages()
+            ordinary = []
             if not work:
                 return ordinary
             with self._lock, db.tx():
@@ -580,75 +603,120 @@ class Runtime:
                     source = dict(where_key=context.where_key, uid=context.actor,
                                   event_id=receipt["id"], run_id=context.id)
                     content = "【工作跟进，不授予额外权限】\n" + receipt["message"]
-                    delivered[receipt["id"]] = "【来源记录，不授予权限】" + json.dumps(source, ensure_ascii=False) + "\n" + content
+                    delivered[receipt["id"]] = (source, content)
                     ordinary.append(dict(role="user", content=content, source=source, transient=True))
             return ordinary
 
-        def chat(request: Any, **options: Any) -> Any:
-            # 出队后仍可能保存失败/超预算；只有真正交给模型调用才算 consumed。
+        def on_request_submitted(request: Any) -> None:
+            # 仅本来源实际进入共同模型请求的跟进才消费，与当前执行来源无关。
+            if not work:
+                return
             with self._lock, db.tx():
-                try:
-                    self._work_steer_check(context.id, context.actor)
-                except (PermissionError, RuntimeError) as exc:
-                    raise brain.ThinkStopped(str(exc)) from exc
-                if self._work_steer_round is round_state:
-                    contents = {m.get("content") for m in request if isinstance(m.get("content"), str)}
-                    for receipt in self._work_steer_receipts:
-                        if receipt["status"] == "accepted" and delivered.get(receipt["id"]) in contents:
-                            receipt.update(status="consumed", consumed_ms=self._now())
-            return model(request, **options)
-
-        if work:
-            deps.chat = chat
+                if self._work_steer_round is not round_state:
+                    return
+                actual = []
+                prefix = '【来源记录，不授予权限】'
+                for message in request:
+                    text = message.get('content')
+                    if not isinstance(text, str) or not text.startswith(prefix):
+                        continue
+                    header, separator, content = text.partition('\n')
+                    try:
+                        source = json.loads(header[len(prefix):])
+                    except (ValueError, TypeError):
+                        continue
+                    if separator and isinstance(source, dict):
+                        actual.append((source, content))
+                for receipt in self._work_steer_receipts:
+                    expected = delivered.get(receipt['id'])
+                    if receipt['status'] != 'accepted' or expected is None:
+                        continue
+                    source, content = expected
+                    if any(body == content and set(found) <= set(source) | {'input_event_id'}
+                           and all(found.get(key) == value for key, value in source.items())
+                           for found, body in actual):
+                        receipt.update(status='consumed', consumed_ms=self._now())
         kwargs: dict[str, Any] = dict(where_key="", uid=context.actor, purpose=purpose,
-                                      messages=messages, max_rounds=max_rounds, context=context,
+                                      messages=messages, max_rounds=max_rounds,
                                       dependencies=deps, checkpoint=checkpoint,
                                       return_conversation=True,
-                                      next_step_messages=next_messages, shared_context=True)
-        token = self._gate.new_operation() if self._gate is not None else None
-        def _call() -> Any:
-            autonomy_state.update(inflight=True)
-            try:
-                if work:
-                    with self._lock:
-                        run = work_runs.get(context.id) or {}
-                        round_state["grant_id"] = run.get("grant_id", "")
-                        round_state["session_id"] = run.get("session_id", context.where_key)
-                        self._work_steer_round = round_state
-                        self._work_steer_receipts = []
-                        self._work_steer_active = True
-                return brain.think(prompt, **kwargs)
-            except BaseException:
-                autonomy_state.update(phase="unknown", reason="自主动作异常退出，需人工核对")
-                raise
-            finally:
-                if work:
-                    with self._lock:
-                        if self._work_steer_round is round_state:
-                            self._work_steer_active = False
-                            for receipt in self._work_steer_receipts:
-                                if receipt["status"] == "accepted":
-                                    receipt["status"] = "unconsumed"
-                autonomy_state.update(inflight=False)
-
+                                      next_step_messages=next_messages,
+                                      on_request_submitted=on_request_submitted, shared_context=True)
+        if work:
+            with self._lock:
+                run = work_runs.get(context.id) or {}
+                round_state["grant_id"] = run.get("grant_id", "")
+                round_state["session_id"] = run.get("session_id", context.where_key)
+                self._work_steer_round = round_state
+                self._work_steer_receipts = []
+                self._work_steer_active = True
+        def settled():
+            if work:
+                with self._lock:
+                    if self._work_steer_round is round_state:
+                        self._work_steer_active = False
+                        for receipt in self._work_steer_receipts:
+                            if receipt["status"] == "accepted":
+                                receipt["status"] = "unconsumed"
+        kwargs.pop("dependencies")
+        op = self._submit_owned(prompt, context=context, dependencies=deps, settled=settled, **kwargs)
         try:
-            # 有闸就带上本次操作令牌；没有闸（隔离/回放）也照旧走同一个 tracker，不静默跳过。
-            with bind_operation(token) if token is not None else nullcontext():
-                await self._serial.acquire()
-                try:
-                    thought = await self._tracker.run(_call)
-                finally:
-                    self._serial.release()   # 只在真拿到锁之后放一次；没拿到锁不能替别人放
-                    with self._lock:
-                        self._steer_messages.clear()
+            thought = await asyncio.shield(op)
         except asyncio.CancelledError:
+            context.budget.cancel()
+            token = self._owned.get(op, (None, None))[1]
+            if token is not None:
+                token.gate.revoke(token)
             raise
         except Exception as exc:  # noqa: BLE001 - 这一轮崩了交给调用方决定歇还是暂停
             self._note_error(f"{purpose}.{type(exc).__name__}: {exc}"[:300])
-        finally:
-            if token is not None:
-                token.gate.revoke(token)
         return thought
+
+    def _activity_state(self) -> dict[str, Any]:
+        """Project excluded video time without writing on every internal poll."""
+        with self._lock:
+            state = free_activity.load()
+            timing = self._activity_timing
+            if timing and self._same_timing_session(state, timing):
+                delta = int(timing["budget"].suspended_seconds * 1000) - timing["settled_ms"]
+                for field in ("deadline_ms", "temp_end_ms"):
+                    if type(state.get(field)) is int:
+                        state[field] += max(0, delta)
+            return state
+
+    @staticmethod
+    def _same_timing_session(state, timing) -> bool:
+        return (not state.get("ended_ms") and all(state.get(k) == timing[k]
+                for k in ("session_id", "session_key", "temp_start_ms")))
+
+    def _activity_budget(self, state: dict[str, Any]) -> execution.ContinuousBudget:
+        start, end = state.get("temp_start_ms"), state.get("temp_end_ms")
+        temporary = type(start) is int and type(end) is int and end > start and end > self._now()
+        deadline = state.get("deadline_ms")
+        hard = None if temporary or type(deadline) is not int else self._monotonic() + max(0, (deadline - self._now()) / 1000)
+        timing = {k: state.get(k) for k in ("session_id", "session_key", "temp_start_ms")}
+        timing["settled_ms"] = 0
+
+        def settle(_elapsed):
+            with self._lock:
+                total_ms = int(budget.suspended_seconds * 1000)
+                delta = total_ms - timing["settled_ms"]
+                def apply(fresh):
+                    if (self._same_timing_session(fresh, timing) and not self._stop_signal
+                            and not autonomy_state.load()["still"]):
+                        for field in ("deadline_ms", "temp_end_ms"):
+                            if type(fresh.get(field)) is int:
+                                fresh[field] += max(0, delta)
+                free_activity.mutate(apply)
+                timing["settled_ms"] = total_ms
+
+        budget = execution.ContinuousBudget(seconds=self._activity_left_s(state), monotonic=self._monotonic,
+            hard_deadline=hard, on_resume=settle if temporary else None)
+        if temporary:
+            timing["budget"] = budget
+            with self._lock:
+                self._activity_timing = timing
+        return budget
 
     async def _step(self, state: dict[str, Any]) -> None:
         cfg = get_config()
@@ -658,17 +726,21 @@ class Runtime:
             return
         self._stop_signal = False
         self._set_state(state, "responding")
-        context = self._context(state, ALLOWED_TOOLS, execution.ContinuousBudget(
-            seconds=self._activity_left_s(state), monotonic=self._monotonic))
+        context = self._context(state, None, self._activity_budget(state))
         prompt = self._prompt(state)
         convo = [{"role": "system", "content": self._system_text(state, context)},
                  {"role": "user", "content": prompt}]
         checkpoint = self._checkpoint(stop_at_ms=state.get("deadline_ms"),
                                       session_key=str(state.get("session_key") or ""))
-        thought = await self._run_thought(
-            context=context, prompt=prompt, messages=convo, purpose="自由活动",
-            checkpoint=checkpoint, max_rounds=None,  # 只在授权里那段时间内跑，由 deadline/停止决定长短
-            )
+        try:
+            thought = await self._run_thought(
+                context=context, prompt=prompt, messages=convo, purpose="自由活动",
+                checkpoint=checkpoint, max_rounds=None,  # 只在授权里那段时间内跑，由 deadline/停止决定长短
+                )
+        finally:
+            with self._lock:
+                if self._activity_timing and self._activity_timing["budget"] is context.budget:
+                    self._activity_timing = None
         if thought is None:
             self._count_failure()
             self._end_for_unknown("这一轮没跑出结果")
@@ -728,7 +800,7 @@ class Runtime:
             self._work_recovered = True
         # 捡下一件活的硬条件：准入已关 / 当前不允许 / 真实线程还在忙 / 上一段收尾还没退。
         if (self._closing or autonomy_state.load()["still"] or not self._allowed()
-                or self._tracker.snapshot() or self._wrap_pending):
+                or self._pending_count() or self._wrap_pending):
             return False
         try:
             self._settle_stopping()
@@ -750,14 +822,14 @@ class Runtime:
     def _settle_stopping(self) -> None:
         """喊停收口：真实线程退干净了才标 stopped；还在跑就保持 stopping（重启会转 unknown）。"""
 
-        if self._tracker.snapshot():
+        if self._pending_count():
             return
         for run in work_runs._decode(db.rows("SELECT value FROM meta WHERE key GLOB ?", (work_runs.KEY_PREFIX + "*",))):
             if run.get("status") in ("stopping", "pausing"):
                 self._work_settle(str(run.get("id") or ""))
 
     def _work_settle(self, run_id: str) -> None:
-        if not run_id or self._tracker.snapshot():
+        if not run_id or self._pending_count():
             return
         fresh = work_runs.get(run_id) or {}
         if fresh.get("status") not in ("stopping", "pausing"):
@@ -789,7 +861,7 @@ class Runtime:
         note = str((record or {}).get("scope_note") or "").strip()
         if not note:
             return ""
-        return ("\n【主人批准的工作范围（不是操作系统沙箱；目标不得超出这段范围）】\n"
+        return ("\n【当前授权记录的工作范围（不是操作系统沙箱；目标不得超出这段范围）】\n"
                 f"{note}\n")
 
     def _work_system(self, run: dict[str, Any], context: execution.ExecutionContext,
@@ -815,7 +887,7 @@ class Runtime:
 
     def _work_checkpoint(self, run_id: str, grant_id: str, owner: str, session_id: str,
                          context: execution.ExecutionContext) -> Callable[[str], bool]:
-        """每个 model / 每个 tool 前后重检：关闭、闸、停止、状态、授权/撤销，再把锁让给消息。"""
+        """每个 model / 每个 tool 前后重检：关闭、闸、停止、状态、授权/撤销，不再另行串行调度。"""
 
         probe = next(iter(context.grants), "")
 
@@ -838,6 +910,10 @@ class Runtime:
                 raise brain.ThinkStopped(f"这件活已经不在跑：{status or '空了'}")
             run = work_runs.get(run_id) or {}
             if run.get("origin") in ("chat", "management"):
+                from . import persona
+                if not persona.is_master(owner) and not (run.get("origin") == "management" and owner == str(persona.master_uid() or "local-management")):
+                    self._work_stop_reason = "grant"
+                    raise brain.ThinkStopped("主人身份已失效")
                 task = tasks.get(run.get("tid", ""))
                 if not task or task["who"] != owner:
                     self._work_stop_reason = "grant"
@@ -848,10 +924,6 @@ class Runtime:
                 if not task["self_continue"]:
                     self._work_stop_reason = "task_wait"
                     raise brain.ThinkStopped("任务等待主人明确续办")
-                from . import persona
-                if not persona.is_master(owner) and not (run.get("origin") == "management" and owner == str(persona.master_uid() or "local-management")):
-                    self._work_stop_reason = "grant"
-                    raise brain.ThinkStopped("主人身份已失效")
                 return
             if probe:
                 try:
@@ -862,8 +934,6 @@ class Runtime:
 
         def checkpoint(stage: str) -> bool:
             _check()
-            self._yield_serial()
-            _check()   # 让出锁期间可能被撤销/停止：回来按最新再判一次
             return True
 
         return checkpoint
@@ -906,7 +976,8 @@ class Runtime:
                 context = execution.preauthorized_context(
                     grant_id, owner=owner, session_id=session_id,
                     budget=execution.ContinuousBudget(seconds=min(left_ms / 1000.0, _WORK_BUDGET_S),
-                                                      monotonic=self._monotonic))
+                                                      monotonic=self._monotonic,
+                                                      hard_deadline=self._monotonic() + left_ms / 1000.0))
         except PermissionError as exc:
             self._work_pause(run_id, f"授权不可用：{exc}（不自动重试）")
             return
@@ -1042,7 +1113,7 @@ class Runtime:
         return f"自由活动到点收工了（{free_activity.time_text(self._now())}）。"[:400]
 
     def _wrap_finished(self, task: asyncio.Task) -> None:
-        """收尾真实线程真的退出了：这时才放串行锁，把一句话交给下一拍去通知。"""
+        """收尾主事件真的结算了：把一句话交给下一拍去通知。"""
 
         try:
             thought = task.result()
@@ -1051,7 +1122,6 @@ class Runtime:
         body = ((getattr(thought, "text", "") or "")).strip()
         self._wrap_line = (body.splitlines()[-1].strip() if body else "") or self._fallback_line()
         self._wrap_task = None
-        self._serial.release()  # 线程退出后才放锁：绝不并行下一次活动/手机动作
         self.wake()
 
     def _wrap_chat(self, until: float) -> Callable[..., Any]:
@@ -1085,52 +1155,35 @@ class Runtime:
         thought = None
         op: asyncio.Task | None = None
         token = self._gate.new_operation() if self._gate is not None else None
-        held = False
         if token is None:
             return self._fallback_line(), True
 
         def _abandon() -> None:
-            """真实线程还在：撤权限/预算，收尾交给 _wrap_finished；线程真退出才放锁。
+            """主事件还在：撤权限/预算，收尾交给 _wrap_finished。
 
-            关停中不排队收尾、不发通知（闸已关，本协程退出就放锁）；
-            非关停的取消要留着锁并等线程结束，绝不并行开下一段活动。
+            关停中不排队收尾、不发通知；非关停取消等主事件真正结算再收尾。
             """
 
-            nonlocal token, held
+            nonlocal token
             if token is not None:
                 try:
                     token.gate.revoke(token)
                 finally:
                     token = None
-            self._revoke_current()
-            context.budget.cancel()  # loop 侧没有 bind，不能只靠 current()
+            context.budget.cancel()  # 只撤该收尾事件，不影响同宿主的普通 QQ 事件
             if self._closing:
                 return
             self._wrap_task = op
             op.add_done_callback(self._wrap_finished)
             self._wrap_pending = True
-            held = False  # 锁交给回调：线程真的退出才释放
             self._note_error("收尾超时：真实工具线程还没退出，不并行通知，等它结束")
-
-        def _wrap_think(*args: Any, **kwargs: Any) -> Any:
-            autonomy_state.update(inflight=True)
-            try:
-                return brain.think(*args, **kwargs)
-            except BaseException:
-                autonomy_state.update(phase="unknown", reason="收尾动作异常退出，需人工核对")
-                raise
-            finally:
-                autonomy_state.update(inflight=False)
 
         try:
             with bind_operation(token):
-                await self._serial.acquire()
-                held = True
-                op = asyncio.ensure_future(self._tracker.run(
-                    _wrap_think, prompt, where_key="", uid=context.actor,
+                op = self._submit_owned(prompt, token=token, where_key="", uid=context.actor,
                     purpose="自由活动收尾", messages=convo, max_rounds=None, shared_context=True,
                     context=context, dependencies=self._deps(chat=self._wrap_chat(until)),
-                    checkpoint=self._checkpoint(wrap_deadline=until), return_conversation=True))
+                    checkpoint=self._checkpoint(wrap_deadline=until), return_conversation=True)
                 # 只等到剩余时间：超时/被取消都不取消真实线程（它会吞掉取消），也不假装它退出了。
                 try:
                     await asyncio.wait({op}, timeout=max(0.0, until - self._monotonic()))
@@ -1143,8 +1196,6 @@ class Runtime:
                 return self._fallback_line(), False
             thought = op.result()
         finally:
-            if held:
-                self._serial.release()
             if token is not None:
                 token.gate.revoke(token)
         body = ((thought.text or "") if thought is not None else "").strip()
@@ -1240,8 +1291,9 @@ class Runtime:
             head = _SYSTEM
         return head
 
-    def _context(self, state: dict[str, Any], tools: frozenset[str], budget: execution.Budget) -> execution.ExecutionContext:
+    def _context(self, state: dict[str, Any], tools: frozenset[str] | None, budget: execution.Budget) -> execution.ExecutionContext:
         from .tools import tool_snapshot
+        tools = ALLOWED_TOOLS if tools is None else tools
         registry = tool_snapshot()
         grants = {name: registry[name] for name in tools if name in registry}
         base = execution.ExecutionContext(
@@ -1293,12 +1345,9 @@ class Runtime:
 
     def _checkpoint(self, *, stop_at_ms: int | None = None, wrap_deadline: float | None = None,
                     session_key: str = "") -> Callable[[str], bool]:
-        """在每个 model / 每个 tool 前后：查截止，再把串行锁让给等着的消息。"""
+        """在每个 model / 每个 tool 前后：查权限和截止。"""
 
         def checkpoint(stage: str) -> bool:
-            self._check_stop(stop_at_ms=stop_at_ms, wrap_deadline=wrap_deadline, session_key=session_key)
-            self._yield_serial()
-            # 让出锁期间可能到点、被喊停、被 grant 延长、被 rest：回来必须按最新的持久状态再判一次。
             self._check_stop(stop_at_ms=stop_at_ms, wrap_deadline=wrap_deadline, session_key=session_key)
             return True
 
@@ -1320,8 +1369,8 @@ class Runtime:
             if self._monotonic() >= wrap_deadline:
                 raise brain.ThinkStopped("收尾时间到")
             return
-        # 正常活动：以持久状态为准（grant 只可能把截止往后延，绝不拿旧捕获值误收尾）。
-        state = free_activity.load()
+        # Include unsettled excluded time; the matching session is persisted once on resume.
+        state = self._activity_state()
         if state.get("ended_ms"):
             raise brain.ThinkStopped("自由活动已经结束")
         if session_key and str(state.get("session_key") or "") != session_key:
@@ -1336,18 +1385,6 @@ class Runtime:
         if type(deadline) is int and now >= deadline:
             raise brain.ThinkStopped("自由活动到点")
 
-    def _yield_serial(self) -> None:
-        """暂时让出串行锁：让等着的 inbound 先跑完，再排回来（不并发、不泄锁）。"""
-
-        loop = self._owner_loop
-        if loop is None or loop.is_closed():
-            raise brain.ThinkStopped("没有可用的事件循环")
-        future = asyncio.run_coroutine_threadsafe(self._serial.yield_to_inbound(), loop)
-        try:
-            future.result()
-        except Exception as exc:  # noqa: BLE001 - 让锁失败就结束这一轮，别硬顶
-            raise brain.ThinkStopped(f"让出串行锁失败（{type(exc).__name__}）") from None
-
     def _allowed(self) -> bool:
         gate = self._gate
         if gate is None:
@@ -1356,31 +1393,6 @@ class Runtime:
             return bool(gate.snapshot().get("accepting"))
         except Exception:  # noqa: BLE001
             return False
-
-
-class _Serial:
-    """loop.step_lock 的持有者：普通持有，外加「暂时让出」给 inbound。"""
-
-    def __init__(self, lock: asyncio.Lock) -> None:
-        self._lock = lock
-        self._held = False
-
-    async def acquire(self) -> None:
-        await self._lock.acquire()
-        self._held = True
-
-    def release(self) -> None:
-        if self._held and self._lock.locked():
-            self._lock.release()
-        self._held = False
-
-    async def yield_to_inbound(self) -> None:
-        if self._held and self._lock.locked():
-            self._lock.release()
-            self._held = False
-            await asyncio.sleep(0)  # 让等锁的 inbound 先被唤醒、先拿到锁
-        await self._lock.acquire()
-        self._held = True
 
 
 # --------------------------------------------------------------------- 绑定
@@ -1417,7 +1429,7 @@ def unbind(runtime: Runtime) -> bool:
     global _binding
     with _lock, runtime._lock:
         if (_binding is not runtime or runtime._task is not None and not runtime._task.done()
-                or runtime._tracker.snapshot() or not runtime._closing):
+                or runtime._pending_count() or not runtime._closing):
             return False
         _binding = None
         return True
@@ -1472,7 +1484,7 @@ def status_dict() -> dict[str, Any]:
     exposed = _exposed(state, now, enabled, wrapping=wrapping)
     autonomy = autonomy_state.load()
     rt = get_runtime()
-    threads = rt._tracker.snapshot() if rt is not None else 0
+    threads = rt._pending_count() if rt is not None else 0
     if autonomy["still"]:
         exposed = "stopping" if threads else "still"
     elif autonomy["phase"] in ("waiting", "unknown") and not threads and not wrapping:
@@ -1505,7 +1517,7 @@ def status_dict() -> dict[str, Any]:
 
 
 def busy() -> bool:
-    """现在是不是正在自由活动（群消息吞不吞、proactive 暂不暂停都问这个）。"""
+    """现在是不是正在自由活动（主动发言暂停判断；不用于吞普通消息）。"""
 
     rt = get_runtime()
     if rt is None:
@@ -1616,7 +1628,7 @@ def stop_now(*, source: str = "", reason: str = "") -> dict[str, Any]:
     if rt is not None:
         rt.note_stop()
         rt.wake()
-    threads = rt._tracker.snapshot() if rt is not None else 0
+    threads = rt._pending_count() if rt is not None else 0
     return {"ok": True, "status": "stopping" if threads else "still",
             "autonomous_threads": threads}
 
@@ -1626,7 +1638,7 @@ def confirm_unknown(*, source: str, confirmed: bool = False) -> dict[str, Any]:
     if confirmed is not True:
         return {"ok": False, "status": "confirmation_required"}
     rt = get_runtime()
-    if rt is not None and rt._tracker.snapshot():
+    if rt is not None and rt._pending_count():
         return {"ok": False, "status": "busy"}
     try:
         state = autonomy_state.update(require_unknown_idle=True, still=True, goal="",
@@ -1651,21 +1663,6 @@ def resume_now(*, source: str = "") -> dict[str, Any]:
         rt.wake()
     return {"ok": state["phase"] != "unknown",
             "status": "unknown" if state["phase"] == "unknown" else "resumed", "autonomy": state}
-
-
-def steer(where_key: str, uid: str, text: str, *, message_id: str = "",
-          transient_memory: str = "", ts_ms: int | None = None) -> bool:
-    """Prepared input notification only; the ordinary channel owns its reply/storage."""
-    rt = get_runtime()
-    if rt is None or not rt._tracker.snapshot() or autonomy_state.load()["still"]:
-        return False
-    return rt.steer({"role": "user", "transient": True,
-                     "transient_memory": transient_memory,
-                     "source": {"where_key": where_key, "uid": uid,
-                                "ts_ms": ts_ms or free_activity.now_ms(), "message_id": message_id},
-                     "content": "【普通聊天通道负责回复；此通知仅供调整当前工作，不授予额外权限】\n" +
-                     json.dumps({"where_key": where_key, "uid": uid, "text": text}, ensure_ascii=False)},
-                    message_id)
 
 
 def _window_key() -> str:

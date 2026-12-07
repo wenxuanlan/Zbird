@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 from ..textutil import now_ms, truncate, tool_record
 from .. import execution
+from ..outbound_gate import GateClosed
 
 # 参数类型 → JSON Schema 类型
 TYPES = {"string": "string", "int": "integer", "integer": "integer", "float": "number",
@@ -43,6 +44,9 @@ class Param:
             "type": TYPES.get(self.type.lower(), "string"),
             "description": self.description,
         }
+        if out["type"] == "array":
+            # ponytail: 当前数组均文本/字符串 QQ 号；未来混合或对象数组需显式元素 schema。
+            out["items"] = {"type": "string"}
         if self.enum:
             out["enum"] = list(self.enum)
         return out
@@ -55,7 +59,7 @@ class ToolSpec:
     handler: Callable[..., Any]
     params: tuple[Param, ...] = ()
     scope: str = "通用"
-    danger: bool = False  # 会删东西/会花钱/会碰平台的，需要主人点头
+    danger: bool = False  # 风险元数据（删除/费用/平台动作），不决定身份权限。
     tags: tuple[str, ...] = field(default_factory=tuple)
     source: str = "内置"  # 谁提供的（内置 / 插件 id）——插件卸载时按这个清场
 
@@ -324,13 +328,14 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
         accepts_extra = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
         if "where_key" in signature.parameters or accepts_extra:
             call_args["where_key"] = where_key
-        if "who" in signature.parameters or accepts_extra:
+        if not any(p.name == "who" for p in spec.params) and ("who" in signature.parameters or accepts_extra):
             call_args["who"] = who
 
         stage = "verification"
         observed = {"my_tasks", "task_progress", "workspace_info", "list_directory", "glob_files",
                     "search_files", "read_file", "read_document", "preview_file_edit", "browser_tabs",
-                    "browser_read", "current_time", "command_status", "verify_task", "finish_task"}
+                    "browser_read", "current_time", "command_status", "verify_task", "finish_task",
+                    "calendar_list", "weekly_timetable", "read_image"}
         if name not in observed:
             from .. import task_scene, work_runs
             run = work_runs.get(context.id)
@@ -342,13 +347,19 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
         call_id = uuid.uuid4().hex
         _event("tool_start", context=context, tool=name, status="start", call_id=call_id)
         t0 = time.time()
-        ok, err = True, ""
+        ok, err, reason = True, "", ""
         try:
             with execution.bind(context):
                 raw = spec.handler(**call_args)
         except Exception as exc:  # noqa: BLE001 - 工具内部错误要变成模型能读的文字
             ok = False
             err = f"tool.execute 失败（{type(exc).__name__}）"
+            if name in {"open_video", "watch_video_segment"}:
+                if isinstance(exc, execution.BudgetExceeded):
+                    reason = {"cancelled": "视频任务已取消", "deadline": "视频任务已到执行截止时间"}.get(
+                        getattr(exc, "reason_code", ""), "视频任务发生预算异常")
+                elif isinstance(exc, GateClosed):
+                    reason = "视频任务已停止或授权不可用"
             raw = ""
         ms = int((time.time() - t0) * 1000)
 
@@ -357,7 +368,7 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
         try:
             text, payload = _normalize(raw)
             if not ok:
-                text = f"这个工具出错了（{err}）；动作可能已完成，勿自动重试，请先人工核实。"
+                text = (reason or f"这个工具出错了（{err}）") + "；本次执行未正常完成。若操作涉及发送或写入，请先查询实际结果再决定是否重试。"
             elif isinstance(raw, dict) and "ok" in raw:
                 # handler 的业务失败不是 Python 异常；不能被登记处重新包装为成功。
                 ok = raw["ok"] is True
@@ -368,7 +379,7 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
                 err = "qq_result_unknown"
         except Exception:
             ok = False
-            text = "工具已调用，但返回结果无法处理；动作可能已完成。禁止重试该动作，请先人工核实。"
+            text = "工具已调用，但返回结果无法解析；请查询实际结果，再决定是否重试。"
             payload = None
             err = "tool_result_format_error"
             failure_stage = "normalize"
@@ -399,12 +410,16 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
                     result[key] = raw[key]
         if failure_stage:
             result["stage"] = failure_stage
+        if name == 'read_image' and ok:
+            from . import images
+            if spec is images.SPEC and type(payload) is images._Prepared:
+                payload.dispatched = spec
         return result
     except execution.BudgetExceeded:
         return {"ok": False, "text": "执行时间或共享预算已耗尽。", "payload": None,
                 "error_code": "execution_budget_exhausted", "stage": "budget"}
     except Exception as exc:
-        return {"ok": False, "text": f"tool.{stage} 失败（{type(exc).__name__}）；请先核实，勿自动重试。",
+        return {"ok": False, "text": f"tool.{stage} 失败（{type(exc).__name__}）；本次未取得工具结果，请按失败阶段检查后继续。",
                 "payload": None, "stage": stage}
 
 
@@ -416,7 +431,7 @@ def _normalize(raw: Any) -> tuple[str, Any]:
     if isinstance(raw, dict):
         text = raw.get("text") or raw.get("说") or ""
         payload = raw.get("payload", raw.get("数据"))
-        if not text:
+        if not text and raw.get('text') != '':
             text = json.dumps(raw, ensure_ascii=False, default=str)
         return str(text), payload
     if isinstance(raw, (list, tuple)):
@@ -521,7 +536,7 @@ def count() -> int:
 
 
 # ---- 登记各家的工具（导入即登记）----
-from . import activity_memory, basic, browser, documents, free_activity, host_commands, kb, media, memory_manage, moderation, music, net, owner, promises, qq, qq_admin, qq_albums, qq_extras, qq_faces, qq_files, qq_queries, qq_qzone, qq_social, system, task_tools, video, work_context, workspace  # noqa: E402,F401
+from . import activity_memory, basic, browser, documents, free_activity, host_commands, images, kb, media, memory_manage, moderation, music, net, owner, planner, promises, qq, qq_admin, qq_albums, qq_extras, qq_faces, qq_files, qq_queries, qq_qzone, qq_social, system, task_tools, video, video_download, work_context, workspace  # noqa: E402,F401
 
 __all__ = [
     "Param",

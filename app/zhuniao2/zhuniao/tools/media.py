@@ -137,7 +137,7 @@ def see_gallery(keyword: str = "", limit: int = 12) -> dict[str, Any]:
     items = gallery.listing(keyword=keyword, limit=max(1, min(40, int(limit or 12))))
     if not items:
         return "图库还是空的。"
-    lines = [f"图库里有 {gallery.stats()['总数']} 张："]
+    lines = [f"图库里有 {gallery.stats()['总数']} 张（本次仅列元数据，不附图片；用 read_image(source='#ID') 主动查看）："]
     for g in items:
         lines.append(f"- #{g['id']} [{g['kind']}] {Path(str(g['file'])).name}｜{truncate(str(g['reason']), 40)}")
     return "\n".join(lines)
@@ -164,17 +164,16 @@ def save_to_gallery(path: str, reason: str = "", kind: str = "图") -> dict[str,
 @register(
     "send_sticker",
     "发一张表情包——它是你的语气，不是内容：高兴、无语、累了、得意、委屈都有对应的一张。"
-    "心情到位就发，别硬凑；同一轮最多一张；发的时候配一句话，或者它本身就是那句话。"
+    "心情到位就发，别硬凑；同一轮最多一张；本工具只发表情包。"
     "要发 see_faces 里指定的一张，传 face_id=该本地编号（不是 QQ 编号）。"
     "发指定表情请调用本工具并传 face_id；不指定编号时仍可按 emotion 选择。"
     "正文不要用 [编号] 代替调用。支持当前 QQ 会话或桌面私密对话 local:desktop；须已开启表情且库中有可用文件。",
     [Param("emotion", "string", "想要什么情绪：开心｜无语｜疑惑｜生气｜委屈｜得意｜害羞｜打招呼｜累了｜认真｜吃饭｜爱心"),
-     Param("say", "string", "配一句话（可以不配）"),
      Param("face_id", "integer",
            "see_faces 返回的本地表情库编号（#编号）；不是 QQ 表情编号。传了就优先发这一张。")],
     scope="表情",
 )
-def send_sticker(emotion: str = "", say: str = "", *, face_id: int | None = None,
+def send_sticker(emotion: str = "", *, face_id: int | None = None,
                  where_key: str = "") -> dict[str, Any]:
     from .. import qq
 
@@ -195,10 +194,9 @@ def send_sticker(emotion: str = "", say: str = "", *, face_id: int | None = None
         if str(picked["status"]) not in (faces.STATUS_STOCK, faces.STATUS_USED):
             return {"ok": False, "text": f"编号 {face_id} 的表情不可发送（可能已弃用），本次未提交。"}
     else:
-        picked = faces.pick(emotion, where_key=where_key) if emotion else faces.face_for_reply(say, where_key=where_key)
+        picked = faces.pick(emotion, where_key=where_key)
         if not picked:
             return {"ok": False, "text": "翻了一圈没有合适的，那就算了。"}
-    from .. import advisor, loop as loop_mod, qq
 
     path = faces.file_path(str(picked["local_file"]))
     if not Path(path).is_file():
@@ -211,31 +209,37 @@ def send_sticker(emotion: str = "", say: str = "", *, face_id: int | None = None
         faces.mark_used(int(picked["id"]), where_key)
     except Exception:
         warning += "（表情使用记账异常，勿重发。）"
-    extra = ""
-    if str(say or "").strip():
-        _, error = _send_once(loop_mod.speak_sync, where_key, str(say))
-        if error:
-            error["text"] = "表情已确认；配话：" + error["text"] + warning
-            error["emitted"] = True
-            return error
-        extra = f" 配了句：{truncate(say, 40)}"
     name = truncate(str(picked["summary"]) or Path(str(picked["local_file"])).name, 30)
-    return {"ok": True, "emitted": True, "text": f"发了张「{name}」。{extra}{warning}", "payload": {"id": picked["id"]}}
+    return {"ok": True, "emitted": True, "text": f"发了张「{name}」。{warning}", "payload": {"id": picked["id"]}}
 
 
 @register(
     "send_image",
-    "发一张图（从图库或文件箱里挑）。支持当前 QQ 会话或桌面私密对话 local:desktop；本地发送须为受控目录内的可用图片文件。",
+    "发一张图（从图库或文件箱里挑）。必须显式指定收件会话，即使发给当前会话也要填 where；图片和配话发到同一会话。"
+    "QQ 目标为 group:数字 或 private:数字。桌面私密对话 local:desktop 仅能在当前桌面回合发给自身，且仅限受控目录内的可用图片文件。",
     [Param("path", "string", "图片路径（也可以给图库编号 #3）", required=True),
+     Param("where", "string", "图片及配话的目标会话：group:数字、private:数字，或仅桌面回合可用的 local:desktop", required=True),
      Param("say", "string", "配一句话")],
     scope="图库",
 )
-def send_image(path: str, say: str = "", *, where_key: str = "") -> dict[str, Any]:
+def send_image(path: str, say: str = "", *, where: str = "", where_key: str = "") -> dict[str, Any]:
     from .. import qq
 
-    kind, target_id = qq.split_where(where_key)
-    if not (kind and target_id.isdigit()) and not qq.is_local(where_key):
-        return {"ok": False, "text": "会话无效，本次未提交。"}
+    if not isinstance(where, str) or not where:
+        return {"ok": False, "error_code": "invalid_where", "text": "必须明确指定收件会话 where，本次未提交。"}
+    local = qq.is_local(where)
+    if not local:
+        kind, target_id = qq.split_where(where)
+        try:
+            ident = qq._strict_id(target_id) if kind else None
+        except ValueError:  # Oversized decimal input must still fail before touching a file.
+            ident = None
+        if ident is None:
+            return {"ok": False, "error_code": "invalid_where", "text": "收件会话无效，本次未提交。"}
+        where = f"{kind}:{ident}"
+    # where_key 由执行上下文注入，不由模型选定。不可跨越本地附件的信任边界。
+    if local != qq.is_local(where_key):
+        return {"ok": False, "error_code": "desktop_boundary", "text": "桌面图片仅能在当前桌面回合发给自身，本次未提交。"}
     target = str(path).strip()
     if target.startswith("#") and target[1:].isdigit():
         g = gallery.get(int(target[1:]))
@@ -245,14 +249,14 @@ def send_image(path: str, say: str = "", *, where_key: str = "") -> dict[str, An
     p = Path(target)
     if not p.is_file() or p.suffix.lower() not in IMAGE_EXT:
         return {"ok": False, "text": f"发不了这个：{target}"}
-    from .. import advisor, loop as loop_mod, qq
+    from .. import loop as loop_mod
 
-    _, error = _send_once(qq.send_image_sync, where_key, p, detailed=True)
+    _, error = _send_once(qq.send_image_sync, where, p, detailed=True)
     if error:
         return error
-    warning = _record_sent(where_key, f"[图片] {p.name}")
+    warning = _record_sent(where, f"[图片] {p.name}")
     if str(say or "").strip():
-        _, error = _send_once(loop_mod.speak_sync, where_key, str(say))
+        _, error = _send_once(loop_mod.speak_sync, where, str(say))
         if error:
             error["text"] = "图片已确认；配话：" + error["text"] + warning
             error["emitted"] = True
@@ -446,14 +450,21 @@ def _send_url_file(name, say, url, display_name, where_key):
 
 @register(
     "collect_faces",
-    "扫一遍导入目录，把新图收进表情包池子（主人往收件箱丢了一堆图时用）。",
+    "收取聊天图片及导入目录中的候选，让她按自己的品味挑选；保留后才进入正式表情库。",
     scope="表情",
 )
 def collect_faces() -> dict[str, Any]:
-    stat = faces.scan_dir()
-    if not stat.get("新增"):
-        return f"收件箱没有新图（看了 {stat.get('目录', 0)} 个目录）。"
-    return f"收了 {stat['新增']} 张新表情包。"
+    from .. import face_pool
+    result = face_pool.pick(force=True)
+    result['payload'] = dict(result)
+    result['text'] = {
+        'empty': '没有新候选图片。',
+        'waiting': '候选图片还在等待攒够，本次未挑选。',
+        'busy': '正在挑选候选图片，请稍后查看。',
+        'failed': f"{result.get('failed', 0)} 张候选处理失败，已保留，可手动重试。",
+        'completed': f"挑选完成：保留 {result.get('kept', 0)} 张，跳过 {result.get('declined', 0)} 张。",
+    }[result['status']]
+    return result
 
 
 @register(
@@ -500,11 +511,12 @@ def recent_chat(where: str = "", limit: int = 20) -> dict[str, Any]:
     "主动在某个会话里说一句话（自己想起来要说的、任务干完要报一声的）。"
     "支持当前桌面私密对话 local:desktop；仅当前本地回合可向它发送，QQ 回合及后台不可直接切入。"
     "如果这句话是在回某条具体消息（尤其是别人引用了哪句、你要把这一句顶上去），"
-    "把 reply_to 填成那条消息的 message_id，就会以引用回复的形式发出去。",
+    "QQ 的 reply_to 只能填该会话中已知的 QQ 平台 message_id（可为负数），不能填本地 history_id/历史行ID；"
+    "发送前核验引用，失败则正文完全不发，不自动重试或改发无引用。local:desktop 仍使用本地已登记消息 id。",
     [Param("where", "string", "会话（group:群号、private:账号，或 local:desktop 私密对话）", required=True),
      Param("text", "string", "说什么", required=True),
      Param("split", "bool", "要不要拆成几条发", default=True),
-     Param("reply_to", "string", "要引用回复的那条消息 id（可空）", default="")],
+     Param("reply_to", "string", "QQ 平台 message_id（非零有符号整数，非本地 history_id）；桌面使用本地已登记消息 id；可空", default="")],
     scope="通用",
 )
 def send_message(where: str, text: str, split: bool = True, reply_to: str = "") -> dict[str, Any]:
@@ -566,11 +578,11 @@ def recent_images(limit: int = 8, *, where_key: str = "") -> dict[str, Any]:
     items = memory.recent_images(str(where_key or ""), limit=max(1, min(20, int(limit or 8))))
     if not items:
         return "最近没收到过图。"
-    lines = ["最近收到的图（新的在前，编号可以直接给 save_face）："]
+    lines = ["最近收到的图（本次仅列元数据，不附图片；前面的序号仍给 save_face；read_image 使用稳定 recent:ID）："]
     for i, it in enumerate(items, start=1):
         mins = max(0, int((now_ms() - int(it["ts_ms"])) / 60000))
         flag = "（已存进表情包）" if int(it["saved"] or 0) else ""
-        lines.append(f"{i}. {it['who_name'] or '某人'} {mins} 分钟前{flag}　{truncate(str(it['url']), 90)}")
+        lines.append(f"{i}. {it['who_name'] or '某人'} {mins} 分钟前{flag}　recent:{it['id']}")
     return "\n".join(lines)
 
 

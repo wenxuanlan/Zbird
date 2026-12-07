@@ -15,12 +15,13 @@ import json
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from . import config as config_mod
-from . import reasoning, request_options
+from . import outbound_gate, reasoning, request_options
 from .context_budget import current_capacity
 from .paths import get_paths
 from .proxy_credentials import CredentialError, _crypt, _safe_path
@@ -29,8 +30,10 @@ FILE_NAME = "model-profiles.dpapi"
 HISTORY_NAME = "当前配置"
 ENV_OVERRIDE_VARS = ("ZB_LLM_BASE_URL", "ZB_LLM_API_KEY", "ZB_LLM_MODEL")
 MAX_STORE_BYTES = 4 * 1024 * 1024  # 只防损坏/异常大文件，不限制条目数
+MAX_DISCOVERY_BYTES = 1024 * 1024
+DISCOVERY_SECONDS = 8.0
 PROFILE_KEYS = frozenset({"id", "name", "base_url", "model", "cheap_model", "api_key"})
-CONFIG_KEYS = ("llm_base_url", "llm_model", "llm_cheap_model", "llm_api_key",
+CONFIG_KEYS = ("llm_base_url", "llm_model", "llm_cheap_model", "llm_api_key", "llm_wire_api",
                "llm_reasoning_mode", "llm_reasoning_effort", "llm_reasoning_budget",
                request_options.CONFIG_KEY)
 
@@ -67,6 +70,16 @@ class ModelProfileApply(ModelProfileError):
 class ModelProfileSwitch(ModelProfileError):
     def __init__(self) -> None:
         super().__init__("模型方案切换失败；原配置保持不变")
+
+
+class ModelProfileSelectionStorage(ModelProfileError):
+    def __init__(self) -> None:
+        super().__init__("当前配置已切换，但方案选择未能保存；请刷新列表确认")
+
+
+class ModelProfileDiscovery(ModelProfileError):
+    def __init__(self) -> None:
+        super().__init__("未能从上游获取模型目录；当前配置和方案未改动")
 
 
 # --------------------------------------------------------------------- 校验
@@ -106,6 +119,17 @@ def _url(value: object, *, required: bool) -> str:
 
 def _key(value: object) -> str:
     return _text(value, 8192, required=False, label="密钥")
+
+
+def _models(values: Any) -> list[str]:
+    if not isinstance(values, list):
+        raise ModelProfileError("模型目录必须是数组")
+    names = [_text(item, 200, required=False, label="模型目录项") for item in values]
+    return list(dict.fromkeys(item for item in names if item.strip()))
+
+
+def _directory(profile: dict[str, Any]) -> list[str]:
+    return _models(profile.get("models", [profile["model"], profile["cheap_model"]]))
 
 
 # --------------------------------------------------------------------- 存储
@@ -186,10 +210,12 @@ def _validate_items(items: list[Any]) -> None:
         ids.append(entry["id"])
     if len(set(ids)) != len(ids):
         raise ModelProfileError("模型方案 id 重复")
+    if sum(entry.get("preferred_active", False) for entry in items) > 1:
+        raise ModelProfileError("模型方案活动来源重复")
 
 
 def _validate_stored(entry: Any) -> None:
-    allowed = PROFILE_KEYS | {"reasoning", "request_options"}
+    allowed = PROFILE_KEYS | {"wire_api", "reasoning", "request_options", "models", "preferred_active", "managed"}
     if not isinstance(entry, dict) or not PROFILE_KEYS.issubset(entry) or set(entry) - allowed:
         raise ModelProfileError("模型方案条目结构无效")
     if type(entry["id"]) is not int or entry["id"] <= 0:
@@ -198,9 +224,21 @@ def _validate_stored(entry: Any) -> None:
     _url(entry["base_url"], required=False)
     _text(entry["model"], 200, required=False, label="模型")
     _text(entry["cheap_model"], 200, required=False, label="轻量模型")
+    directory = _directory(entry)
+    if entry["model"].strip() and entry["model"] not in directory:
+        raise ModelProfileError("主模型不在模型目录中")
+    if any(type(entry.get(flag, False)) is not bool for flag in ("preferred_active", "managed")):
+        raise ModelProfileError("模型方案标记无效")
     _key(entry["api_key"])
+    _wire_api(entry.get("wire_api", "chat_completions"))
     _reasoning(entry.get("reasoning", {}))
     _options(entry.get("request_options", {}))
+
+
+def _wire_api(value: Any) -> str:
+    if value not in ("chat_completions", "responses"):
+        raise ModelProfileError("接口协议必须是 chat_completions 或 responses")
+    return value
 
 
 def _reasoning(value: Any) -> dict[str, Any]:
@@ -226,13 +264,36 @@ def _options_from_config(cfg: Any) -> dict[str, Any]:
 
 
 def _identity(profile: dict[str, Any]) -> tuple:
+    options = _options(profile.get("request_options", {}))
+    options["include_headers"] = {name.lower(): value for name, value in options["include_headers"].items()}
     return (profile["base_url"], profile["model"], profile["cheap_model"], profile["api_key"],
-            _reasoning(profile.get("reasoning", {})),
-            request_options.dump(_options(profile.get("request_options", {}))))
+            _wire_api(profile.get("wire_api", "chat_completions")),
+            _reasoning(profile.get("reasoning", {})), options)
 
 
 def _next_id(items: list[dict[str, Any]]) -> int:
     return max((item["id"] for item in items), default=0) + 1
+
+
+def _mark_active(items: list[dict[str, Any]], pid: int) -> None:
+    for item in items:
+        if item["id"] == pid:
+            item["preferred_active"] = True
+        else:
+            item.pop("preferred_active", None)
+
+
+def _active_profile_id(items: list[dict[str, Any]], cfg: Any, overridden: bool) -> int | None:
+    if overridden:
+        return None
+    try:
+        identity = _identity(_values_from_config(cfg))
+    except ModelProfileError:
+        return None
+    matching = [i for i in items if _identity(i) == identity]
+    if len(matching) == 1:
+        return matching[0]["id"]
+    return next((item["id"] for item in matching if item.get("preferred_active")), None)
 
 
 # --------------------------------------------------------------------- 公开视图
@@ -246,6 +307,7 @@ def _values_from_config(cfg: Any) -> dict[str, Any]:
             "model": _text(str(cfg.get("llm_model") or ""), 200, required=False, label="模型"),
             "cheap_model": _text(str(cfg.get("llm_cheap_model") or ""), 200, required=False, label="轻量模型"),
             "api_key": _key(str(cfg.get("llm_api_key") or "")),
+            "wire_api": _wire_api(cfg.get("llm_wire_api", "chat_completions")),
             "reasoning": reasoning.from_config(cfg),
             "request_options": request_options.normalize_text(cfg.get(request_options.CONFIG_KEY, "")),
         }
@@ -261,7 +323,9 @@ def _public(profile: dict[str, Any]) -> dict[str, Any]:
         "base_url": profile["base_url"],
         "model": profile["model"],
         "cheap_model": profile["cheap_model"],
+        "models": _directory(profile),
         "key_saved": bool(profile["api_key"]),
+        "wire_api": _wire_api(profile.get("wire_api", "chat_completions")),
         "reasoning": _reasoning(profile.get("reasoning", {})),
         "request_options": request_options.public(_options(profile.get("request_options", {}))),
     }
@@ -274,6 +338,7 @@ def current() -> dict[str, Any]:
         "model": str(cfg.get("llm_model") or ""),
         "cheap_model": str(cfg.get("llm_cheap_model") or ""),
         "key_saved": bool(str(cfg.get("llm_api_key") or "")),
+        "wire_api": _wire_api(cfg.get("llm_wire_api", "chat_completions")),
         "reasoning": reasoning.from_config(cfg),
         "request_options": request_options.public(_options_from_config(cfg)),
     }
@@ -286,12 +351,14 @@ def environment_override() -> bool:
 
 def _view(items: list[dict[str, Any]]) -> dict[str, Any]:
     capacity = current_capacity()  # 纯读：只读当前路由与缓存，不外呼；不返回密钥或地址。
+    overridden = environment_override()
     return {
         "profiles": [_public(item) for item in items],
         "current": current(),
+        "active_profile_id": _active_profile_id(items, config_mod.get_config(), overridden),
         "capacity": {name: capacity.get(name) for name in
                      ("model", "source", "window", "manual_window")},
-        "environment_override": environment_override(),
+        "environment_override": overridden,
         "saved": _path().exists(),
     }
 
@@ -324,8 +391,14 @@ def _parse(body: Any) -> dict[str, Any]:
             options = request_options.normalize(body["request_options"])
         except ValueError as exc:
             raise ModelProfileError(str(exc)) from None
+    apply = body.get("apply", True)
+    if type(apply) is not bool:
+        raise ModelProfileError("apply 必须是布尔值")
     return {"id": pid, "name": name, "base_url": base_url, "model": model,
-            "cheap_model": cheap_model, "api_key": api_key,
+            "cheap_model": cheap_model, "api_key": api_key, "apply": apply,
+            "models": _models(body["models"]) if "models" in body else _MISSING,
+            "managed": "apply" in body or "models" in body,
+            "wire_api": _wire_api(body.get("wire_api", "chat_completions")),
             "reasoning": _reasoning(body.get("reasoning", {})),
             # 只保留真正提交的子键：没提交＝沿用旧值，显式 {}＝清空，避免用补出来的空对象
             # 冒充"我已确认这条上游的 header"。
@@ -336,6 +409,7 @@ def _apply(values: dict[str, Any], error: type[ModelProfileError]) -> None:
     option = _reasoning(values.get("reasoning", {}))
     changes = {"llm_base_url": values["base_url"], "llm_model": values["model"],
                "llm_cheap_model": values["cheap_model"], "llm_api_key": values["api_key"],
+               "llm_wire_api": _wire_api(values.get("wire_api", "chat_completions")),
                "llm_reasoning_mode": option["mode"], "llm_reasoning_effort": option["effort"],
                "llm_reasoning_budget": option.get("budget", -1),
                # 总是写全三项（含显式 include_headers）：配置总入口据此判断"这条线路的
@@ -347,11 +421,20 @@ def _apply(values: dict[str, Any], error: type[ModelProfileError]) -> None:
         raise error() from None
 
 
-def _save_history(items: list[dict[str, Any]], cfg: Any) -> None:
+def _save_history(items: list[dict[str, Any]], cfg: Any) -> bool:
     current_values = _values_from_config(cfg)
     if any(_identity(item) == _identity(current_values) for item in items):
-        return
+        return False
     items.append({"id": _next_id(items), "name": HISTORY_NAME, **current_values})
+    return True
+
+
+def _save_selection(items: list[dict[str, Any]], pid: int) -> None:
+    _mark_active(items, pid)
+    try:
+        _save_store(items)
+    except ModelProfileStorage:
+        raise ModelProfileSelectionStorage() from None
 
 
 def save_and_apply(body: Any) -> dict[str, Any]:
@@ -359,7 +442,8 @@ def save_and_apply(body: Any) -> dict[str, Any]:
     with _LOCK, config_mod._CONFIG_LOCK:
         cfg = config_mod.get_config()
         items = _load_store()
-        _save_history(items, cfg)
+        if fields["apply"] and not fields["managed"]:
+            _save_history(items, cfg)
 
         target = None
         if fields["id"] is not None:
@@ -370,10 +454,10 @@ def save_and_apply(body: Any) -> dict[str, Any]:
                     target["base_url"].rstrip("/") != fields["base_url"].rstrip("/")):
                 # 换 provider 时绝不把原密钥默默带过去；要么重填，要么显式空。
                 raise ModelProfileError("更改接口地址时必须重新填写密钥；本地无密钥请显式传空字符串")
-            values = {key: fields[key] for key in ("name", "base_url", "model", "cheap_model", "reasoning")}
+            values = {key: fields[key] for key in ("name", "base_url", "model", "cheap_model", "wire_api", "reasoning")}
             values["api_key"] = target["api_key"] if fields["api_key"] is _MISSING else fields["api_key"]
         else:
-            values = {key: fields[key] for key in ("name", "base_url", "model", "cheap_model", "reasoning")}
+            values = {key: fields[key] for key in ("name", "base_url", "model", "cheap_model", "wire_api", "reasoning")}
             values["api_key"] = "" if fields["api_key"] is _MISSING else fields["api_key"]
 
         previous_options = _options(target.get("request_options", {})) if target else {}
@@ -385,46 +469,160 @@ def save_and_apply(body: Any) -> dict[str, Any]:
             # 旧 header 非空又换了地址，本次却没显式给 include_headers：拒绝，原方案与原配置都不动。
             raise ModelProfileError(request_options.HEADER_CONFIRM_REQUIRED)
         values["request_options"] = request_options.resolve(submitted_options, previous_options)
+        current_matches = fields["apply"] and _identity(_values_from_config(cfg)) == _identity(values)
 
         if target is None:
-            family = next((item for item in items if _identity(item) == _identity(values)), None)
-            if family is not None:
-                family["name"] = values["name"]
-                profile_id = family["id"]
-            else:
-                profile_id = _next_id(items)
-                items.append({"id": profile_id, **values})
-        elif _identity(target) == _identity(values):
-            target["name"] = values["name"]
-            profile_id = target["id"]
-        else:
-            # 旧值保留为独立条目（其它条目已有同四字段就不重复写），再更新原 id。
-            old = {**target, "id": _next_id(items)}
+            target = None if fields["managed"] else next(
+                (item for item in items if not item.get("managed") and _identity(item) == _identity(values)), None)
+            if target is None:
+                target = {"id": _next_id(items)}
+                items.append(target)
+        elif not fields["managed"] and not target.get("managed") and _identity(target) != _identity(values):
+            # Preserve the old API's snapshot semantics, but never coalesce independently named providers.
+            old = {k: v for k, v in target.items() if k != "preferred_active"}
             if not any(item is not target and _identity(item) == _identity(old) for item in items):
-                items.append(old)
-            target.update(values)
-            # 编辑回某个已存在的历史值时，多余副本与自身重复：保留原 id，去掉副本。
-            twin = next((item for item in items if item is not target
-                         and _identity(item) == _identity(target)), None)
+                items.append({**old, "id": _next_id(items)})
+            twin = next((item for item in items if item is not target and not item.get("managed")
+                         and _identity(item) == _identity(values)), None)
             if twin is not None:
                 items.remove(twin)
-            profile_id = target["id"]
 
+        if fields["models"] is not _MISSING:
+            values["models"] = _models(list(dict.fromkeys([*fields["models"], values["model"]])))
+        elif "model" in target and ("models" in target or target["model"] != values["model"]):
+            values["models"] = _models(list(dict.fromkeys([*_directory(target), values["model"]])))
+        target.update(values)
+        if fields["managed"]:
+            target["managed"] = True
+        profile_id = target["id"]
+
+        if fields["apply"] and fields["managed"] and not current_matches:
+            _save_history(items, cfg)
+        if current_matches:
+            _mark_active(items, profile_id)
         _save_store(items)
-        _apply(values, ModelProfileApply)
+        if fields["apply"] and not current_matches:
+            _apply(values, ModelProfileApply)
+            _save_selection(items, profile_id)
         return {"id": profile_id, **_view(items)}
 
 
-def activate(profile_id: int) -> dict[str, Any]:
+def delete(profile_id: int) -> dict[str, Any]:
+    """只删已存条目；当前配置保持不变，后续保存/切换仍可将其存为历史。"""
+    if type(profile_id) is not int or profile_id <= 0:
+        raise ModelProfileError("方案 id 无效")
+    with _LOCK, config_mod._CONFIG_LOCK:
+        items = _load_store()
+        remaining = [item for item in items if item["id"] != profile_id]
+        if len(remaining) == len(items):
+            raise ModelProfileNotFound()
+        _save_store(remaining)
+        return _view(remaining)
+
+
+def activate(profile_id: int, body: Any = None) -> dict[str, Any]:
     if type(profile_id) is not int or profile_id <= 0:
         raise ModelProfileNotFound()
+    if body is not None and (not isinstance(body, dict) or set(body) - {"model"}):
+        raise ModelProfileError("启用参数只能包含 model")
+    requested = _text(body["model"], 200, required=True, label="模型") if body else None
     with _LOCK, config_mod._CONFIG_LOCK:
         items = _load_store()
         target = next((item for item in items if item["id"] == profile_id), None)
         if target is None:
             raise ModelProfileNotFound()
-        # 与保存一致：先备份当前未保存的活动配置（含密钥）再切换，失败也不丢。
-        _save_history(items, config_mod.get_config())
-        _save_store(items)
-        _apply(target, ModelProfileSwitch)
+        directory = _directory(target)
+        if requested is not None and requested not in directory:
+            raise ModelProfileError("所选模型不在该方案的模型目录中")
+        values = target if requested is None else {**target, "model": requested, "models": directory}
+        cfg = config_mod.get_config()
+        if _identity(values) == _identity(_values_from_config(cfg)):
+            target.update(values)
+            _mark_active(items, profile_id)
+            _save_store(items)
+        else:
+            # Back up unrepresented current settings first, without marking a failed activation.
+            if _save_history(items, cfg):
+                _save_store(items)
+            _apply(values, ModelProfileSwitch)
+            target.update(values)
+            _save_selection(items, profile_id)
         return {"id": profile_id, **_view(items)}
+
+
+def discover(body: Any) -> list[str]:
+    """Manually query an isolated draft route. No cache, profile write, or config change."""
+    if not isinstance(body, dict) or set(body) - {"id", "base_url", "api_key", "request_options"}:
+        raise ModelProfileError("模型探测参数无效")
+    base = _url(body.get("base_url"), required=True)
+    pid = body.get("id")
+    if pid is not None and (type(pid) is not int or pid <= 0):
+        raise ModelProfileError("方案 id 无效")
+    key = _key(body["api_key"]) if "api_key" in body else None
+    given = body.get("request_options", {})
+    if not isinstance(given, dict) or set(given) - {"include_headers"}:
+        raise ModelProfileError("模型探测只接受 include_headers 请求选项")
+    submitted = _options(given)["include_headers"] if "include_headers" in given else None
+    inherited = {}
+    if pid is not None:
+        with _LOCK:
+            existing = next((item for item in _load_store() if item["id"] == pid), None)
+            if existing is None:
+                raise ModelProfileNotFound()
+            # Exact stored address, not merely same host/origin or normalized trailing slash.
+            if existing["base_url"] == base:
+                if key is None:
+                    key = existing["api_key"]
+                inherited = _options(existing.get("request_options", {}))["include_headers"]
+    custom = inherited if submitted is None else submitted
+    headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    overridden_headers = {name.lower() for name in custom}
+    headers = {name: value for name, value in headers.items() if name.lower() not in overridden_headers}
+    headers.update(custom)
+    authorization = next((value for name, value in headers.items() if name.lower() == "authorization"), "")
+    bearer = authorization[7:] if authorization[:7].lower() == "bearer " else ""
+    secrets = [v for v in (key, authorization, bearer, *custom.values()) if v]
+    return _discover_models(base.rstrip("/") + "/models", headers, secrets)
+
+
+def _discover_models(url: str, headers: dict[str, str], secrets: list[str]) -> list[str]:
+    import httpx
+
+    try:
+        deadline = time.monotonic() + DISCOVERY_SECONDS
+        with outbound_gate.operation_scope() as token:
+            with httpx.Client(timeout=httpx.Timeout(DISCOVERY_SECONDS, connect=3.0),
+                              follow_redirects=False) as client, outbound_gate.permit():
+                with client.stream("GET", url, headers=headers) as response:
+                    response.raise_for_status()
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise ModelProfileDiscovery()
+                    data = bytearray()
+                    for chunk in response.iter_bytes():
+                        token.gate.check(token)
+                        if time.monotonic() > deadline or len(data) + len(chunk) > MAX_DISCOVERY_BYTES:
+                            raise ModelProfileDiscovery()
+                        data.extend(chunk)
+                    token.gate.check(token)
+                    if time.monotonic() > deadline:
+                        raise ModelProfileDiscovery()
+        result = json.loads(data)
+        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+            raise ModelProfileDiscovery()
+        models: dict[str, None] = {}
+        for row in result["data"]:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            name = row["id"]
+            if not name.strip() or len(name) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+                continue
+            if any(name == secret or (len(secret) >= 16 and secret in name) for secret in secrets):
+                continue  # An upstream must not reflect submitted credentials as model IDs.
+            models[name] = None
+        return list(models)
+    except outbound_gate.GateClosed:
+        raise
+    except Exception:
+        raise ModelProfileDiscovery() from None

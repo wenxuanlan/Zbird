@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import stat
 from typing import Any
 
 from .db import bump_stat, one, rows, scalar, tx
@@ -24,6 +25,20 @@ def _abs(name: str) -> Path:
     """库里记的光名字 → 图库目录下的真实文件（绝对路径原样）。"""
 
     return media_file(get_paths().gallery_dir, name)
+
+
+def _file_info(name: str) -> dict[str, Any]:
+    try:
+        info = _abs(name).stat()
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return dict(exists=None, file_state="unavailable", file_version="", size=0)
+    else:
+        if stat.S_ISREG(info.st_mode):
+            return dict(exists=True, file_state="available",
+                        file_version=f"{info.st_mtime_ns}-{info.st_size}", size=info.st_size)
+    return dict(exists=False, file_state="missing", file_version="", size=0)
 
 
 def _store(src: Path) -> Path:
@@ -110,7 +125,9 @@ def listing(*, kind: str = "", keyword: str = "", limit: int = 100, offset: int 
     args.extend([int(limit), int(offset)])
     out = rows(sql, tuple(args))
     for r in out:
-        r["exists"] = _abs(r["file"]).exists()
+        info = _file_info(r["file"])
+        info.pop("size")
+        r.update(info)
     return out
 
 
@@ -136,10 +153,18 @@ def remove(gid: int, *, delete_file: bool = False) -> bool:
 
 def stats() -> dict[str, Any]:
     total = int(scalar("SELECT COUNT(*) FROM gallery", default=0) or 0)
-    size = int(scalar("SELECT COALESCE(SUM(size),0) FROM gallery", default=0) or 0)
+    counts = dict(available=0, missing=0, unavailable=0)
+    size = 0
+    for row in rows("SELECT file FROM gallery"):
+        info = _file_info(row["file"])
+        counts[info["file_state"]] += 1
+        size += info["size"]
     by_kind = rows("SELECT kind, COUNT(*) AS n FROM gallery GROUP BY kind ORDER BY n DESC")
     return {
         "总数": total,
+        "可用": counts["available"],
+        "缺失": counts["missing"],
+        "不可访问": counts["unavailable"],
         "占用": f"{size / 1024 / 1024:.1f} MB",
         "分类": {str(r["kind"]): r["n"] for r in by_kind},
         "目录": str(get_paths().gallery_dir),

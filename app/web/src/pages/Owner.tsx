@@ -8,38 +8,14 @@ import { arr, cut, num, pick, ts } from '../lib/format';
 
 type Person = Record<string, any>;
 
-function OwnerStudy({ uid, refresh }: { uid: string; refresh: () => void }) {
+function OwnerStudy({ uid }: { uid: string }) {
   const history = useLoad(() => api.get<any>(`/owner/study?uid=${encodeURIComponent(uid)}`), [uid]);
-  const [confirm, setConfirm] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
-  const running = useRef(false);
-  const [unknown, setUnknown] = useState(false);
-  const run = async () => {
-    if (running.current || confirm !== uid || unknown) return;
-    const frozen = confirm;
-    running.current = true; setBusy(true); setConfirm(null);
-    try {
-      const result = await api.post<any>('/owner/study', { uid: frozen, confirm: true });
-      const uncertain = result.status === 'commit_unknown' || result.status === 'owner_pending';
-      setUnknown(uncertain);
-      setMessage(result.ok ? `已提交：${result.input_count} 条输入，范围 ${JSON.stringify(result.start)} → ${JSON.stringify(result.end)}` : `本次状态：${result.status}${uncertain ? '。请核验原请求；不要重试。' : ''}`);
-      history.reload();
-      if (result.ok) refresh();
-    } catch (e) {
-      setUnknown(true); setMessage(`请求结果未知：${errText(e)}。刷新记录并核验原请求，不自动重试。`);
-    } finally { running.current = false; setBusy(false); }
-  };
   const data = history.data;
   return <Card title="已提交的主人整理记录" extra={<Btn onClick={history.reload}>刷新记录</Btn>}>
-    <p className="text-[12px] text-mute">仅主人私聊双方新消息，每次最多 {data?.page_limit ?? '配置上限'} 条；不含群聊、不回扫历史、不清空四账。只列最近20条成功收据，失败及未结算不在此列表；时间是提交参数记录，不保证自动计划。</p>
-    <Btn disabled={busy || unknown || !data?.ok || data?.uid !== uid || data?.enabled !== true} onClick={() => setConfirm(uid)}>{busy ? '正在整理…' : '整理这一页新私聊'}</Btn>
-    {history.loading ? <Loading what="读取整理记录" /> : history.err ? <Err msg={history.err} /> : !data?.ok ? <p>当前不可整理：{data?.status ?? '状态未知'}（不会回退全局整理）。</p> : <>
-      {data.enabled !== true && <p>学习开关关闭。</p>}
+    <p className="text-[12px] text-mute">旧主人私聊单页整理已退役。这里只显示此主人以前的已提交记录；不会提交新整理或改变访问范围。</p>
+    {history.loading ? <Loading what="读取历史整理记录" /> : history.err ? <Err msg={history.err} /> : !data?.ok ? <p>历史记录暂不可读：{data?.status ?? '状态未知'}。</p> : <>
       <div className="max-h-[68vh] overflow-auto break-words pr-2" tabIndex={0} role="region" aria-label="主人整理记录">{data.records?.length ? data.records.map((r: any) => <div key={r.batch_id} className="border-b border-line py-2 text-[12px]">{statusTime(r.committed_ms)} · {r.input_count}条 · {JSON.stringify(r.start)} → {JSON.stringify(r.end)}<p>产物：{JSON.stringify(r.products)}</p></div>) : <p>尚无此主人当前epoch的已提交记录。</p>}</div>
     </>}
-    {message && <p role="status">{message}</p>}
-    {confirm && <Confirm question="整理这一页主人私聊？" note="将调用模型并独立复审两次，成功后写入学习产物和增量游标。不会处理群聊或重写历史。" onClose={() => setConfirm(null)} onYes={run} />}
   </Card>;
 }
 
@@ -177,7 +153,7 @@ export default function Owner() {
         <div className="chapter-workspace min-w-0">
           {one.loading ? <Loading what="读取主人档案" /> : one.err ? <Err msg={one.err} /> : null}
           <section id="owner-chapter-0" aria-label="画像" hidden={chapter !== '画像'} className="chapter-panel space-y-6">
-      <ProfileOverview value={one.loading || one.err ? null : one.data?.['七段画像']} uid={String(master['uid'])} />
+      <ProfileOverview value={one.loading || one.err ? null : one.data?.['七段画像']} uid={String(master['uid'])} onChanged={() => { one.reload(); profile.reload(); list.reload(); }} />
           </section>
           <section id="owner-chapter-1" aria-label="四本账" hidden={chapter !== '四本账'} className="chapter-panel space-y-6">
       <div className="space-y-6">
@@ -257,7 +233,7 @@ export default function Owner() {
           </section>
           <section id="owner-chapter-3" aria-label="整理记录" hidden={chapter !== '整理记录'} className="chapter-panel space-y-6">
       <StudyStatusCard />
-      <OwnerStudy key={String(master['uid'])} uid={String(master['uid'])} refresh={() => { list.reload(); one.reload(); profile.reload(); }} />
+      <OwnerStudy key={String(master['uid'])} uid={String(master['uid'])} />
           </section>
           <section id="owner-chapter-4" aria-label="证据历史" hidden={chapter !== '证据历史'} className="chapter-panel space-y-6">
       <Card title="画像证据与纠正历史（仅审计）" extra={<Btn onClick={profile.reload}>刷新证据</Btn>}>

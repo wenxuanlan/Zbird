@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -47,6 +48,9 @@ DEFAULTS: dict[str, Any] = {
     "short_term_limit": 60,  # 短期记忆每会话保留条数
     "short_term_hours": 72,  # 短期记忆保留小时数
     "recall_limit": 12,  # 单次注入长期记忆条数上限
+    "auto_recall_enabled": True,  # 自动回复召回总开关（不影响主动 recall 工具）
+    "auto_recall_limit": 7,  # 自动回复主召回条数；heuristic 补充独立配置
+    "auto_recall_skip_messages": 5,  # 自动记忆检索后跳过的新消息条数；0=每条检索
     "recall_halflife_hours": 240,  # 召回打分时间衰减半衰期
     # 自然拉起（学内圈 heuristic_injector）：先用模型把当前局面写成一句印象，再拿它
     # 去搜长期记忆。比拿原话直接搜准，但要花一次模型调用——所以带 TTL 和新消息闸门。
@@ -71,15 +75,6 @@ DEFAULTS: dict[str, Any] = {
     "typing_max_ms": 4500,
     "split_reply_enabled": True,
     "split_max_parts": 3,  # 一条回复最多拆几段
-    "silence_prob": 0.06,  # 基础沉默概率（私聊）
-    "group_master_silence_prob": 0.0,  # 未点名的主人群消息：独立最终沉默率；私聊/点名不受影响
-    "silence_prob_group": 0.6,  # 群里闲聊（没点名、不是主人）的沉默概率：0.06 太爱接话
-    # 她刚在本群说过话的这一段（分钟）里，群里普通消息（没点名、不是主人）给一条定值，
-    # 不叠加、也不被短消息/手头的活拉动——刚说完话就接着抢话最像刷屏。0 = 关掉这个时段。
-    "group_recent_speech_min": 10.0,
-    "group_recent_silence_prob": 0.70,  # 上面那段的最终沉默率（0..1）
-    # 群里被点名之后的这个窗口（分钟）里，后续消息先判断是不是还在接着她的话说。0 = 关掉。
-    "group_mention_active_min": 2.0,
     # ---- 主动发言 ----
     "proactive_enabled": True,
     "proactive_min_gap_min": 45,  # 两次主动发言最小间隔（分钟）
@@ -115,6 +110,7 @@ DEFAULTS: dict[str, Any] = {
     "anime_source": "https://api.bgm.tv",
     # ---- 学习 ----
     "learn_enabled": True,
+    "impression_study_hour": 23,  # 每日人物印象整理的本机小时（0-23）
     "corpus_daily_cap": 40,
     # 每天自动尝试消化的时刻（本机小时，0-23，可多选，[] 关掉自动）：每个时段最多试一次。
     "consolidate_hours": [9, 14, 18, 23],
@@ -126,14 +122,15 @@ DEFAULTS: dict[str, Any] = {
     "impression_per_person": 3,  # 单人一次最多写几条印象
     "impression_per_person_master": 6,
     # ---- 感应 / 叫醒 ----
-    "private_reply_debounce_s": 8.0,  # 私聊等她说完（秒）；持续发会顺延，0=关闭等待与合并，逐条处理
+    "private_reply_debounce_s": 8.0,  # 私聊尾沿等待（秒）；0=关闭尾沿等待及原尾沿合并，独立积压开关仍有效
+    "private_backlog_merge_enabled": False,
+    "private_backlog_merge_threshold": 3,
     "proactive_quiet_min": 15,  # 会话这么安静才考虑主动开口
     # ---- 任务续做 ----
     "task_max_open": 3,
     "task_resume_min_idle_min": 20,
     "task_max_resumes": 3,
     "task_aging_days": 7,
-    "chat_max_rounds": 30,  # 聊天一轮最多几轮工具调用
     "task_tool_rounds": 30,  # 一步里最多几轮工具调用
     "proactive_tasks_enabled": True,  # 主动接着干自己手头的活
     "proactive_tasks_per_round": 1,
@@ -146,11 +143,13 @@ DEFAULTS: dict[str, Any] = {
     "service_port": 7712,  # 界面服务端口（python -m zhuniao）
     "worker_enabled": True,
     "mute_replies": False,  # 安静模式：她一个字都发不出去（设置页的「说话闸」）
-    # ---- 主人的机械通道（owner_fetch / owner_push，只认主人）----
+    # ---- 文件取回 / 直发通道（owner_fetch / owner_push）----
     "owner_fetch_max_mb": 200,  # owner_fetch 单次下载上限（MB）
     "owner_push_max_mb": 100,  # owner_push 单个文件上限（MB）
     # ---- QQ 直连（OneBot v11，LLBot 是协议端）----
     "qq_enabled": False,
+    "qq_disabled_groups": [],  # 仅停止群收件，不改变发送权限
+    "qq_group_participation": [],  # 默认不开启；仅提供本轮参与倾向，不强制回复
     "qq_http_port": 3000,  # LLBot HTTP 接口（发）
     "qq_ws_port": 3001,  # LLBot 正向 WS（收）
     "qq_token": "",  # 与 llbot_token 同义（老键还能读；新代码统一读 llbot_token）
@@ -162,6 +161,7 @@ DEFAULTS: dict[str, Any] = {
     "llm_base_url": "",
     "llm_api_key": "",
     "llm_model": "deepseek-chat",
+    "llm_wire_api": "chat_completions",
     "llm_reasoning_mode": "default",
     "llm_reasoning_effort": "",
     "llm_reasoning_budget": -1,
@@ -178,7 +178,7 @@ DEFAULTS: dict[str, Any] = {
     "llm_context_manual_endpoint": "",
     "llm_context_updated_ms": 0,
     "llm_output_verified": 0,
-    "llm_context_fallback": 32768,
+    "llm_context_fallback": 500000,
     "llm_temperature": 0.85,
     "llm_cheap_model": "",  # 干杂活用的便宜模型（空=同主模型）
     # ---- 视频：仅操作者配置本地程序/预置模型，不自动安装或下载 ----
@@ -318,14 +318,13 @@ def validate_config(values: dict[str, Any]) -> None:
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"配置项 {key} 必须是有限数值")
         low, high = 0, None
-        if key == "llm_reasoning_budget":
+        if key == "auto_recall_limit":
+            low = 1
+        elif key == "llm_reasoning_budget":
             low = -1
         elif key == "embedding_min_sim":  # embedding.cosine：余弦相似度
             low, high = -1, 1
-        elif key in {"silence_prob", "silence_prob_group", "group_recent_silence_prob",
-                     "group_master_silence_prob"}:
-            high = 1
-        elif key in {"anime_push_hour", "consolidate_hour", "quiet_start_hour", "quiet_end_hour"}:
+        elif key in {"anime_push_hour", "consolidate_hour", "impression_study_hour", "quiet_start_hour", "quiet_end_hour"}:
             high = 23
         elif key in {"webapi_port", "service_port", "qq_http_port", "qq_ws_port"}:
             # 服务监听口允许 0（系统分配）；QQ 出站目标端口不能为 0。
@@ -336,10 +335,27 @@ def validate_config(values: dict[str, Any]) -> None:
             high = 10
         if value < low or (high is not None and value > high):
             raise ValueError(f"配置项 {key} 超出范围 [{low}, {high if high is not None else '∞'}]")
-    from .reasoning import from_config
-    from_config(effective)
     if effective["work_permission_mode"] not in ("read-only", "workspace-write", "danger-full-access"):
         raise ValueError("配置项 work_permission_mode 必须是合法权限档位")
+    if effective["llm_wire_api"] not in ("chat_completions", "responses"):
+        raise ValueError("配置项 llm_wire_api 必须是 chat_completions 或 responses")
+    from .reasoning import from_config
+    from_config(effective)
+    groups = effective["qq_disabled_groups"]
+    if any(type(gid) is not str or not re.fullmatch(r"[1-9][0-9]*", gid) for gid in groups):
+        raise ValueError("配置项 qq_disabled_groups 必须是 canonical 正数字字符串列表")
+    if len(groups) != len(set(groups)):
+        raise ValueError("配置项 qq_disabled_groups 不得重复")
+    participation_ids = set()
+    for item in effective["qq_group_participation"]:
+        if type(item) is not dict or set(item) != {"id", "enabled", "probability"}:
+            raise ValueError("配置项 qq_group_participation 只接受 id/enabled/probability 记录")
+        gid, enabled, probability = item["id"], item["enabled"], item["probability"]
+        if type(gid) is not str or not re.fullmatch(r"[1-9][0-9]*", gid) or gid in participation_ids:
+            raise ValueError("配置项 qq_group_participation 群 ID 必须是唯一 canonical 正数字字符串")
+        if type(enabled) is not bool or type(probability) not in (int, float) or not 0 <= probability <= 100 or not math.isfinite(probability):
+            raise ValueError("配置项 qq_group_participation 必须含 enabled bool 和 0-100 有限 probability 数值")
+        participation_ids.add(gid)
     _check_workspace_dir(effective["workspace_dir"])
     if clean_hours(effective["consolidate_hours"]) is None:
         raise ValueError("配置项 consolidate_hours 必须是 0-23 的小时整数列表（不重复、非空项不许是 bool/小数/字符串）")
@@ -536,7 +552,7 @@ _CONFIG: ZbConfig | None = None
 # patch -> save/get/set 会重入；同一把锁也保护显式重载和测试注入。
 _CONFIG_LOCK = threading.RLock()
 
-# ---- 生命周期修订号：换根/换权限档位就让旧执行上下文整代失效 ----
+# ---- 生命周期修订号：换根就让旧文件执行上下文整代失效 ----
 # 只活在内存里，不落盘；A→B→A 也会 +2，旧 generation 不会因“变回原根”复活。
 _LIFECYCLE = ("work_permission_mode", "workspace_dir")
 _REVISION = 1
@@ -560,7 +576,7 @@ class ConfigState:
 
 @contextmanager
 def hold_workspace_config() -> Iterator[ConfigState]:
-    """持配置锁取稳定快照；yield 期间配置不会换根/换档位。"""
+    """持配置锁取稳定快照；yield 期间配置不会换根。"""
 
     global _CONFIG
     with _CONFIG_LOCK:
@@ -617,6 +633,8 @@ def toml_value(v: Any) -> str:
         return str(v)
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(json.dumps(str(k), ensure_ascii=False) + " = " + toml_value(x) for k, x in v.items()) + " }"
     s = str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     return f'"{s}"'
 
@@ -676,6 +694,34 @@ def save_config(values: dict[str, Any] | None = None, *, config_file: Path | Non
                     exc.add_note(f"清理配置临时文件失败：{temporary}: {cleanup_error}")
             raise
         return path
+
+
+def set_group_reception(group_id: str, enabled: bool) -> ZbConfig:
+    """在同一配置锁内读改写；存盘失败不发布，也不覆盖其他群的修改。"""
+    if type(group_id) is not str or not re.fullmatch(r"[1-9][0-9]*", group_id):
+        raise ValueError("group_id 必须是 canonical 正数字字符串")
+    if type(enabled) is not bool:
+        raise ValueError("receive_enabled 必须是 bool")
+    with _CONFIG_LOCK:
+        current = _CONFIG if _CONFIG is not None else load_config()
+        groups = list(current.get("qq_disabled_groups", []))
+        if enabled:
+            groups = [gid for gid in groups if gid != group_id]
+        elif group_id not in groups:
+            groups.append(group_id)
+        return patch_config({"qq_disabled_groups": groups})
+
+
+def set_group_participation(group_id: str, enabled: bool, probability: int | float) -> ZbConfig:
+    """锁内复制并更新单群配置；校验/存盘成功才发布。"""
+    item = {"id": group_id, "enabled": enabled, "probability": probability}
+    validate_config({"qq_group_participation": [item]})
+    with _CONFIG_LOCK:
+        current = _CONFIG if _CONFIG is not None else load_config()
+        groups = [dict(row) for row in current.get("qq_group_participation", [])]
+        index = next((i for i, row in enumerate(groups) if row["id"] == group_id), len(groups))
+        groups[index:index + 1] = [item]
+        return patch_config({"qq_group_participation": groups})
 
 
 def patch_config(changes: dict[str, Any], *, persist: bool = True) -> ZbConfig:

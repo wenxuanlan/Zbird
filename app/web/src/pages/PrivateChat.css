@@ -249,7 +249,8 @@
 }
 
 .pc-audio {
-  width: min(100%, 20rem);
+  width: 20rem;
+  max-width: 100%;
 }
 
 .pc-video {

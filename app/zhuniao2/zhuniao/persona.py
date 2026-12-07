@@ -11,6 +11,9 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import tempfile
 import re
 import time
 from pathlib import Path
@@ -133,6 +136,81 @@ DEFAULT_RULES = """\
 # --------------------------------------------------------------------------
 # 静态资料（文件）
 # --------------------------------------------------------------------------
+
+
+def self_words_text() -> str:
+    """自言只读参考；不创建、不迁移、不裁剪，诊断不含路径或正文。"""
+    try:
+        return get_paths().self_words_file.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError):
+        logging.getLogger(__name__).warning("自言诊断：phase=self_words status=unavailable")
+        return ""
+
+
+def save_self_words(text: str) -> Path:
+    """完整保存自言原文，允许清空；同目录原子替换，不生成备份。"""
+    if not isinstance(text, str):
+        raise TypeError("自言必须是字符串")
+    path = get_paths().self_words_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".自言-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(text.encode("utf-8"))
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return path
+
+
+def memory_keywords_text() -> str:
+    """全局线索原文；仅新文件缺失时排他迁入旧目录，诊断不含路径或正文。"""
+    paths = get_paths()
+    path = paths.memory_keywords_file
+    try:
+        try:
+            return path.read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            old = (paths.knowledge_dir / "目录.md").read_bytes()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".记忆库关键词-", suffix=".tmp", delete=False) as handle:
+                    temporary = Path(handle.name)
+                    handle.write(old)
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    pass  # A concurrent new file, including an empty one, wins.
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            return path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError) as exc:
+        logging.getLogger(__name__).warning("记忆库关键词诊断：%s", type(exc).__name__)
+        return ""
+
+
+def save_memory_keywords(text: str) -> Path:
+    """完整保存全局线索原文，允许清空；同目录原子替换，不生成备份。"""
+    if not isinstance(text, str):
+        raise TypeError("记忆库关键词必须是字符串")
+    path = get_paths().memory_keywords_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".记忆库关键词-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(text.encode("utf-8"))
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return path
 
 
 def persona_text() -> str:

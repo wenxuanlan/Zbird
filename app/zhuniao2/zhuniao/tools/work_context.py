@@ -3,8 +3,8 @@
 边界
 - 只操作 ``bind_session(owner, session_id)`` 绑定的那一个会话：调用时
   ``execution.current()`` 的 actor 必须等于 owner、where_key 必须等于 session_id、
-  depth 为 0，并且当前上下文对**真实登记**的那个 spec 仍然 permits（撤销后直连
-  handler 也过不去）。没绑定、身份不符、子代理、任何异常一律显式拒绝。
+  并且当前上下文对**真实登记**的那个 spec 仍然 permits（撤销后直连 handler
+  也过不去）。没绑定、身份不符或任何异常一律显式拒绝，不另按委派深度拦截。
 - 摘要由模型显式给出（不是另调一次 LLM），落成 role=user 的低权限历史，绝不写 system。
 - 压缩成功后只留一个一次性信号（``take_compressed``）：brain 在完整工具组提交前用它
   重载持久上下文，免得旧快照覆盖新摘要。owner/session 只从绑定来，不从模型参数来。
@@ -76,8 +76,6 @@ def _bound_call(tool_name: str) -> tuple[dict[str, str] | None, str]:
         context = execution.current()
         if context is None:
             return None, "缺少执行上下文，拒绝操作工作上下文。"
-        if context.depth != 0:
-            return None, "子任务不能操作主人的工作上下文。"
         if str(context.actor or "") != bound["owner"]:
             return None, "当前身份和绑定的工作会话对不上，拒绝操作。"
         if str(context.where_key or "") != bound["session_id"]:
@@ -109,7 +107,7 @@ def _int_arg(value: Any, label: str) -> int:
 @register(
     "compress_context",
     "保存较早上下文原文到独立文件。无用内容用空summary直接退出；仍有用内容才轻摘要，"
-    "保留决定、理由、约束和证据，不再次摘要已有摘要。原文仍可分页读回。", 
+    "保留决定、理由、约束和证据，不再次摘要已有摘要。原文仍可分页读回。",
     (
         Param("summary", "string", "仍有用内容的轻摘要；无用内容传空字符串直接归档退出，不留占位。", default=""),
         Param("keep_last", "int", "尾部保留多少条最近消息不归档。", default=12),

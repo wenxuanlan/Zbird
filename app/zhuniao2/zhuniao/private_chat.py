@@ -781,16 +781,6 @@ def _master_uid() -> str:
         return ""
 
 
-def _is_master_uid(uid: object) -> bool:
-    text = str(uid or "").strip()
-    if not text:
-        return False
-    try:
-        return bool(persona.is_master(text))
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def _blocked(why: str) -> dict:
     return {"ok": False, "status": "blocked", "emitted": False, "text": why,
             "为什么": why, "说了": [], "payload": {}}

@@ -2,7 +2,7 @@
 
 每 tick 一次，按「该干什么」的顺序干活：
 1. **主动开口**（proactive）——定时、限量、过 gate；
-2. **消化白天的对话**（study）——到点了、有新内容才消化；
+2. **每日整理**统一整理人物印象及其余学习产物；
 3. **日常维护**——坏掉的表情包、每日追番表、账目（会话记忆的清理不在自动维护里，
    只走显式手动 memory.tidy / purge）。
 
@@ -19,11 +19,12 @@ from __future__ import annotations
 import math
 import threading
 import time
+from datetime import date, timedelta
 from typing import Any
 
-from . import faces, memory, memory_backup, tasks
-from .config import clean_hours, get_config
-from .db import ensure_schema, meta_get, meta_set, rows
+from . import faces, memory_backup, tasks
+from .config import get_config
+from .db import ensure_schema, meta_get, meta_set, rows, run_affected, tx
 from .logx import get_logger
 from .outbound_gate import (
     GateClosed, OutboundGate, bind_operation, current_operation, operation_scope, service_gate,
@@ -35,15 +36,13 @@ log = get_logger("worker")
 KEY_TICK = "last_tick_ms"
 KEY_PROACTIVE = "last_proactive_ms"
 KEY_PROACTIVE_TRY = "last_proactive_try_ms"
-KEY_STUDY = "last_study_ms"
-KEY_STUDY_SLOT = "last_study_slot_"
+KEY_IMPRESSION_FIRST_DAY = "daily_impressions_first_day"
+KEY_IMPRESSION_ATTEMPT_DAY = "daily_impressions_attempt_day"
+KEY_IMPRESSION_COVERAGE_START_MS = "daily_impressions_coverage_start_ms"
+KEY_IMPRESSION_SUCCESS_MS = "daily_impressions_last_success_ms"
 KEY_ANIME = "last_anime_ms"
 KEY_CLEAN = "last_clean_ms"
 KEY_JOB = "worker_started_ms"
-
-# 未绑定消化的同进程重入闸门；整个未绑定执行期间持锁。
-_UNBOUND_LOCK = threading.Lock()
-
 
 # --------------------------------------------------------------------------
 # 闸门
@@ -107,113 +106,70 @@ def do_proactive(*, budget: int = 2) -> dict[str, Any]:
     return got
 
 
-def _paged_catchup() -> dict[str, Any] | None:
-    """分页追赶视图：paged 未启用/读不出返回 None；轻轮与四时段共用这一处判定。
-
-    有进行中的轮、到点重试或待恢复回执时沿用既有心跳继续，不等四时段。
-    """
-
-    from . import study_paged
-
-    try:
-        if not study_paged.enabled():
-            return None
-        info = study_paged.backlog()
-    except Exception:
-        return None
-    if not isinstance(info, dict) or info.get("messages") is None:
-        return None
-    return info
-
-
-def _wants_catchup(info: dict[str, Any] | None) -> bool:
-    if not info:
-        return False
-    return (info.get("recovery_pending") is True
-            or int(info.get("catchup_messages") or 0) > 0
-            or int(info.get("retry_due") or 0) > 0)
-
-
 def do_study(*, force: bool = False) -> dict[str, Any]:
-    """持久绑定直接调度；未绑定按 consolidate_hours 每小时一次（尝试不代表成功）。
+    """兼容旧插件调用；每日整理只在宿主 tick 的唯一入口触发。"""
+    return {"ok": False, "status": "retired", "跳过": "旧消化由每日整理接管"}
 
-    分页模式下若已有追赶中的轮、到点的失败重试或待恢复回执，则绕开四时段和
-    最少条数闸门继续跑；恢复/追赶不占用本小时的自动时点。学习/署理开关照旧。
-    """
 
-    from .study_runtime import delegate_if_bound
-
-    delegated = delegate_if_bound(force=force)
-    if delegated is not None:
-        return delegated
-
-    from . import study
-
-    cfg = get_config()
-
-    def run(forced: bool) -> dict[str, Any]:
-        from . import study_paged
-
-        try:
-            paged_on = study_paged.enabled()
-        except Exception:
-            # 开关读不出来就不猜模式，也不拿旧短期条数当闸门。
-            return {"跳过": "分页开关状态读不出来，先不消化"}
-        catchup = False
-        if paged_on:
-            # 分页模式的积压按各会话游标算；不再拿短期记忆条数冒充。
-            info = study_paged.backlog()
-            pending = info["messages"]
-            if pending is None:
-                return {"跳过": "分页积压读不出来，先不消化"}
-            # 有回执待恢复时零积压也要进一轮：run 会先恢复，不会调新模型。
-            recovery_pending = info.get("recovery_pending") is True
-            pending = int(pending)
-            # 已有追赶中的轮或到点的重试：继续跑，不看最少条数。
-            catchup = (int(info.get("catchup_messages") or 0) > 0
-                       or int(info.get("retry_due") or 0) > 0)
-        else:
-            recovery_pending = False
-            pending = int(
-                rows("SELECT COUNT(*) AS n FROM memories WHERE kind='短期' AND ts_ms>?", (memory.last_consolidate_ms(),))[0]["n"]
-                or 0
-            )
-        if not forced and not recovery_pending and not catchup and pending < int(cfg.get("consolidate_min_new", 8)):
-            return {"跳过": f"只有 {pending} 条新对话，不值得消化"}
-        if not forced:
-            # 只在实际调用前记录本次尝试；手动 force 不动自动闸门。
-            _mark(KEY_STUDY)
-        got = study.consolidate(force=forced)
-        log.info("消化尝试返回：%s", {k: v for k, v in got.items() if k != "明细"})
-        return got
-
-    if not force and not cfg.get("learn_enabled"):
-        return {"跳过": "学习开关关着"}
-
-    # force 与自动调度共用同一把非阻塞锁：同一进程不允许两路消化并发。
-    if not _UNBOUND_LOCK.acquire(blocking=False):
-        return {"跳过": "上一轮消化还没结束"}
+def do_daily_impressions(*, started: int | None = None) -> dict[str, Any]:
+    """Attempt the latest due local day once, advancing only the covered material cutoff."""
     try:
-        if force:
-            return run(True)
+        cfg = get_config()
+        if not cfg.get("worker_enabled", True) or not cfg.get("learn_enabled", True):
+            return {"ok": False, "status": "disabled"}
+        hour = cfg.get("impression_study_hour", 23)
+        if type(hour) is not int or not 0 <= hour <= 23:
+            return {"ok": False, "status": "invalid_hour"}
+        token = current_operation()
+        if token is not None:
+            token.gate.check(token)
+            if not token.gate.snapshot()["accepting"]:
+                return {"ok": False, "status": "closed"}
+        now = now_ms() if started is None else started
+        today = _local_day(now)
+        due = today if _hour(now) >= hour else (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+        first = meta_get(KEY_IMPRESSION_FIRST_DAY)
+        if not first:
+            # A first daytime tick is not a missed run; later restarts may catch up.
+            run_affected("INSERT OR IGNORE INTO meta(key,value,updated_ms) VALUES(?,?,?)",
+                         (KEY_IMPRESSION_FIRST_DAY, today, now))
+            first = meta_get(KEY_IMPRESSION_FIRST_DAY)
+        if due < first:
+            return {"ok": False, "status": "not_due"}
+        if meta_get(KEY_IMPRESSION_ATTEMPT_DAY) >= due:
+            return {"ok": False, "status": "already_attempted"}
+        # Claim and initialize coverage atomically, before calling the host.
+        with tx() as conn:
+            if not conn.execute(
+                "INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_ms=excluded.updated_ms "
+                "WHERE meta.value<excluded.value", (KEY_IMPRESSION_ATTEMPT_DAY, due, now),
+            ).rowcount:
+                return {"ok": False, "status": "already_attempted"}
+            last = conn.execute("SELECT value FROM meta WHERE key=?", (KEY_IMPRESSION_SUCCESS_MS,)).fetchone()
+            if last is not None:
+                since = int(last[0])
+            else:
+                conn.execute("INSERT OR IGNORE INTO meta(key,value,updated_ms) VALUES(?,?,?)",
+                             (KEY_IMPRESSION_COVERAGE_START_MS, str(max(0, now - 86_400_000)), now))
+                since = int(conn.execute("SELECT value FROM meta WHERE key=?",
+                                         (KEY_IMPRESSION_COVERAGE_START_MS,)).fetchone()[0])
+        from . import daily_impressions
 
-        if _wants_catchup(_paged_catchup()):
-            # 分页追赶不算用掉本小时的自动时点：跑完仍等真正的时段开新轮。
-            return run(False)
-
-        now = now_ms()
-        hour = _hour(now)
-        if hour not in (clean_hours(cfg.get("consolidate_hours")) or []):
-            return {"跳过": "还没到消化时间"}
-        key = f"{KEY_STUDY_SLOT}{hour:02d}"
-        day = _local_day(now)
-        if meta_get(key, "") == day:
-            return {"跳过": "这个小时已经尝试过消化"}
-        # 先落盘本时点：新料不足或后面出错也算用过，错过的小时不补跑。
-        meta_set(key, day)
-        return run(False)
-    finally:
-        _UNBOUND_LOCK.release()
+        result = daily_impressions.run(since_ms=since)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return {"ok": False, "status": "failed", "为什么": result.get("为什么", "整理未完成")
+                    if isinstance(result, dict) else "整理未完成"}
+        cutoff = result.get("until_ms")
+        if type(cutoff) is not int or not since <= cutoff <= now_ms():
+            return {"ok": False, "status": "invalid_cutoff"}
+        meta_set(KEY_IMPRESSION_SUCCESS_MS, str(cutoff))
+        return {"ok": True, "status": "completed", "新增": result.get("新增", 0), "until_ms": cutoff}
+    except GateClosed:
+        return {"ok": False, "status": "closed"}
+    except Exception as exc:
+        log.warning("人物印象整理出错类别：%s", type(exc).__name__)
+        return {"ok": False, "status": "failed"}
 
 
 def do_daily_summary():
@@ -265,6 +221,15 @@ def do_maintenance() -> dict[str, Any]:
             out["向量索引"] = f"嵌了 {got} 条"
     except Exception as exc:
         out["向量索引"] = f"没嵌成：{exc}"
+    try:
+        from . import corpus, knowledge_vectors
+
+        corpus._sync_kb_files()
+        got = knowledge_vectors.ensure_indexed()
+        if got:
+            out["知识向量索引"] = f"嵌了 {got} 条"
+    except Exception as exc:
+        out["知识向量索引"] = f"没嵌成：{exc}"
     return out
 
 
@@ -274,7 +239,7 @@ def do_maintenance() -> dict[str, Any]:
 
 
 def tick_builtin(*, heavy: bool = True) -> dict[str, Any]:
-    """内置的一圈：主动（heavy 再加消化 / 维护）。
+    """内置的一圈：主动（heavy 再加维护）；每日整理只由宿主触发。
 
     平时由 org.zhuniao.daily 插件接管调度；插件没装或没接管时走这里兜底。
     （本函数不写 KEY_TICK——那个幂等闸只归 tick() 管。）
@@ -282,7 +247,8 @@ def tick_builtin(*, heavy: bool = True) -> dict[str, Any]:
 
     out: dict[str, Any] = {"时间": ts_text(now_ms(), with_seconds=True)}
 
-    for name, fn in (("主动", do_proactive),):
+    from . import face_pool
+    for name, fn in (("候选收图", face_pool.pick), ("主动", do_proactive)):
         try:
             out[name] = fn()
         except Exception as exc:  # 一件事崩了不能拖垮这一圈
@@ -290,21 +256,11 @@ def tick_builtin(*, heavy: bool = True) -> dict[str, Any]:
             out[name] = {"出错": str(exc)[:300]}
 
     if heavy:
-        for name, fn in (("消化", do_study), ("维护", do_maintenance)):
-            try:
-                out[name] = fn()
-            except Exception as exc:
-                log.warning("%s 出错：%s", name, exc)
-                out[name] = {"出错": str(exc)[:300]}
-    else:
-        # 轻轮只续跑已有分页追赶（剩余页/到点重试/待恢复回执），不启动新轮；
-        # 新轮仍由 heavy 的四个消化时段开。
-        if _wants_catchup(_paged_catchup()):
-            try:
-                out["消化"] = do_study()
-            except Exception as exc:
-                log.warning("%s 出错：%s", "消化", exc)
-                out["消化"] = {"出错": str(exc)[:300]}
+        try:
+            out["维护"] = do_maintenance()
+        except Exception as exc:
+            log.warning("维护出错：%s", exc)
+            out["维护"] = {"出错": str(exc)[:300]}
 
     return out
 
@@ -353,7 +309,8 @@ def _tick_once(*, heavy: bool = True) -> dict[str, Any]:
     # 先判断一次是否该备份（light/heavy/插件接管都只此一次；内部两日/退避门控）。
     backup = _memory_backup(started)
 
-    # 署理自动圈只管授权的六类记忆；日摘要不在其中，独立 do_daily_summary 由显式调用方触发。
+    # 轻重轮共用唯一入口，插件接管后不再触发。
+    impressions = do_daily_impressions(started=started)
 
     # 插件先接：日常心跳这类策略归插件（org.zhuniao.daily）。没人接管才走内置兜底。
     from . import plugins
@@ -363,24 +320,28 @@ def _tick_once(*, heavy: bool = True) -> dict[str, Any]:
             "时间": ts_text(started, with_seconds=True),
             "由": "插件接管",
             "记忆备份": backup,
+            "人物印象整理": impressions,
             "耗时秒": round((now_ms() - started) / 1000, 2),
         }
 
     out = tick_builtin(heavy=heavy)
     out["记忆备份"] = backup
+    out["人物印象整理"] = impressions
     out["耗时秒"] = round((now_ms() - started) / 1000, 2)
     return out
 
 
 def status() -> dict[str, Any]:
     cfg = get_config()
+    success = int(meta_get(KEY_IMPRESSION_SUCCESS_MS, "0"))
     return {
         "署理开着": bool(cfg.get("worker_enabled")) and alive(),
         "线程活着": alive(),
         "扫一圈间隔秒": int(cfg.get("worker_tick_s", 60)),
         "上次扫": ts_text(int(meta_get(KEY_TICK, "0") or 0)) if meta_get(KEY_TICK) else "还没扫过",
         "上次主动": ts_text(int(meta_get(KEY_PROACTIVE, "0") or 0)) if meta_get(KEY_PROACTIVE) else "还没主动过",
-        "上次消化": "上次尝试：" + ts_text(int(meta_get(KEY_STUDY, "0") or 0)) if meta_get(KEY_STUDY) else "还没尝试过",
+        "每日整理上次尝试日": meta_get(KEY_IMPRESSION_ATTEMPT_DAY),
+        "每日整理上次成功材料截止": ts_text(success) if success else "",
         "开机时间": ts_text(int(meta_get(KEY_JOB, "0") or 0)) if meta_get(KEY_JOB) else "",
         "手头的活": tasks.stats(),
         "主动账": _proactive_note(cfg),

@@ -1,7 +1,7 @@
 """竹鸟2.0 自用 LLM 客户端（OpenAI 兼容）。
 
-用途：后台工序（记忆提炼、语料学习、任务推进、经验总结）和界面里的试用。
-聊天回复走 MaiBot 自己的模型链路，不经过这里。
+用途：原生大脑聊天与工具循环、后台工序，以及界面里的模型试用。
+默认保持 Chat Completions，显式选择后支持无服务端存储的 Responses。
 
 配置（config/zhuniao.toml 的 [llm] 段）：
     base_url = "https://..."
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -22,7 +23,7 @@ from typing import Any, Sequence
 import httpx
 
 from .config import get_config
-from . import execution, reasoning, request_options
+from . import execution, reasoning, request_options, responses
 from .db import bump_stat
 from .textutil import truncate
 
@@ -125,16 +126,143 @@ def _http_reason(response: Any) -> str:
     return "invalid_request" if response.status_code == 400 else "http_error"
 
 
+_DIAGNOSTIC_KINDS = {
+    "unsupported_parameter": "不支持的参数", "unsupported_value": "不支持的参数值",
+    "required": "缺少必填字段", "invalid_type": "字段类型无效", "invalid_value": "字段值无效",
+    "model": "模型不可用", "tools": "不支持工具调用", "schema": "工具或响应结构无效",
+    "pairing": "工具调用配对无效", "signature": "签名无效", "context": "上下文超限",
+    "unknown": "无法识别",
+}
+# 只认协议路径；不接受工具名、schema 属性名或任意后缀，索引最多四位。
+_DIAGNOSTIC_FIELD = re.compile(
+    r"(?:max_tokens|max_completion_tokens|temperature|top_p|tool_choice|response_format|stream|model|"
+    r"reasoning_effort|stop|seed|frequency_penalty|presence_penalty|parallel_tool_calls|"
+    r"messages(?:\[[0-9]{1,4}\]\.(?:role|content|tool_call_id|reasoning_content|"
+    r"tool_calls(?:\[[0-9]{1,4}\]\.(?:id|type|function\.(?:name|arguments)))?))?|"
+    r"tools(?:\[[0-9]{1,4}\]\.(?:type|function(?:\.(?:name|description|parameters|strict))?))?)"
+)
+
+
+def _diagnostic_field(value: Any) -> str:
+    """Validate the whole protocol path; schema property names never survive."""
+    if type(value) is not str or len(value) > 512:
+        return ""
+    value = re.sub(r"\.([0-9]+)(?=\.|$)", r"[\1]", value)
+    if _DIAGNOSTIC_FIELD.fullmatch(value) or value in {
+            "input", "max_output_tokens", "store", "include", "text.format", "reasoning.effort",
+            "items", "properties", "required", "additionalProperties", "type", "enum"}:
+        return value
+    if re.fullmatch(
+            r"(?:tools\[[0-9]{1,4}\]\.(?:name|description|parameters|strict)|include\[[0-9]{1,4}\]|"
+            r"input\[[0-9]{1,4}\]\.(?:role|content(?:\[[0-9]{1,4}\]\.(?:type|text|image_url|detail))?))", value):
+        return value
+    root = re.match(
+        r"(?:tools\[[0-9]{1,4}\]\.(?:(?:function\.|function_declarations\[[0-9]{1,4}\]\.)?parameters)|"
+        r"response_format\.json_schema\.schema|text\.format\.schema)(?=\.|$)", value)
+    if root is None:
+        return ""
+    suffix = value[root.end():]
+    parts = suffix[1:].split(".") if suffix else []
+    safe = [root.group()]
+    while parts:
+        part = parts.pop(0)
+        if part == "properties":
+            if not parts:
+                safe.append(part)
+                break
+            prop = parts.pop(0)
+            if not re.fullmatch(r"[\w-]+|<property>", prop):
+                return ""
+            safe.extend((part, "<property>"))
+        elif re.fullmatch(r"items(?:\[[0-9]{1,4}\])?", part):
+            safe.append(part)
+        elif part == "additionalProperties":
+            safe.append(part)
+        elif re.fullmatch(r"(?:required|enum)(?:\[[0-9]{1,4}\])?|type", part) and not parts:
+            safe.append(part)
+        else:
+            return ""
+    field = ".".join(safe)
+    return field if len(field) <= 160 else ""
+
+
+def _diagnostic_parts(value: Any) -> tuple[str, str]:
+    if type(value) is not tuple or len(value) != 2:
+        return ("unknown", "")
+    kind, field = value
+    kind = kind if type(kind) is str and kind in _DIAGNOSTIC_KINDS else "unknown"
+    field = _diagnostic_field(field)
+    return kind, field
+
+
+def _http_diagnostic(response: Any) -> tuple[str, str]:
+    """上游正文只在内存中分类；绝不把原文或遮盖后的原文作为诊断。"""
+    try:
+        body = response.json()
+        error = body.get("error") if type(body) is dict else None
+        if type(error) is not dict:
+            return ("unknown", "")
+        if any(key in error and error[key] is not None and type(error[key]) is not str
+               for key in ("message", "type", "code", "status", "param")):
+            return ("unknown", "")
+        text = " ".join(error.get(key) or "" for key in ("message", "type", "code", "status")).lower()
+        field = _diagnostic_field(error.get("param"))
+        if not field:
+            # Keep unknown suffixes attached: never truncate them into an allowed prefix.
+            candidates = [word.removesuffix(".").strip("'\"`:,;()")
+                          for word in (error.get("message") or "").split()]
+            paths = [word for word in candidates if "." in word or "[" in word]
+            field = next((safe for word in paths if (safe := _diagnostic_field(word))), "")
+            if not field and not paths:
+                field = next((safe for word in candidates
+                              if word not in {"items", "properties", "required", "additionalProperties", "type", "enum"}
+                              and (safe := _diagnostic_field(word))), "")
+            if not field and not paths:
+                missing = re.search(
+                    r"\b(?:missing(?:\s+required)?|required)\s+(?:field|property|parameter)\s*:?\s*['\"`]"
+                    r"(items|properties|required|additionalProperties|type|enum)['\"`]",
+                    error.get("message") or "", re.IGNORECASE)
+                if missing:
+                    field = missing.group(1)
+        rules = (
+            ("signature", ("thought_signature", "thoughtsignature")),
+            ("context", ("context_length", "context window", "context limit", "token limit", "too many tokens")),
+            ("pairing", ("tool_call_id mismatch", "tool_call_id does not match", "function response number", "function_response order", "functionresponse number")),
+            ("tools", ("tools unsupported", "tools are not supported", "tool calling is not supported")),
+            ("model", ("model_not_found", "model unavailable", "model not found", "model does not exist")),
+            ("schema", ("schema",)),
+            ("unsupported_value", ("unsupported value", "unsupported_value")),
+            ("unsupported_parameter", ("unsupported parameter", "unsupported_parameter", "unrecognized request argument", "unknown parameter", "not supported")),
+            ("required", ("required", "missing")),
+            ("invalid_type", ("invalid type", "invalid_type", "must be a", "expected type")),
+            ("invalid_value", ("invalid value", "invalid_value")),
+        )
+        kind = next((kind for kind, words in rules if any(word in text for word in words)
+                     and (kind != "signature" or any(word in text for word in ("invalid", "missing", "required", "mismatch")))
+                     and (kind != "context" or any(word in text for word in ("exceed", "limit", "too many", "too long")))), "unknown")
+        return kind, field
+    except Exception:
+        return ("unknown", "")  # 诊断失败不能覆盖原 HTTP 异常。
+
+
 class LLMError(RuntimeError):
     """LLM 调用失败；公开消息不含请求、响应或底层异常正文。"""
 
     def __init__(self, message: str, *, stage: str = "response", status_code: int | None = None,
-                 reason_code: str = ""):
+                 reason_code: str = "", diagnostic: Any = None):
         super().__init__(message)
         self.stage = stage
         # 只带 HTTP 状态码，不存响应 body/URL/key，调用方可以安全地展示。
         self.status_code = status_code
         self.reason_code = reason_code if isinstance(reason_code, str) and reason_code in REASON_CODES else ""
+        self._diagnostic = _diagnostic_parts(diagnostic) if diagnostic is not None else None
+
+    @property
+    def diagnostic(self) -> str:
+        if self._diagnostic is None:
+            return ""
+        kind, field = _diagnostic_parts(self._diagnostic)
+        return ("上游诊断：" + _DIAGNOSTIC_KINDS[kind] + "；字段=" + (field or "未识别"))[:200]
 
 
 @dataclass
@@ -148,6 +276,7 @@ class LLMSettings:
     reasoning: dict[str, Any] = field(default_factory=lambda: {"mode": "default", "effort": ""})
     # 只对"保存的那条线路"生效的高级请求选项（include_body/exclude_body/include_headers）。
     request_options: dict[str, Any] = field(default_factory=request_options.empty)
+    wire_api: str = "chat_completions"
 
     @property
     def configured(self) -> bool:
@@ -163,8 +292,12 @@ def settings(**overrides: Any) -> LLMSettings:
     model = str(overrides.get("model") or os.environ.get("ZB_LLM_MODEL") or cfg.get("llm_model") or DEFAULT_MODEL)
     # 另一条线路不能继承保存线路的协议声明与高级请求选项：它们可能指向别的上游的
     # 认证方式和私有参数（环境变量换 base/model 时也走这里）。
-    same_route = (base.rstrip("/") == str(cfg.get("llm_base_url") or DEFAULT_BASE_URL).rstrip("/")
-                  and model == str(cfg.get("llm_model") or DEFAULT_MODEL))
+    same_base = base.rstrip("/") == str(cfg.get("llm_base_url") or DEFAULT_BASE_URL).rstrip("/")
+    same_route = same_base and model == str(cfg.get("llm_model") or DEFAULT_MODEL)
+    # Wire protocol belongs to the endpoint: cheap/model overrides on the same base keep it.
+    wire_api = overrides.get("wire_api", cfg.get("llm_wire_api", "chat_completions") if same_base else "chat_completions")
+    if wire_api not in ("chat_completions", "responses"):
+        raise ValueError("模型线路协议无效")
     return LLMSettings(
         base_url=base.rstrip("/"),
         api_key=key,
@@ -176,6 +309,7 @@ def settings(**overrides: Any) -> LLMSettings:
         reasoning=(reasoning.from_config(cfg) if same_route else {"mode": "default", "effort": ""}),
         request_options=(request_options.normalize_text(cfg.get(request_options.CONFIG_KEY, ""))
                          if same_route else request_options.empty()),
+        wire_api=wire_api,
     )
 
 
@@ -227,6 +361,12 @@ def chat(
             # 选择层只抛固定文案的自定义 ValueError，这里同样只公开类型。
             raise LLMError(f"请求准备失败（{type(exc).__name__}）", stage="prepare") from exc
 
+        if st.wire_api not in ("chat_completions", "responses"):
+            raise LLMError("模型线路协议无效", stage="prepare")
+        use_responses = st.wire_api == "responses"
+        if use_responses and adapter is not None:
+            raise LLMError("Responses 与插件适配器冲突，请只选择一种线路协议", stage="prepare")
+
         payload: dict[str, Any] = {
             "model": use_model,
             # 内部字段只存不发：非适配线路同样白名单重排消息（历史签名/重放元数据一律不上网）。
@@ -241,6 +381,11 @@ def chat(
             payload["tools"] = list(tools)
             payload["tool_choice"] = tool_choice or "auto"
         url = f"{base}/chat/completions"
+        if use_responses:
+            payload = responses.prepare(messages, base=base, model=use_model,
+                                        temperature=payload["temperature"], max_tokens=output_tokens,
+                                        tools=tools, tool_choice=tool_choice, json_mode=json_mode)
+            url = f"{base}/responses"
         # ⚠️ UA 不能省：本机代理（8890）把请求原样转给 opencode.ai，上游对
         # `Python-urllib` / `python-httpx` 这类 UA 直接 403 Forbidden（实测）。
         headers = {"Content-Type": "application/json", "User-Agent": UA}
@@ -293,6 +438,9 @@ def chat(
                 # 本模块的文案固定且不含输入正文，可以直接上抛。
                 raise LLMError(f"请求准备失败（{exc}）", stage="prepare") from exc
 
+        if use_responses and payload.get("model") != use_model:
+            raise LLMError("Responses 高级选项不能覆盖模型，请通过模型设置切换", stage="prepare")
+
         if context is not None:
             retries = 0  # one reservation is one provider request, never a hidden retry
         last_err: Exception | None = None
@@ -320,9 +468,14 @@ def chat(
                             _IN_FLIGHT -= 1
                 if resp.status_code >= 400:
                     raise LLMError(f"HTTP {resp.status_code}", stage="request", status_code=resp.status_code,
-                                   reason_code=_http_reason(resp))
+                                   reason_code=_http_reason(resp), diagnostic=_http_diagnostic(resp))
                 stage = "response"
                 data = resp.json()
+                if use_responses:
+                    try:
+                        data = responses.convert(data, base=base, model=use_model)
+                    except ValueError as exc:
+                        raise LLMError("Responses 响应无效或未完整完成", stage="response") from exc
                 if adapter is not None:
                     try:
                         data = adapter.convert(data, model=use_model, endpoint=url)
@@ -393,6 +546,7 @@ def chat(
                 stage=stage,
                 status_code=status_code if isinstance(status_code, int) else None,
                 reason_code=getattr(last_err, "reason_code", ""),
+                diagnostic=last_err._diagnostic if isinstance(last_err, LLMError) else None,
             ) from last_err
 
         # 模型已成功：记账失败不得重发请求，也不让上层误判模型失败后重试。
@@ -486,10 +640,10 @@ _HEALTH_CACHE: dict[str, Any] = {}
 _HEALTH_AT: float = 0.0
 
 
-def health(*, force: bool = False, ttl_s: float = 60.0) -> dict[str, Any]:
+def health(*, force: bool = False, ttl_s: float = 300.0) -> dict[str, Any]:
     """连通性体检。
 
-    默认吃 60 秒缓存：总览页每次打开都真打一次模型的话，页面要干等两三秒
+    默认吃 300 秒（5 分钟）缓存：总览页每次打开都真打一次模型的话，页面要干等两三秒
     （她正忙的时候更久）。想看真的时候传 force=True（界面上的「测一下」走它）。
     `ms` 永远在结果里——失败时是上一次成功那次的值，界面拿不到会显示成问号。
     """
@@ -534,6 +688,8 @@ def health(*, force: bool = False, ttl_s: float = 60.0) -> dict[str, Any]:
                 time.sleep(0.6)
     if last is not None:
         info["error"] = f"LLM {getattr(last, 'stage', 'health')} 失败（{type(last).__name__}）"
+        if isinstance(last, LLMError) and last.diagnostic:
+            info["error"] += "；" + last.diagnostic
     info["at"] = int(time.time())
     _HEALTH_CACHE.clear()
     _HEALTH_CACHE.update(info)

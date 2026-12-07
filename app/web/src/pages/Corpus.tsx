@@ -1,6 +1,7 @@
 /** 知识库：三层分开看——记忆（关于人）/ 知识（关于世界）/ 表达（怎么说）。
- *  知识层两个来源：她消化出来的长条目（kb）、主人教过的一问一答（knowledge）。
+ *  知识层两个来源：她整理出来的长条目（kb）、主人教过的一问一答（knowledge）。
  *  别再拿「语料」装事实了——语料只放大话、梗、口头禅。 */
+import StudyStatusCard, { studyCounts } from '../components/StudyStatusCard';
 import { useState } from 'react';
 import { api,errText } from '../lib/api';
 import { Btn,Card,Confirm,EditDialog,Err,Input,Loading,Tag,useLoad,useToast } from '../components/ui';
@@ -21,39 +22,40 @@ export default function Corpus() {
     [kwc],
   );
   const knowledge=useLoad(() => api.get<Record<string,any>>('/knowledge?limit=300'),[]);
-  const study=useLoad(() => api.get<Record<string,any>>('/study/report'),[]);
+  const [studyTick,setStudyTick]=useState(0);
   const [add,setAdd]=useState(false);
   const [addC,setAddC]=useState(false);
   const [del,setDel]=useState<Record<string,any>|null>(null);
   const [delK,setDelK]=useState<Record<string,any>|null>(null);
   const [delC,setDelC]=useState<Record<string,any>|null>(null);
   const [busy,setBusy]=useState(false);
-  const [选中id,set选中id]=useState<number>(0);
+  const [选中id,set选中id]=useState<string>('');
 
   const 知识=arr<Record<string,any>>(kb.data?.['列表']);
   const 问答=arr<Record<string,any>>(knowledge.data?.['列表']);
   const 说法=arr<Record<string,any>>(corpusList.data?.['列表']);
-  const 当前=知识.find((k) => num(pick(k,'id'))===选中id)||知识[0];
+  const 当前=知识.find((k) => String(pick(k,'id'))===选中id)||知识[0];
   const 来源们=String(pick(当前,'source')||'')
     .split(/(?=https?:\/\/)/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const 消化=async () => {
+  const 整理=async () => {
     setBusy(true);
     try {
-      const got=await api.post<Record<string,any>>('/study/now',{ 强制: true });
+      const got=await api.post<Record<string,any>>('/study/now',{});
+      const counts=studyCounts(got?.['分类新增'], got?.['文件写入成功']);
       if(got?.ok===true) {
-        toast(`消化请求返回：${cut(JSON.stringify(got),140)}`,'ok');
+        toast(counts ? `手动整理结果：${counts}` : '手动整理已返回，但没有可确认的分类计数。',counts ? 'ok' : 'bad');
       } else if(got?.ok===false) {
-        toast(`消化未成功：${cut(JSON.stringify(got),140)}`,'bad');
+        toast(`手动整理未完成：${String(got['为什么'] || '请查看状态')}${counts ? `（已写入：${counts}）` : ''}`,'bad');
       } else {
-        toast(`消化结果未确认：${cut(JSON.stringify(got),140)}`,'bad');
+        toast('手动整理结果未确认。','bad');
       }
       kb.reload();
       corpusList.reload();
       knowledge.reload();
-      study.reload();
+      setStudyTick((n) => n+1);
     } catch(e) {
       toast(errText(e),'bad');
     } finally {
@@ -92,7 +94,7 @@ export default function Corpus() {
               <div className="grid gap-0 md:grid-cols-[17rem_1fr]">
                 <div className="flex max-h-[62vh] flex-col overflow-auto border-line md:border-r md:pr-2">
                   {知识.map((k) => {
-                    const id=num(pick(k,'id'));
+                    const id=String(pick(k,'id'));
                     const 选中=id===选中id;
                     const 正文=String(pick(k,'body','内容')||'');
                     return (
@@ -126,6 +128,7 @@ export default function Corpus() {
                         删
                       </Btn>
                     </div>
+                    {pick(当前,'path') ? <p className="mt-2 break-all text-[11px] text-mute">知识文件：{String(pick(当前,'path'))}</p> : null}
                     <div className="mt-2 max-h-[44vh] overflow-auto whitespace-pre-wrap break-words pr-1 text-[13px] leading-7 text-body/90">
                       {String(pick(当前,'body','内容')||'')}
                     </div>
@@ -158,7 +161,7 @@ export default function Corpus() {
                 ):null}
               </div>
             ):(
-              <p className="py-4 text-center text-mute">知识库还空着。她消化对话、或你点「补一条知识」都会往里写。</p>
+              <p className="py-4 text-center text-mute">知识库还空着。她整理对话、或你点「补一条知识」都会往里写。</p>
             )}
           </Card>
 
@@ -219,7 +222,7 @@ export default function Corpus() {
                   ))}
                 </div>
               ):(
-                <p className="py-3 text-center text-mute">还空着。梗、黑话、口头禅会随消化慢慢多起来。</p>
+                <p className="py-3 text-center text-mute">还空着。梗、黑话、口头禅会随整理慢慢多起来。</p>
               )}
             </Card>
           </div>
@@ -234,7 +237,7 @@ export default function Corpus() {
               </div>
               <div className="rounded-md border border-leaf/40 bg-leaf/5 p-2">
                 <div className="mb-1 font-medium">知识 · 关于世界</div>
-                <div className="text-[12px] text-mute">这一页：长条目知识库 + 一问一答（主人教过的）+ 消化出来的东西。</div>
+                <div className="text-[12px] text-mute">这一页：长条目知识库 + 一问一答（主人教过的）+ 整理出来的东西。</div>
               </div>
               <div className="rounded-md border border-line p-2">
                 <div className="mb-1 font-medium">表达 · 怎么说</div>
@@ -242,15 +245,7 @@ export default function Corpus() {
               </div>
             </div>
           </Card>
-          <Card title="消化（最近的对话 → 印象 / 档案 / 说法 / 知识）" extra={<Btn kind="primary" disabled={busy} onClick={() => void 消化()}>{busy? '啃着…':'现在消化一轮'}</Btn>}>
-            {study.loading? (
-              <Loading what="看进度" />
-            ):study.err? (
-              <Err msg={study.err} />
-            ):(
-              <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-[12px] text-mute">{cut(JSON.stringify(study.data,null,2),1200)}</pre>
-            )}
-          </Card>
+          <StudyStatusCard refreshKey={studyTick} action={<Btn kind="primary" disabled={busy} onClick={() => void 整理()}>{busy ? '整理中…' : '手动整理一轮'}</Btn>} />
         </aside>
       </div>
       {add&&(
@@ -299,7 +294,7 @@ export default function Corpus() {
           note={cut(pick(del,'title','标题'),120)}
           onClose={() => setDel(null)}
           onYes={async () => {
-            await api.del(`/kb/${num(pick(del,'id'))}`);
+            await api.del(`/kb/${encodeURIComponent(String(pick(del,'id')))}`);
             toast('删了','ok');
             kb.reload();
           }}

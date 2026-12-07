@@ -80,7 +80,7 @@ NAMES: dict[str, str] = {
 ORDER = ("service", "worker", "gateway")
 
 # 手动部件：不进 ORDER、不随一键启动；语音工具手动启动，但跟随一键关闭。
-MANUAL = ("voice",)
+MANUAL = ("voice", "comfy")
 
 # 已退役：名字保留（旧界面/旧脚本/旧存档还会传），但拒绝执行、不起也不杀。
 # 本次也没有进程操作授权：这里只说不做，旧实例不归本程序管理。
@@ -356,6 +356,9 @@ def status() -> dict[str, Any]:
     if "org.zhuniao.voice" in plugins.loaded_ids():
         from . import voice_power
         rows.append(voice_power.row())  # 手动部件：不进「全开」
+    if "org.zhuniao.image-generation" in plugins.loaded_ids():
+        from . import comfy_power
+        rows.append(comfy_power.row())
     return {
         "部件": rows,
         "全开": all(c.running for c in comps),
@@ -420,6 +423,9 @@ def start(key: str, *, owner: Any = None) -> dict[str, Any]:
     if key in RETIRED:
         log.info("起 %s：已退役，未提交任何进程", key)
         return _retired(key)
+    if key == "comfy":
+        from . import comfy_power
+        return comfy_power.start()
     if key == "voice":
         from . import voice_power
 
@@ -507,6 +513,9 @@ def stop(key: str, *, owner: Any = None, deadline: float | None = None) -> dict[
     if key in RETIRED:
         log.info("停 %s：已退役，未提交任何进程", key)
         return _retired(key)
+    if key == "comfy":
+        from . import comfy_power
+        return comfy_power.stop()
     if key == "voice":
         from . import voice_power
 
@@ -538,6 +547,8 @@ def stop_all(*, owner: Any = None, deadline: float | None = None) -> dict[str, A
     from . import voice_power
 
     results["voice"] = voice_power.stop_external()
+    from . import comfy_power
+    results["comfy"] = comfy_power.stop_external()
     worker = schedule.stop_result(deadline=deadline)
     results["worker"] = worker
     if not worker.get("ok"):
@@ -551,6 +562,9 @@ def restart(key: str, *, owner: Any = None, deadline: float | None = None) -> di
     if key in RETIRED:
         log.info("重启 %s：已退役，未提交任何进程", key)
         return _retired(key)
+    if key == "comfy":
+        from . import comfy_power
+        return comfy_power.restart()
     if key == "voice":
         from . import voice_power
 

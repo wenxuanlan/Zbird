@@ -6,6 +6,8 @@ files, or new connections. This is a protocol, not a Python security sandbox.
 No production wiring, model calls, or filesystem sink lives here.
 Outbox delivery is explicit, bounded, and uses a caller-provided trusted sink.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
@@ -90,13 +92,32 @@ def _idle(conn: sqlite3.Connection) -> None:
         raise BatchError('text_factory must be str')
 
 
-def _atomic(conn: sqlite3.Connection, work: Callable[[], Any]) -> Any:
+_rollback_observer: ContextVar[list[BaseException] | None] = ContextVar(
+    'study_batch_rollback_observer', default=None)
+
+
+@contextmanager
+def observe_rollback():
+    """Collect the next commit_batch's original error on confirmed pre-apply rollback."""
+    errors: list[BaseException] = []
+    token = _rollback_observer.set(errors)
+    try:
+        yield errors
+    finally:
+        _rollback_observer.reset(token)
+
+
+def _atomic(conn: sqlite3.Connection, work: Callable[[], Any], *,
+            on_rollback: Callable[[BaseException], None] | None = None) -> Any:
     _idle(conn)
+    begun = commit_attempted = False
     try:
         conn.execute('BEGIN IMMEDIATE')
+        begun = True
         result = work()
         if not conn.in_transaction:
             raise BatchError('callback ended owned transaction')
+        commit_attempted = True
         conn.execute('COMMIT')
         return result
     except BaseException as original:
@@ -110,6 +131,8 @@ def _atomic(conn: sqlite3.Connection, work: Callable[[], Any]) -> Any:
                     original.add_note('ROLLBACK failed; caller must recover/discard connection: '
                                       + repr(rollback_error))
                 raise original from rollback_error
+            if on_rollback is not None and begun and not commit_attempted and not conn.in_transaction:
+                on_rollback(original)
         raise
 
 
@@ -319,7 +342,10 @@ def commit_batch(conn: sqlite3.Connection, batch: BatchInput,
     _idle(conn)
     _validate(batch)
     _int(committed_ms, 'committed_ms')
+    apply_started = False
+
     def work() -> CommitResult:
+        nonlocal apply_started
         epoch, floor = _state(conn)
         if batch.epoch != epoch or batch.expected < Cursor(floor, 0):
             raise StaleBatch('epoch/floor mismatch')
@@ -338,6 +364,7 @@ def commit_batch(conn: sqlite3.Connection, batch: BatchInput,
         if fresh != batch:
             raise StaleBatch('source snapshot changed')
         writer = BatchWrite(conn, batch.batch_id)
+        apply_started = True
         try:
             result = apply(writer)
         finally:
@@ -358,7 +385,17 @@ def commit_batch(conn: sqlite3.Connection, batch: BatchInput,
         conn.execute('INSERT INTO study_batches VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                      (batch.batch_id, *_identity(batch), result_json, committed_ms))
         return CommitResult(batch.batch_id, json.loads(result_json), False)
-    return _atomic(conn, work)
+    rollback_errors = _rollback_observer.get()
+    if rollback_errors is None:
+        return _atomic(conn, work)
+    _rollback_observer.set(None)
+
+    def confirmed(original: BaseException) -> None:
+        # A callback could have committed and opened another transaction.
+        if not apply_started:
+            rollback_errors.append(original)
+
+    return _atomic(conn, work, on_rollback=confirmed)
 
 
 def pending_outbox(conn: sqlite3.Connection, *, limit: int = 100) -> list[dict[str, Any]]:

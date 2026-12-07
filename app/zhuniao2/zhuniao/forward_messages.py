@@ -8,7 +8,7 @@ MAX_NODES = 40
 MAX_CHARS = 8000
 
 
-def _render(messages):
+def _render(messages, *, self_id=None):
     """Render bounded nodes and return their image URLs without following nesting."""
     from .qq import _segments, is_sticker_segment, mention_text
     if not isinstance(messages, list):
@@ -32,7 +32,8 @@ def _render(messages):
                 continue
             kind, data = segment.get('type'), segment['data']
             value = (str(data.get('text') or '') if kind == 'text' else
-                     mention_text(data) if kind == 'at' else
+                     mention_text(data, self_id=self_id, sender_id=node.get('user_id'),
+                                   sender_card=sender.get('card')) if kind == 'at' else
                      '[嵌套转发未展开]' if kind in ('forward', 'node') else '[附件]')
             if kind in ('image', 'mface'):
                 url = str(data.get('url') or data.get('file') or '').strip()
@@ -60,8 +61,8 @@ def _render(messages):
     return ('\n'.join(lines) + notice if lines else ''), images
 
 
-def render(messages):
-    return _render(messages)[0]
+def render(messages, *, self_id=None):
+    return _render(messages, self_id=self_id)[0]
 
 
 async def receive(incoming, call):
@@ -70,6 +71,7 @@ async def receive(incoming, call):
     where = str(incoming.get('where') or '')
     if trusted_target(where) is None:
         return
+    self_id = incoming.get('_mention_self_id')
     segments = incoming.get('原始段') or []
     nodes = [s for s in segments[:200] if isinstance(s, dict) and s.get('type') == 'node']
     for segment in segments[:200]:
@@ -86,7 +88,7 @@ async def receive(incoming, call):
         except Exception:
             fetched = []
         with _LOCK:
-            _VIEWS[(where, ident)] = render(fetched)
+            _VIEWS[(where, ident)] = render(fetched, self_id=self_id)
             _VIEWS.move_to_end((where, ident))
             # ponytail: last 300 received forwards, process-local; old cards must be resent.
             while len(_VIEWS) > 300:
@@ -94,7 +96,7 @@ async def receive(incoming, call):
         if isinstance(fetched, list):
             nodes.extend(fetched[:MAX_NODES])
         break
-    incoming['合并转发'], incoming['转发图片'] = _render(nodes)
+    incoming['合并转发'], incoming['转发图片'] = _render(nodes, self_id=self_id)
 
 
 def read(where, ident):

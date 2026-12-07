@@ -1,8 +1,47 @@
 /** 印象 & 承诺：她对每个人记下的看法，和说好了要做的事。分开看，能加能删。 */
-import { useState } from 'react';
-import { api } from '../lib/api';
-import { Btn,Card,Confirm,EditDialog,Err,Input,Loading,Tag,useLoad,useToast } from '../components/ui';
+import { useRef, useState } from 'react';
+import { api, errText } from '../lib/api';
+import { Area,Btn,Card,Confirm,Err,Field,Input,Loading,Modal,Select,Tag,useLoad,useToast } from '../components/ui';
 import { arr,cut,num,pick,ts } from '../lib/format';
+import { PROFILE_SECTIONS } from '../lib/profileSections';
+
+function AddImpression({ kind, onClose, onSaved }: { kind: '印象'|'承诺'; onClose: () => void; onSaved: () => void }) {
+  const [content, setContent] = useState('');
+  const [who, setWho] = useState('');
+  const [section, setSection] = useState<string>(kind === '承诺' ? '待回应与约定' : '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const running = useRef(false);
+  const close = () => { if (!running.current) onClose(); };
+  const save = async () => {
+    if (running.current) return;
+    if (!PROFILE_SECTIONS.some(title => title === section)) { setError('请选择七栏目之一'); return; }
+    if (!content.trim()) { setError('请填写内容'); return; }
+    running.current = true; setBusy(true); setError('');
+    try {
+      const result = await api.post('/impressions', { 内容: content.trim(), 谁: who, 类型: kind, 栏目: section });
+      if (result?.ok !== true) throw new Error('后台未确认保存成功，请重试');
+      onSaved();
+      onClose();
+    } catch (e) { setError(errText(e)); }
+    finally { running.current = false; setBusy(false); }
+  };
+  return <Modal title={`记一条${kind}`} onClose={close} width={620}>
+    <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void save(); }} onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); void save(); } }}>
+      <p className="text-[12px] text-mute">{kind === '承诺' ? '「说好了要做的事」她会一直惦记' : '她对人的看法，一条一句'}</p>
+      <fieldset disabled={busy} className="flex flex-col gap-3">
+        <Field label="栏目"><Select label="栏目" value={section} onChange={setSection} options={[{ value: '', label: '请选择栏目' }, ...PROFILE_SECTIONS.map(title => ({ value: title, label: title }))]} /></Field>
+        <Field label="写一句"><Area label="写一句" value={content} onChange={setContent} rows={3} placeholder="一句话，写具体点" /></Field>
+        <Field label="记在谁名下"><Input label="记在谁名下" value={who} onChange={setWho} placeholder="留空 = 记在主人名下；填 uid 更准" /></Field>
+      </fieldset>
+      {error && <Err msg={`存不上：${error}`} />}
+      <div className="flex justify-end gap-2">
+        <button type="button" disabled={busy} onClick={close}>取消</button>
+        <button type="submit" className="primary" disabled={busy || !content.trim() || !PROFILE_SECTIONS.some(title => title === section)}>{busy ? '存着…' : '存（Ctrl+Enter）'}</button>
+      </div>
+    </form>
+  </Modal>;
+}
 
 export default function Impressions() {
   const toast=useToast();
@@ -76,22 +115,7 @@ export default function Impressions() {
         </aside>
       </div>
       {add&&(
-        <EditDialog
-          title={`记一条${add}`}
-          hint={add==='承诺'? '「说好了要做的事」她会一直惦记':'她对人的看法，一条一句'}
-          onClose={() => setAdd(null)}
-          onSave={async (v) => {
-            const t=(v['内容']||'').trim();
-            if(!t) return;
-            await api.post('/impressions',{ 内容: t,谁: v['谁'],类型: add });
-            toast('记下了','ok');
-            list.reload();
-          }}
-          fields={[
-            { key: '内容',label: '写一句',value: '',area: true,rows: 3,placeholder: '一句话，写具体点' },
-            { key: '谁',label: '记在谁名下',value: '',placeholder: '留空 = 记在主人名下；填 uid 更准' },
-          ]}
-        />
+        <AddImpression key={add} kind={add} onClose={() => setAdd(null)} onSaved={() => { toast('记下了','ok'); list.reload(); }} />
       )}
 
       {del&&(

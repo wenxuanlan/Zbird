@@ -22,6 +22,8 @@ export default function Settings() {
     reply_style: String(四['reply_style'] || ''),
     fallback: String(四['fallback'] || ''),
     规矩: String(d.data?.['规矩'] || ''),
+    自言: String(d.data?.['自言'] || ''),
+    记忆库关键词: String(d.data?.['记忆库关键词'] || ''),
   }, d.data);
   const 人格四字段 = 人格.value;
   const { 规矩 } = 人格.value;
@@ -147,7 +149,7 @@ export default function Settings() {
       >
         {人格.error ? <Err msg={人格.error} /> : null}
         {人格.conflict ? <p className="text-warn">服务端已更新：{人格.conflicts.join("、")}；保留了这些字段的草稿，保存将覆盖相应字段，或撤回改动以同步。</p> : null}
-        <Tabs value={tab} onChange={setTab} tabs={[{ key: '脾气', label: '人格（四字段）' }, { key: '规矩', label: '规矩（红线）' }]} />
+        <Tabs value={tab} onChange={setTab} tabs={[{ key: '脾气', label: '人格（四字段）' }, { key: '规矩', label: '规矩（红线）' }, { key: '自言', label: '自言' }, { key: '记忆库关键词', label: '记忆库关键词' }]} />
         <div className="mt-2">
           {tab === '脾气' ? (
             <div className="space-y-3">
@@ -175,7 +177,7 @@ export default function Settings() {
                 </div>
               ))}
             </div>
-          ) : (
+          ) : tab === '规矩' ? (
             <textarea
               aria-label="规矩" value={规矩}
               onChange={(e) => {
@@ -184,9 +186,32 @@ export default function Settings() {
               rows={20}
               className="w-full resize-y border border-line bg-ink-3 px-2 py-1 font-mono outline-none focus:border-leaf"
             />
+          ) : tab === '记忆库关键词' ? (
+            <div className="space-y-3">
+              <p className="text-mute">用于整个人物档案、记忆收藏、素材版图、知识等内容的主题和检索线索，保存在工作区根目录的独立文件中。可自由组织、编辑或清空，不是关键词白名单，也不强制分类；按改动字段保存，只改这里不会改人格四字段、规矩或自言。</p>
+              {s['记忆库关键词文件'] ? <p className="break-all text-sm text-mute">关键词文件：{String(s['记忆库关键词文件'])}</p> : null}
+              <textarea
+                aria-label="记忆库关键词" value={人格.value.记忆库关键词}
+                onChange={e => 人格.change('记忆库关键词', e.target.value)}
+                rows={20}
+                className="w-full resize-y border border-line bg-ink-3 px-2 py-1 font-mono outline-none focus:border-leaf"
+              />
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <p className="text-mute">自言是程序独立保存的风格文件副本，仅作额外风格参考，不替换人格四字段或规矩。可直接编辑或清空；按改动字段保存，只改这里不会改人格四字段、规矩或记忆库关键词。</p>
+              <textarea
+                aria-label="自言全文" value={人格.value.自言}
+                onChange={e => 人格.change('自言', e.target.value)}
+                placeholder="暂无自言"
+                rows={20}
+                className="w-full resize-y border border-line bg-ink-3 px-2 py-1 font-mono outline-none focus:border-leaf"
+              />
+              {!人格.value.自言 ? <p className="text-mute">暂无自言</p> : null}
+            </div>
           )}
         </div>
-        <p className="text-mute">四栏按 MaiBot 人格的写法分开管：改哪栏存哪栏（其余不动），存完下一句话就按新的来。规矩同理。</p>
+        <p className="text-mute">四栏按 MaiBot 人格的写法分开管：改哪栏存哪栏（其余不动），存完下一句话就按新的来。规矩、自言与记忆库关键词也按各自改动保存。</p>
       </Card>
           </section>
           <section id="settings-chapter-1" aria-label="说话与主动" hidden={chapter !== '说话与主动'} className="chapter-panel space-y-6">
@@ -615,9 +640,9 @@ export function RuntimeSettings() {
 export const DEFAULTS_ORDER: Record<string, string[]> = {
   身份: ['bot_name', 'master_name', 'master_id', 'bot_id'],
   界面: ['webapi_host', 'webapi_port', 'service_port'],
-  说话: ['humanize_enabled', 'typing_ms_per_char', 'typing_min_ms', 'typing_max_ms', 'split_reply_enabled', 'split_max_parts', 'send_min_gap_ms', 'send_rate_private', 'send_rate_group', 'silence_prob', 'silence_prob_group', 'group_recent_speech_min', 'group_recent_silence_prob', 'group_mention_active_min', 'group_master_silence_prob', 'private_reply_debounce_s', 'quiet_start_hour', 'quiet_end_hour'],
+  说话: ['humanize_enabled', 'typing_ms_per_char', 'typing_min_ms', 'typing_max_ms', 'split_reply_enabled', 'split_max_parts', 'send_min_gap_ms', 'send_rate_private', 'send_rate_group', 'private_reply_debounce_s', 'private_backlog_merge_enabled', 'private_backlog_merge_threshold', 'quiet_start_hour', 'quiet_end_hour'],
   主动: ['proactive_enabled', 'proactive_min_gap_min', 'proactive_daily_cap', 'proactive_quiet_min', 'proactive_tasks_enabled', 'proactive_tasks_per_round', 'proactive_task_steps'],
-  记忆: ['short_term_limit', 'short_term_hours', 'recall_limit', 'recall_halflife_hours', 'heuristic_recall_enabled', 'heuristic_impression', 'heuristic_recall_limit', 'consolidate_hours', 'consolidate_min_new', 'consolidate_max_turns_group', 'consolidate_max_turns_private', 'study_min_turns_private', 'study_min_turns_group', 'impression_per_person', 'impression_per_person_master', 'db_busy_timeout_ms'],
+  记忆: ['short_term_limit', 'short_term_hours', 'recall_limit', 'auto_recall_enabled', 'auto_recall_limit', 'auto_recall_skip_messages', 'recall_halflife_hours', 'heuristic_recall_enabled', 'heuristic_impression', 'heuristic_recall_limit', 'db_busy_timeout_ms'],
   向量记忆: ['embedding_enabled', 'embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_min_sim', 'embedding_weight', 'embedding_batch', 'embedding_account'],
   表情包: ['face_enabled', 'face_score_threshold'],
   活: ['task_max_open', 'task_max_steps', 'task_step_timeout_s', 'task_max_rounds', 'task_max_resumes', 'task_resume_min_idle_min', 'task_aging_days', 'task_tool_rounds'],
@@ -627,7 +652,7 @@ export const DEFAULTS_ORDER: Record<string, string[]> = {
   上网: ['search_engine', 'filebox_max_mb'],
   手机: ['phone_enabled', 'phone_adb_path', 'phone_serial'],
   追番: ['anime_enabled', 'anime_push_hour', 'anime_source'],
-  学习: ['learn_enabled', 'corpus_daily_cap'],
+  每日记忆整理: ['learn_enabled', 'impression_study_hour'],
   QQ: ['qq_enabled', 'qq_http_port', 'qq_ws_port', 'llbot_http'],
   日志: ['log_level', 'log_keep_days', 'timezone'],
   工作区: ['workspace_dir'],
@@ -638,7 +663,7 @@ const 说明: Record<string, string> = {
   // 身份
   bot_name: '她的名字（群里自称、写记忆时用）',
   master_name: '主人的名字（判定「主人说话」用）',
-  master_id: '主人的 QQ 号（私聊、点名必回；未点名的群消息按主人独立沉默概率）',
+  master_id: '主人的 QQ 号（身份核验与既有授权使用；是否参与回复由主模型自主决定）',
   bot_id: '她自己的 QQ 号（空=启动时从网关取）',
   // 界面
   webapi_host: '界面服务监听地址（127.0.0.1=只给本机）',
@@ -654,13 +679,9 @@ const 说明: Record<string, string> = {
   send_min_gap_ms: '同一会话两条消息最少隔多久（毫秒）',
   send_rate_private: '私聊每分钟最多发几条',
   send_rate_group: '群聊每分钟最多发几条',
-  silence_prob: '未点名的非主人私聊基础沉默概率（调试/直接调用使用；真实 QQ 私聊按点名处理，不受此项影响）',
-  silence_prob_group: '非主人群闲聊基础沉默概率（未点名且不在「刚说过话」时段内；仍受短句、任务及积极窗口影响）',
-  group_recent_speech_min: '她刚在本群说过话的多少分钟内算「刚说过话」（分钟，0=关掉这个时段）',
-  group_recent_silence_prob: '「刚说过话」时段内普通群消息的最终沉默率（0~1，就是最终值，不叠加、不受长短消息和手头的活影响；0.7=七成不理；保存后下一句就按新值算）',
-  group_mention_active_min: '群里被点名后多少分钟内，后续非主人消息先判断是不是还在接她的话（分钟，0=关掉）',
-  group_master_silence_prob: '未点名的主人群消息：独立最终沉默概率（0~1；0=每句都回，1=每句沉默）；不叠加普通群概率、最近发言、任务或积极窗口；点名（@或正文叫名字）与私聊仍必回，保存后下一句生效',
-  private_reply_debounce_s: '私聊尾沿等待（秒）：她等你把话说完再回；持续发消息会一直顺延，安静这么久才处理同一批；0=关闭等待与合并，逐条处理',
+  private_reply_debounce_s: '私聊尾沿等待（秒）：她等你把话说完再回；持续发消息会一直顺延，安静这么久才处理同一批；0=关闭尾沿等待及原尾沿合并，独立积压合并开关仍有效',
+  private_backlog_merge_enabled: '私聊积压合并开关（默认关）：独立于尾沿等待，积压消息超过私聊阈值时合并处理',
+  private_backlog_merge_threshold: '私聊积压合并阈值（非负整数）：超过才合并；3 表示 4 条起合并',
   quiet_start_hour: '安静时段开始（整点，她不主动开口）',
   quiet_end_hour: '安静时段结束（整点）',
   // 主动
@@ -674,20 +695,14 @@ const 说明: Record<string, string> = {
   // 记忆
   short_term_limit: '短期记忆每会话保留几条',
   short_term_hours: '短期记忆保留多少小时',
-  recall_limit: '一次最多注入几条长期记忆',
+  recall_limit: '其他召回使用的长期记忆条数上限；间隔自动主召回另用 auto_recall_limit',
+  auto_recall_enabled: '间隔自动召回开关（默认开）：关闭时连同该轮自然拉起补充一起关闭；不影响主动记忆工具或向量索引',
+  auto_recall_limit: '一次自动主召回候选条数上限（正整数，无上限，默认 7）；自然拉起条数另设，实际注入仍受现有字数预算限制',
+  auto_recall_skip_messages: '自动记忆检索跳过条数（非负整数）：每次检索后跳过这么多条新消息；0=每条都检索',
   recall_halflife_hours: '召回打分的半衰期（小时，越大记得越久）',
   heuristic_recall_enabled: '自然拉起总开关（用印象去搜记忆）',
   heuristic_impression: '是否让模型先把局面写成印象（关=用原话搜）',
   heuristic_recall_limit: '自然拉起一次最多想起几条',
-  consolidate_hours: '本机每天自动消化的小时（逗号分隔整数 0..23，例：9,14,18,23；留空=不自动消化）',
-  consolidate_hour: '旧版遗留键：仅为兼容旧配置保留，已不生效（现用上面的 consolidate_hours）',
-  consolidate_min_new: '攒够多少条新记忆才触发整理',
-  consolidate_max_turns_group: '群里一次整理最多看多少条',
-  consolidate_max_turns_private: '私聊一次整理最多看多少条',
-  study_min_turns_private: '私聊少于多少条不整理',
-  study_min_turns_group: '群里少于多少条不整理',
-  impression_per_person: '给一个人一次最多写几条印象',
-  impression_per_person_master: '给主人一次最多写几条印象',
   db_busy_timeout_ms: '数据库忙时最多等多久（毫秒）',
   // 向量记忆
   embedding_enabled: '语义向量召回开关',
@@ -711,7 +726,7 @@ const 说明: Record<string, string> = {
   task_aging_days: '活放多少天算过期',
   task_tool_rounds: '一步里最多几轮工具调用',
   // 署理
-  worker_enabled: '后台署理开关（消化记忆、主动活动、维护；任务由统一工作 Runtime 执行）',
+  worker_enabled: '后台署理开关（每日记忆整理、主动活动、维护；任务由统一工作 Runtime 执行）',
   worker_tick_s: '后台署理扫一圈的间隔（秒）',
   // 模型
   llm_max_tokens: '一次回复最多多少 token',
@@ -729,8 +744,8 @@ const 说明: Record<string, string> = {
   anime_push_hour: '每天几点推番（整点）',
   anime_source: '番剧数据源地址',
   // 学习
-  learn_enabled: '学新词、学规矩的开关',
-  corpus_daily_cap: '每天最多学几条语料',
+  learn_enabled: '每日记忆整理的自动调度开关',
+  impression_study_hour: '每日记忆整理时间（本地整点）',
   // QQ
   qq_enabled: 'QQ 直连开关',
   qq_http_port: 'OneBot/SnowLuma 的 HTTP 端口（发消息用）',
@@ -789,6 +804,7 @@ export function Row({ k, v, serverVersion, 改过, onSave }: { k: string; v: unk
         <>
           <input
             aria-label={说明[k] || k} value={val}
+            inputMode={k === 'impression_study_hour' ? 'numeric' : undefined}
             onChange={(e) => {
               draft.change(e.target.value);
             }}
@@ -801,15 +817,11 @@ export function Row({ k, v, serverVersion, 改过, onSave }: { k: string; v: unk
                 let out: unknown = value;
                 if (类型 === 'number') out = Number(value);
                 if (Array.isArray(v)) out = value.split(',').map((x) => x.trim()).filter(Boolean);
-                if (k === 'consolidate_hours') {
-                  // 留空=[]（禁自动）；只收 0..23 的纯数字，空项不进 Number（Number('') 会是 0）。
-                  const hours = value.split(',').map((x) => x.trim()).filter(Boolean).map((part) => {
-                    if (!/^\d{1,2}$/.test(part) || Number(part) > 23) throw new Error(`「${part}」不是 0..23 的整数小时`);
-                    return Number(part);
-                  });
-                  if (new Set(hours).size !== hours.length) throw new Error('小时不能重复');
-                  out = hours;
-                }
+                if (k === 'impression_study_hour') {
+                   const hour = value.trim();
+                   if (!/^\d{1,2}$/.test(hour) || Number(hour) > 23) throw new Error('请输入 0–23 的整数小时');
+                   out = Number(hour);
+                 }
                 return onSave(out);
               })}
             >
@@ -1059,15 +1071,15 @@ function useSettingsDraft<T>(server: T, serverVersion: unknown) {
 }
 
 
-const PERSONA_FIELDS = ['personality', 'behavior_style', 'reply_style', 'fallback', '规矩'] as const;
+const PERSONA_FIELDS = ['personality', 'behavior_style', 'reply_style', 'fallback', '规矩', '自言', '记忆库关键词'] as const;
 type PersonaField = typeof PERSONA_FIELDS[number];
 type PersonaValues = Record<PersonaField, string>;
 const PERSONA_LABELS: Record<PersonaField, string> = {
-  personality: '人格', behavior_style: '行为风格', reply_style: '回复风格', fallback: '备用风格', 规矩: '规矩',
+  personality: '人格', behavior_style: '行为风格', reply_style: '回复风格', fallback: '备用风格', 规矩: '规矩', 自言: '自言', 记忆库关键词: '记忆库关键词',
 };
 type PersonaDraftField = { snapshot: string; value: string; dirty: boolean; conflict: boolean; revision: number };
 
-/** Five independent leaves; revision is local edit identity, not a server CAS token. */
+/** Independent leaves; revision is local edit identity, not a server CAS token. */
 function usePersonaDraft(server: PersonaValues, serverVersion: unknown) {
   const fields = useRef(Object.fromEntries(PERSONA_FIELDS.map((key) => [key, {
     snapshot: server[key], value: server[key], dirty: false, conflict: false, revision: 0,
@@ -1120,7 +1132,7 @@ function usePersonaDraft(server: PersonaValues, serverVersion: unknown) {
     if (!frozen.length) return;
     const body: 设置 = {};
     for (const { key, value } of frozen) {
-      if (key === '规矩') body.规矩 = value;
+      if (key === '规矩' || key === '自言' || key === '记忆库关键词') body[key] = value;
       else (body.人格四字段 ||= {})[key] = value;
     }
     pending.current = true;

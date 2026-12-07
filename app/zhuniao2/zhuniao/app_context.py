@@ -9,12 +9,6 @@ from types import MappingProxyType, SimpleNamespace
 from . import execution
 
 
-# 旧名称保留兼容；主人批准以运行时完整注册表为准。
-# 工作区文件工具（workspace 模块的 WORKSPACE_TOOLS）只并入主人本人的批准，
-# 见 _owner_approved——别的身份和 web-management 不因此增权。
-OWNER_APPROVED_TOOLS = ('phone_control', 'desktop_screenshot', 'ncm_now', 'open_video', 'watch_video_segment')
-
-
 @dataclass(frozen=True)
 class Model:
     config: object
@@ -97,6 +91,12 @@ class AppContext:
         if self.legacy:
             return brain.think(text, **kwargs)
         return brain.think(text, dependencies=self.model, **kwargs)
+
+    def think_steps(self, text, **kwargs):
+        from . import brain
+        if self.legacy:
+            return brain.think_steps(text, **kwargs)
+        return brain.think_steps(text, dependencies=self.model, **kwargs)
 
 
 def legacy_context():

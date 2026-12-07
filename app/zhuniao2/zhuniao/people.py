@@ -206,14 +206,17 @@ def set_master(uid: str, name: str = "", *, call_name: str = "") -> dict[str, An
     return got
 
 
-def _append_list(uid: str, column: str, item: str, *, limit: int = 60, _batch: BatchWrite | None = None) -> bool:
+def _append_list(uid: str, column: str, item: str, *, section=None, limit: int = 60, _batch: BatchWrite | None = None) -> bool:
     """往某个列表字段追加一个元素（已存在则跳过）。"""
 
+    from . import profile_entries
+    if column not in ("aliases", "traits", "facts", "topics", "pending"):
+        raise ValueError(f"非法字段: {column}")
+    if section is not None:
+        section = profile_entries.validate_section(section)
     item = (item or "").strip()
     if not item:
         return False
-    if column not in ("aliases", "traits", "facts", "topics", "pending"):
-        raise ValueError(f"非法字段: {column}")
     for attempt in range(2):
         with (tx() if _batch is None else _write_scope(_batch)) as conn:
             row = _cursor_one(conn.execute("SELECT * FROM people WHERE uid=?", (str(uid),)))
@@ -226,13 +229,25 @@ def _append_list(uid: str, column: str, item: str, *, limit: int = 60, _batch: B
                     if any(sim_key(r['content']) == sim_key(item) for r in blocked):
                         raise ValueError('superseded profile value requires explicit correction')
                 current = [str(x) for x in as_list(row[column])]
-                if item in current:
-                    return False
-                if any(sim_key(x) == sim_key(item) for x in current if len(x) > 6):
+                duplicate = next((x for x in current if x == item or
+                                  (len(x) > 6 and sim_key(x) == sim_key(item))), None)
+                stored = duplicate if duplicate is not None else item
+                if column in profile_entries.COLUMNS:
+                    previous = profile_entries.classification_sections(conn, uid).get((column, stored, -1))
+                    chosen = section if section is not None else previous
+                    if chosen is None:
+                        chosen = {'traits': 2, 'facts': 4, 'topics': 5, 'pending': 6}[column]
+                    profile_entries.set_classification(conn if _batch is None else _batch._conn,
+                                                       uid, column, stored, chosen, projection_id=-1)
+                if duplicate is not None:
                     return False
                 current.append(item)
                 current = current[-limit:]
                 conn.execute(f"UPDATE people SET {column}=? WHERE uid=?", (jdumps(current), str(uid)))
+                if column in profile_entries.COLUMNS:
+                    recorded_ms = now_ms()
+                    conn.execute("INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
+                                 (profile_entries.recorded_date_key(uid, column, item), ts_text(recorded_ms)[:10], recorded_ms))
                 return True
         # Default touch owns its transaction; batch touch reuses the writer.
         # Re-read in either mode; never reuse a pre-lock snapshot.
@@ -292,6 +307,9 @@ def replace_list_item(uid: str, column: str, index: int, expected_old: str, valu
                 raise ListEditConflict(str(exc)) from exc
         elif entry_id is not None or expected_version is not None:
             raise ListEditConflict('profile schema is not installed')
+        section = profile_entries.classification_sections(conn, uid).get((column, expected_old, -1))
+        if section is not None:
+            profile_entries.set_classification(conn, uid, column, value, section, projection_id=-1)
         current[index] = value
         result = conn.execute(
             f"UPDATE people SET {column}=? WHERE uid=? AND {column}=?",
@@ -302,20 +320,28 @@ def replace_list_item(uid: str, column: str, index: int, expected_old: str, valu
     return True
 
 
-def add_trait(uid: str, trait: str, *, _batch: BatchWrite | None = None) -> bool:
-    return _append_list(uid, "traits", trait, **({"_batch": _batch} if _batch is not None else {}))
+def add_profile_memory(uid: str, content: str, section, *, _batch: BatchWrite | None = None) -> bool:
+    """Write a seven-section memory and its classification in the same transaction."""
+    from . import profile_entries
+    section = profile_entries.validate_section(section)
+    column = ('facts', 'facts', 'traits', 'facts', 'facts', 'topics', 'pending')[section]
+    return _append_list(uid, column, content, section=section, _batch=_batch)
 
 
-def add_fact(uid: str, fact: str, *, _batch: BatchWrite | None = None) -> bool:
-    return _append_list(uid, "facts", fact, **({"_batch": _batch} if _batch is not None else {}))
+def add_trait(uid: str, trait: str, *, section=None, _batch: BatchWrite | None = None) -> bool:
+    return _append_list(uid, "traits", trait, section=section, _batch=_batch)
 
 
-def add_topic(uid: str, topic: str, *, _batch: BatchWrite | None = None) -> bool:
-    return _append_list(uid, "topics", topic, **({"_batch": _batch} if _batch is not None else {}))
+def add_fact(uid: str, fact: str, *, section=None, _batch: BatchWrite | None = None) -> bool:
+    return _append_list(uid, "facts", fact, section=section, _batch=_batch)
 
 
-def add_pending(uid: str, item: str, *, _batch: BatchWrite | None = None) -> bool:
-    return _append_list(uid, "pending", item, **({"_batch": _batch} if _batch is not None else {}))
+def add_topic(uid: str, topic: str, *, section=None, _batch: BatchWrite | None = None) -> bool:
+    return _append_list(uid, "topics", topic, section=section, _batch=_batch)
+
+
+def add_pending(uid: str, item: str, *, section=None, _batch: BatchWrite | None = None) -> bool:
+    return _append_list(uid, "pending", item, section=section, _batch=_batch)
 
 
 def resolve_pending(uid: str, item: str, *, actor: str = '') -> bool:
@@ -341,6 +367,10 @@ def resolve_pending(uid: str, item: str, *, actor: str = '') -> bool:
         if not duplicate:
             facts.append(fact)
             conn.execute("UPDATE people SET facts=? WHERE uid=?", (jdumps(facts[-60:]), str(uid)))
+            profile_entries.set_classification(conn, uid, 'facts', fact, 4, projection_id=-1)
+            recorded_ms = now_ms()
+            conn.execute("INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
+                         (profile_entries.recorded_date_key(uid, 'facts', fact), ts_text(recorded_ms)[:10], recorded_ms))
     return True
 
 
@@ -580,6 +610,14 @@ def _move_links(old: str, new: str, *, dry_run: bool) -> dict[str, int]:
         from . import profile_entries
         if profile_entries.history(conn, old) or profile_entries.history(conn, new):
             raise ValueError('tracked profile merge requires explicit lineage mapping')
+        if profile_entries.classifications_installed(conn):
+            mappings = list(conn.execute(
+                "SELECT content,projection_id,section FROM profile_classifications WHERE uid=? AND source='impression' "
+                "AND projection_id IN (SELECT id FROM impressions WHERE who=?)", (old, old)))
+            for content, projection_id, section in mappings:
+                profile_entries.set_classification(conn, new, 'impression', content, section, projection_id=projection_id)
+                conn.execute("DELETE FROM profile_classifications WHERE uid=? AND source='impression' "
+                             "AND content=? AND projection_id=?", (old, content, projection_id))
         conn.execute("UPDATE impressions SET who=? WHERE who=?", (new, old))
         conn.execute("UPDATE turns SET who=? WHERE who=?", (new, old))
         conn.execute("UPDATE memories SET subject=? WHERE subject=?", (new, old))

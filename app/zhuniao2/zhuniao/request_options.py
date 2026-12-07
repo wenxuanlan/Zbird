@@ -284,7 +284,11 @@ def _final_check(payload: Any, url: str) -> None:
     path = urlsplit(url).path
     # 用最终 URL 判协议：头/体被改坏时要报"contents 不见了"，而不是含糊地报缺模型名。
     gemini = path.endswith(":generateContent")
-    if gemini:
+    responses = path.rstrip("/").endswith("/responses")
+    if responses:
+        from .responses import validate
+        validate(payload)
+    elif gemini:
         contents = payload.get("contents")
         if not isinstance(contents, list) or not contents \
                 or not all(_gemini_content_ok(item) for item in contents):

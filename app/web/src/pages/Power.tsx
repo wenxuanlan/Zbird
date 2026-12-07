@@ -4,11 +4,11 @@ import { api,errText } from '../lib/api';
 import { Btn,Card,Err,Loading,Stat,Tag,useLoad,useToast } from '../components/ui';
 import { arr,num } from '../lib/format';
 
-const 顺序=['service','gateway','worker','voice'];
+const 顺序=['service','gateway','worker','voice','comfy'];
 
 // 已退役的旧部件：旧后端仍可能在部件列表里返回，只过滤不显示。
 const 退役=['proxy','relay'];
-// 「基础全开」只看页面上真正必要的三件；语音是独立手动件，不算基础。
+// 「基础全开」只看页面上真正必要的三件；语音和生图后端是独立手动件，不算基础。
 const 必要=['service','worker','gateway'];
 
 // 未知部件排到最后，后端新加的部件不会因为 indexOf 返回 -1 挤到第一行。
@@ -22,10 +22,11 @@ const 说明: Record<string,string>={
   worker: '后台署理：消化记忆、推进任务、主动说话',
   gateway: 'QQ 网关（SnowLuma）：营业/安静的总闸——点「起」只是把网关拉起来，不等于小号已登录；点「停」她安静（管理端 5099 / API 3000 / 事件 3001）。要上 QQ 得去管理端选小号手动加载',
   voice: '语音工具：本机语音生成服务（GPT-SoVITS），在后台隐藏运行；独立手动启动，不随一键启动，但会跟随一键关闭一起停。插件关掉后这里就不显示',
+  comfy: '生图后端（ComfyUI）：独立手动启动，不随一键启动，但会跟随一键关闭一起停；停止会中断正在生成的图',
 };
 
-// 语音工具的静态说明只是兜底：后端会带「加载中 / 端口被占 / 进程未知」等诊断，有就优先显示。
-const 描述=(名: string,c: Record<string,any>) => 名==='voice'
+// 语音和生图后端的静态说明只是兜底：后端会带「加载中 / 端口被占 / 进程未知」等诊断，有就优先显示。
+const 描述=(名: string,c: Record<string,any>) => (名==='voice'||名==='comfy')
   ? String(c['说明']||说明[名]||'')
   : 说明[名]||String(c['说明']);
 
@@ -62,7 +63,7 @@ export default function Power() {
     <>
       <header className="chapter-intro">
         <p className="eyebrow">翠竹手札 · 运行总闸</p>
-        <p>启停都会影响真实服务。一键启动会由后端拉起基础部件（含 QQ 网关）；起网关不等于小号登录，要上 QQ 需到 SnowLuma 管理端（5099）选小号手动加载。语音工具（GPT-SoVITS）独立手动启动、不随一键启动，但一键关闭会连它一起停；插件关掉后这里就不显示。</p>
+        <p>启停都会影响真实服务。一键启动会由后端拉起基础部件（含 QQ 网关）；起网关不等于小号登录，要上 QQ 需到 SnowLuma 管理端（5099）选小号手动加载。语音工具（GPT-SoVITS）和生图后端（ComfyUI）独立手动启动、不随一键启动，但一键关闭会连两者一起停；语音插件关掉后这里就不显示语音工具。停止生图后端会中断正在生成的图。</p>
       </header>
       <div className="editorial-layout">
         <div className="editorial-main">
@@ -80,7 +81,7 @@ export default function Power() {
                 kind="primary"
                 disabled={忙!==''}
                 onClick={() => {
-                  if(confirm('启动基础部件（不含独立手动的语音工具）？已运行的部件会跳过；起网关不等于小号登录，要上 QQ 请到 SnowLuma 管理端选小号加载。')) 干('all','start');
+                  if(confirm('启动基础部件（不含独立手动的语音工具和生图后端）？已运行的部件会跳过；起网关不等于小号登录，要上 QQ 请到 SnowLuma 管理端选小号加载。')) 干('all','start');
                 }}
               >
                 一键启动
@@ -89,7 +90,7 @@ export default function Power() {
                 kind="danger"
                 disabled={忙!==''}
                 onClick={() => {
-                  if(confirm('停掉基础部件和语音工具？她会在 QQ 上消失，竹鸟服务也没了（这个界面会打不开）。语音工具会跟着这次一键关闭一起停。')) 干('all','stop');
+                  if(confirm('停掉基础部件、语音工具和生图后端？她会在 QQ 上消失，竹鸟服务也没了（这个界面会打不开）。语音工具和生图后端会跟着这次一键关闭一起停；停止生图后端会中断正在生成的图。')) 干('all','stop');
                 }}
               >
                 一键关闭
@@ -132,7 +133,7 @@ export default function Power() {
                     <Btn
                       kind="danger"
                       disabled={忙!==''||名==='service'}
-                      title={名==='service'? '关了服务这个界面就打不开了，请用 scripts\\zhuniao-stop.cmd':''}
+                      title={名==='service'? '关了服务这个界面就打不开了，请用 scripts\\zhuniao-stop.cmd':名==='comfy'? '停止生图后端会中断正在生成的图':''}
                       onClick={() => 干(名,'stop')}
                     >
                       停

@@ -124,6 +124,14 @@ class ZbPaths:
         return Path(get_config().get("workspace_dir"))
 
     @property
+    def knowledge_dir(self) -> Path:
+        return self.workspace_dir / "知识库"
+
+    @property
+    def memory_keywords_file(self) -> Path:
+        return self.workspace_dir / "记忆库关键词.md"
+
+    @property
     def inbox_dir(self) -> Path:
         """收件箱：外部丢进来、等竹鸟收走的素材/文件。"""
 
@@ -158,6 +166,10 @@ class ZbPaths:
     @property
     def persona_file(self) -> Path:
         return self.config_dir / "persona.md"
+
+    @property
+    def self_words_file(self) -> Path:
+        return self.config_dir / "self_words.md"
 
     @property
     def rules_file(self) -> Path:

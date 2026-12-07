@@ -128,75 +128,59 @@ def _require_processing(cfg):
         raise ProcessingDenied('embedding processing not authorized')
 
 
-def _run_cf(texts: list[str], cfg: dict[str, Any] | None = None) -> list[list[float]]:
-    """打一次 CF。网络错/5xx 重试三次；4xx（密钥错、参数错）当场抛不浪费。"""
+def _request_vectors(texts, cfg, url, payload, *, cloudflare=False) -> list[list[float]]:
+    """Only transport errors, 429 and 5xx retry; never expose response bodies or credentials."""
+    global _LAST_ERROR
+    headers = {"Authorization": f"Bearer {cfg.get('embedding_key')}"}
+    for attempt in (1, 2, 3):
+        try:
+            _require_processing(cfg)
+        except ProcessingDenied:
+            _LAST_ERROR = "embedding processing not authorized"
+            raise
+        try:
+            r = httpx.post(url, headers=headers, json=payload, timeout=httpx.Timeout(30.0, connect=5.0))
+        except httpx.TransportError as exc:
+            _LAST_ERROR = f"embedding transport error: {type(exc).__name__}"
+        else:
+            _LAST_ERROR = f"HTTP {r.status_code}"
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                    if not isinstance(data, dict) or (cloudflare and not data.get("success")):
+                        raise ValueError("unsuccessful response")
+                    vecs = data["result"]["data"] if cloudflare else [d["embedding"] for d in data["data"]]
+                    if not isinstance(vecs, list) or any(not isinstance(v, list) for v in vecs):
+                        raise ValueError("invalid vectors")
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    _LAST_ERROR = "HTTP 200: invalid embedding response"
+                    raise EmbeddingError(_LAST_ERROR) from None
+                if len(vecs) != len(texts):
+                    _LAST_ERROR = f"HTTP 200: 条数对不上：要 {len(texts)} 得 {len(vecs)}"
+                    raise EmbeddingError(_LAST_ERROR)
+                _LAST_ERROR = ""
+                return vecs
+            if r.status_code != 429 and not 500 <= r.status_code < 600:
+                raise EmbeddingError(_LAST_ERROR)
+        if attempt < 3:
+            time.sleep(0.6 * attempt)
+    raise EmbeddingError(_LAST_ERROR) from None
 
+
+def _run_cf(texts: list[str], cfg: dict[str, Any] | None = None) -> list[list[float]]:
+    """CF 通道；429/5xx/网络传输错误最多尝试三次。"""
     if cfg is None:
         cfg = _config_snapshot()
     url = f"https://api.cloudflare.com/client/v4/{cfg.get('embedding_account')}/ai/run/{str(cfg.get('embedding_model'))}"
-    headers = {"Authorization": f"Bearer {cfg.get('embedding_key')}"}
-    global _LAST_ERROR
-    last_exc: Exception | None = None
-    for attempt in (1, 2, 3):
-        try:
-            _require_processing(cfg)
-            r = httpx.post(url, headers=headers, json={"text": texts}, timeout=httpx.Timeout(30.0, connect=5.0))
-            if 400 <= r.status_code < 500 and r.status_code != 429:
-                data = r.json()
-                raise EmbeddingError(f"HTTP {r.status_code}：{str(data.get('errors') or r.text)[:300]}")
-            data = r.json()
-            if r.status_code != 200 or not data.get("success"):
-                raise EmbeddingError(f"HTTP {r.status_code}：{str(data.get('errors') or r.text)[:300]}")
-            vecs = data["result"]["data"]
-            if len(vecs) != len(texts):
-                raise EmbeddingError(f"条数对不上：要 {len(texts)} 得 {len(vecs)}")
-            _LAST_ERROR = ""
-            return vecs
-        except EmbeddingError:
-            raise
-        except Exception as exc:  # 网络错 / 5xx：退避重试
-            last_exc = exc
-            _LAST_ERROR = f"{type(exc).__name__}: {exc}"[:300]
-            if attempt < 3:
-                time.sleep(0.6 * attempt)
-    raise EmbeddingError(str(last_exc))
+    return _request_vectors(texts, cfg, url, {"text": texts}, cloudflare=True)
 
 
 def _run_openai(texts: list[str], cfg: dict[str, Any] | None = None) -> list[list[float]]:
-    """OpenAI 兼容通道（硅基流动/阿里百炼/本地 ollama 都走这条）：POST {base}/embeddings。
-
-    注意不带 dimensions 参数——bge-m3 等非 Qwen 模型会拒（AstrBot issue #8586 同款坑）。
-    """
-
+    """OpenAI 兼容通道；不带 bge-m3 等模型不支持的 dimensions 参数。"""
     if cfg is None:
         cfg = _config_snapshot()
-    base = str(cfg.get("embedding_base_url")).rstrip("/")
-    url = f"{base}/embeddings"
-    headers = {"Authorization": f"Bearer {cfg.get('embedding_key')}"}
-    global _LAST_ERROR
-    last_exc: Exception | None = None
-    for attempt in (1, 2, 3):
-        try:
-            _require_processing(cfg)
-            r = httpx.post(url, headers=headers, json={"model": str(cfg.get("embedding_model")), "input": texts}, timeout=httpx.Timeout(30.0, connect=5.0))
-            if 400 <= r.status_code < 500 and r.status_code != 429:
-                raise EmbeddingError(f"HTTP {r.status_code}：{r.text[:300]}")
-            data = r.json()
-            if r.status_code != 200:
-                raise EmbeddingError(f"HTTP {r.status_code}：{r.text[:300]}")
-            vecs = [d["embedding"] for d in data.get("data") or []]
-            if len(vecs) != len(texts):
-                raise EmbeddingError(f"条数对不上：要 {len(texts)} 得 {len(vecs)}")
-            _LAST_ERROR = ""
-            return vecs
-        except EmbeddingError:
-            raise
-        except Exception as exc:  # 网络错 / 5xx：退避重试
-            last_exc = exc
-            _LAST_ERROR = f"{type(exc).__name__}: {exc}"[:300]
-            if attempt < 3:
-                time.sleep(0.6 * attempt)
-    raise EmbeddingError(str(last_exc))
+    url = f"{str(cfg.get('embedding_base_url')).rstrip('/')}/embeddings"
+    return _request_vectors(texts, cfg, url, {"model": str(cfg.get("embedding_model")), "input": texts})
 
 
 def _run_texts(texts: list[str], cfg: dict[str, Any] | None = None) -> list[list[float]]:

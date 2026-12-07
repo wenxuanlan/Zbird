@@ -71,7 +71,7 @@ def capacity(cfg):
     endpoint = str(cfg.get('llm_base_url') or '').rstrip('/')
     verified = int(cfg.get('llm_context_verified') or 0) if (cfg.get('llm_context_model') == model and str(cfg.get('llm_context_endpoint') or '').rstrip('/') == endpoint) else 0
     manual = int(cfg.get('llm_context_window') or 0) if (cfg.get('llm_context_manual_model') == model and str(cfg.get('llm_context_manual_endpoint') or '').rstrip('/') == endpoint) else 0
-    fallback = max(1024, int(cfg.get('llm_context_fallback') or 32768))
+    fallback = max(1024, int(cfg.get('llm_context_fallback') or 500000))
     window = min(manual, verified) if manual and verified else manual or verified or fallback
     return dict(window=window, manual_window=manual, model=model, source=('manual-capped' if manual and verified else
                 'manual-unverified' if manual else str(cfg.get('llm_context_source') or 'verified') if verified

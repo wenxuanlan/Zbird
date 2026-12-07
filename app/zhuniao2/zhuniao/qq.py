@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 import threading
@@ -22,6 +23,7 @@ from typing import Any, Callable
 import httpx
 
 from . import outbound_gate as outbound
+from .execution import BudgetExceeded
 from .logx import get_logger
 from .textutil import now_ms, truncate
 
@@ -504,6 +506,70 @@ def seg_reply(message_id: str | int) -> dict[str, Any]:
     return {"type": "reply", "data": {"id": str(message_id)}}
 
 
+def _message_id(value: Any) -> str:
+    """QQ message_id is a nonzero signed integer, not a local history row ID."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    text = str(value)
+    if not re.fullmatch(r"[+-]?[0-9]+", text):
+        return ""
+    try:
+        number = int(text)
+    except ValueError:
+        return ""
+    return str(number) if number else ""
+
+
+def _reply_error(where_key: str, message_id: Any, msg: Any, *, me: str,
+                 sent_quotes: tuple = ()) -> str:
+    """Pure get_msg validation; no IO, cache mutation or history-ID conversion."""
+    mid = _message_id(message_id)
+    if not mid:
+        return "reply_to 必须是非零有符号整数的 QQ 平台 message_id，不是本地 history_id。"
+    if not isinstance(msg, dict):
+        return "get_msg 未确认引用消息存在。"
+    if _message_id(msg.get('message_id')) != mid:
+        return "get_msg 返回的 message_id 与引用不符或缺失。"
+    stamp = msg.get('time')
+    try:
+        valid_time = not isinstance(stamp, bool) and math.isfinite(float(stamp)) and float(stamp) > 0
+    except (TypeError, ValueError, OverflowError):
+        valid_time = False
+    if not valid_time:
+        return "get_msg 缺少有效消息时间，不能确认引用消息存在。"
+    kind, target = split_where(where_key)
+    if _strict_id(target) is None or msg.get('message_type') != kind:
+        return "引用消息与发送会话场景不符。"
+    if 'self_id' in msg and (not me or str(msg['self_id']) != me):
+        return "引用消息的 self_id 与当前账号不符。"
+    if kind == 'group':
+        if str(msg.get('group_id') or '') != target:
+            return "引用消息不属于当前群。"
+        if 'target_id' in msg and _strict_id(msg['target_id']) != int(target):
+            return "引用消息的 target_id 与当前群冲突。"
+        return ""
+    author = str(msg.get('user_id') or '')
+    if author == target:
+        return ""
+    sender = msg.get('sender')
+    if not me or author != me or not isinstance(sender, dict) or str(sender.get('user_id') or '') != me:
+        return "不能确认引用消息属于当前私聊双方。"
+    if 'target_id' in msg:
+        if _strict_id(msg['target_id']) != int(target):
+            return "引用消息的 target_id 与当前私聊对端冲突。"
+    else:
+        domains = {where for account, quoted_mid, where in sent_quotes
+                   if account == me and _message_id(quoted_mid) == mid}
+        if domains != {where_key}:
+            return "引用的自身消息缺少唯一私聊目标证据。"
+    return ""
+
+
+def _reply_blocked(reason: str) -> dict[str, Any]:
+    return _local_blocked("QQ 引用无效，正文完全未发送；" + reason + " 不自动重试，也不降级无引用发送。",
+                          "qq_reply_invalid")
+
+
 def split_where(where_key: str) -> tuple[str, str]:
     """'group:123' → ('group', '123')；认不得就给空串。"""
     kind, _, target = str(where_key or "").partition(":")
@@ -585,16 +651,31 @@ def is_sticker_segment(segment: Any) -> bool:
     return False
 
 
-def mention_text(data: dict[str, Any]) -> str:
-    """只展示协议目标，不采用外部名字或推断身份。"""
+def mention_text(data: dict[str, Any], *, self_id: Any = None,
+                 sender_id: Any = None, sender_card: Any = None) -> str:
+    """Render untrusted display names alongside validated protocol IDs, never for control."""
     target = data.get('qq')
     if target == 'all':
         return '[@全体成员]'
     ident = _strict_id(target)
     if ident is None:
         return '[@未知目标]'
-    own = '（你）' if ident == _strict_id(ONLINE['qq号']) else ''
-    return f'[@QQ {ident}{own}]'
+    me = _strict_id(self_id) or _strict_id(ONLINE['qq号'])
+    role = '竹鸟自己' if ident == me else '其他成员' if me is not None else '是否为竹鸟未知'
+    # Names are provided by the platform for display only. Strip control/format
+    # characters and delimiters that could visually override the explicit QQ/role.
+    from unicodedata import category
+    fallback_card = sender_card if _strict_id(sender_id) == ident else None
+    for raw in (data.get('name'), data.get('card'), fallback_card):
+        if not isinstance(raw, str):
+            continue
+        name = ''.join(c for c in raw[:160] if c.isprintable() and category(c) != 'Cf')
+        name = name.strip(' @')[:40].translate(str.maketrans('[]（）', '［］﹙﹚'))
+        if name:
+            return f'[@{name}（{role}，QQ {ident}）]'
+    if me is None:
+        return f'[@QQ {ident}（{role}）]'
+    return f'[@{role} QQ {ident}]'
 
 
 def _voice_placeholder(index: int, voice: Any) -> str:
@@ -606,17 +687,146 @@ def _voice_placeholder(index: int, voice: Any) -> str:
     return "[语音，尚未转写]"
 
 
+def _poke_facts(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate account, direction and private peer once; external detail stays JSON data."""
+    if (event.get('post_type') != 'notice' or event.get('notice_type') != 'notify'
+            or event.get('sub_type') != 'poke'):
+        return None
+    me = _strict_id(ONLINE['qq号'])
+    target = _strict_id(event.get('target_id'))
+    is_group = 'group_id' in event
+    group = _strict_id(event.get('group_id')) if is_group else None
+    # SnowLuma private user_id is the peer, not the sender; sender_id is mandatory.
+    sender = _strict_id(event.get('user_id') if is_group else event.get('sender_id'))
+    peer = _strict_id(event.get('user_id'))
+    if (me is None or _strict_id(event.get('self_id')) != me or target is None
+            or sender is None or (is_group and group is None) or sender == target
+            or (sender != me and target != me)
+            or (not is_group and peer != (target if sender == me else sender))):
+        return None
+    stamp = event.get('time', 0)
+    if isinstance(stamp, bool) or not isinstance(stamp, (str, int, float)):
+        return None
+    try:
+        int(float(stamp or 0) * 1000)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    details = {key: event[key] for key in ('action', 'suffix')
+               if isinstance(event.get(key), str)}
+    return dict(self_id=me, sender_id=sender, target_id=target,
+                where=f'group:{group}' if is_group else f'private:{peer}', time=stamp, **details)
+
+
+def _poke_text(facts: dict[str, Any]) -> str:
+    text = f"【QQ 通知】QQ {facts['sender_id']} 戳了竹鸟。"
+    for key, label in (('action', '动作'), ('suffix', '后缀')):
+        value = facts.get(key)
+        if isinstance(value, str) and value.strip():
+            text += f" QQ {label}：{json.dumps(value, ensure_ascii=False)}。"
+    return text
+
+
+_POKE_WAIT_SECONDS = 3.0
+_poke_pending_lock = threading.Lock()
+_poke_pending: dict[tuple[int, str, int], dict[str, Any]] = {}
+
+
+@contextmanager
+def _pending_poke(uid: str, group_id: str = ""):
+    me, target = _strict_id(ONLINE['qq号']), _strict_id(uid)
+    group = _strict_id(group_id) if group_id else None
+    key = (me, f'group:{group}' if group_id else f'private:{target}', target)
+    pending = None
+    with _poke_pending_lock:
+        if me is not None and target is not None and (not group_id or group is not None):
+            if key in _poke_pending:
+                pending = _poke_pending[key]
+                pending['active'] += 1
+                pending['ambiguous'] = True
+                pending['event'].set()
+            else:
+                pending = dict(event=threading.Event(), since=int(time.time()), facts=None, ambiguous=False, active=1)
+                _poke_pending[key] = pending
+    try:
+        yield pending
+    finally:
+        with _poke_pending_lock:
+            if pending is not None and _poke_pending.get(key) is pending:
+                pending['active'] -= 1
+                if pending['active'] == 0:
+                    del _poke_pending[key]
+
+
+def _deliver_poke(facts: dict[str, Any]) -> None:
+    key = (facts['self_id'], facts['where'], facts['target_id'])
+    with _poke_pending_lock:
+        pending = _poke_pending.get(key)
+        # ponytail: 网关无唯一事件ID；秒级时间只能筛掉旧通知，不能证明 call_id 关联。
+        # 同 key 重叠时两次都不采信；有唯一ID后才可精确配对，不缓存无人等待的通知。
+        if (pending is not None and not pending['ambiguous'] and pending['facts'] is None
+                and facts['sender_id'] == facts['self_id']
+                and float(facts['time'] or 0) > 0 and float(facts['time'] or 0) >= pending['since']):
+            pending['facts'] = facts
+            pending['event'].set()
+
+
+def _wait_poke(pending: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]:
+    if pending is None:
+        return None, '同目标并发或账号信息不足，详情无法对应本次提交'
+    deadline = time.monotonic() + _POKE_WAIT_SECONDS  # 从 HTTP 成功返回后开始计时。
+    while True:
+        token = outbound.current_operation()
+        try:
+            if token is None:
+                raise outbound.GateClosed('outbound operation binding required')
+            token.gate.check(token)
+        except outbound.GateClosed:
+            return None, '等待详情已停止'
+        with _poke_pending_lock:
+            if pending['ambiguous']:
+                return None, '同目标并发，详情无法对应本次提交'
+            if pending['facts'] is not None:
+                return pending['facts'], ''
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, '详情暂未收到'
+        pending['event'].wait(min(0.05, remaining))
+
+
+def _normalize_poke(event: dict[str, Any]) -> dict[str, Any] | None:
+    facts = _poke_facts(event)
+    if facts is None or facts['sender_id'] == facts['self_id']:
+        return None
+    from uuid import uuid4
+    uid, where = facts['sender_id'], facts['where']
+    is_group = where.startswith('group:')
+    group = where.split(':', 1)[1] if is_group else ''
+    ts = int(float(facts['time'] or 0) * 1000)
+    text = _poke_text(facts)
+    return dict(where=where, uid=str(uid), 名字=str(uid), text=text, 含点名文本=text,
+                at_me=True, 是群=is_group, message_id='poke:' + uuid4().hex,
+                event_type='poke', group_id=str(group) if is_group else '',
+                ts_ms=ts if ts > 0 else now_ms(), 图片=[], 图片是表情=[], 引用id='',
+                视频=[], 文件=[], 原始段=[])
+
+
 def normalize(event: Any, *, voice: Any = _NO_VOICE) -> dict[str, Any] | None:
     """把 OneBot 事件翻译成竹鸟的话。不是聊天消息返回 None。
 
     voice：首条语音的转写文本；None 表示问过没转成，哨兵表示没去问。
     """
+    if isinstance(event, dict) and event.get('post_type') == 'notice':
+        return _normalize_poke(event)
     if not isinstance(event, dict) or event.get("post_type") != "message":
         return _touch_beat(event)
     is_group = event.get("message_type") == "group"
     segs = _segments(event.get("message"))
     uid = str(event.get("user_id") or "")
+    sender = event.get('sender')
+    sender = sender if isinstance(sender, dict) else {}
+    self_id = _strict_id(event.get('self_id'))
     at_me = False
+    has_mention = False
     parts: list[str] = []
     display_parts: list[str] = []
     images: list[str] = []
@@ -624,6 +834,8 @@ def normalize(event: Any, *, voice: Any = _NO_VOICE) -> dict[str, Any] | None:
     ref_id = ""
     videos: list[dict] = []
     records = 0
+    from .qq_file_attachments import metadata as file_metadata, display as file_display
+    files, file_ids = [], set()
     if isinstance(segs, list):
         for s in segs:
             if not isinstance(s, dict):
@@ -636,7 +848,9 @@ def normalize(event: Any, *, voice: Any = _NO_VOICE) -> dict[str, Any] | None:
             if kind == "text":
                 parts.append(str(data.get("text") or ""))
             elif kind == "at":
-                display_parts.append(mention_text(data))
+                has_mention = True
+                display_parts.append(mention_text(data, self_id=self_id, sender_id=uid,
+                                                  sender_card=sender.get('card') if is_group else None))
                 if str(data.get("qq") or "") == ONLINE["qq号"]:
                     at_me = True
             elif kind in ("image", "mface"):
@@ -650,7 +864,13 @@ def normalize(event: Any, *, voice: Any = _NO_VOICE) -> dict[str, Any] | None:
                 parts.append("[视频，尚未查看]")
                 videos.append({'url': str(data.get('url') or '')})
             elif kind == "file":
-                parts.append("[文件]")
+                fid = str(data.get('file_id') or data.get('id') or '')
+                if not fid or fid not in file_ids:
+                    info = file_metadata(data)
+                    files.append(info)
+                    parts.append(file_display(info))
+                if fid:
+                    file_ids.add(fid)
             elif kind in ("forward", "node"):
                 parts.append("[合并转发聊天记录]")
             elif kind == "face":
@@ -667,18 +887,22 @@ def normalize(event: Any, *, voice: Any = _NO_VOICE) -> dict[str, Any] | None:
     from .config import get_config
 
     text = "".join(parts).strip()
-    if not text and at_me:
-        # 纯协议点名保留事实描述；在签发消息凭证前完成。
-        text = "（对方点名了你，没有附带文字）"
-    # 本轮正文里的名字和 @ 同等；引用、转发及发送者昵称不参与点名。
+    # Only the original body can match the bot's name; neither a display name
+    # nor fallback wording can make a non-self mention count as a direct mention.
     at_me = at_me or any(name and name in text for name in (get_config().bot_name, "小鸟"))
-    sender = event.get("sender") or {}
+    if not text and at_me:
+        text = "（对方点名了你，没有附带文字）"
+    elif not text and is_group and has_mention:
+        # Keep the ordinary group pipeline; store and prove only neutral text,
+        # not the display label or its QQ target.
+        text = "（消息只有 QQ 点名，没有附带文字）"
     try:
         ts = int(float(event.get("time") or 0) * 1000)
     except (TypeError, ValueError):
         ts = 0
     return {
         "where": (f"group:{event.get('group_id')}" if is_group else f"private:{uid}"),
+        "_mention_self_id": self_id,  # Only for low-authority quote/forward rendering.
         "uid": uid,
         "名字": str(sender.get("card") or sender.get("nickname") or ""),
         "text": text,
@@ -691,7 +915,10 @@ def normalize(event: Any, *, voice: Any = _NO_VOICE) -> dict[str, Any] | None:
         "图片是表情": image_faces,
         "引用id": ref_id,
         "视频": videos,
-        "原始段": segs if isinstance(segs, list) else [],
+        "文件": files,
+        "原始段": [({'type': 'file', 'data': file_metadata(s.get('data') or {})}
+                    if isinstance(s, dict) and s.get('type') == 'file' and isinstance(s.get('data'), dict)
+                    else s) for s in segs] if isinstance(segs, list) else [],
     }
 
 
@@ -745,7 +972,7 @@ class OneBotClient:
         self._transport_closed = False
         self._on_incoming = on_incoming
         self._on_request = on_request
-        self._http = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=0.7))
+        self._http = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=0.7), mounts=_LOCAL_DIRECT)
         self._task: asyncio.Task | None = None
         self._ws: Any = None
         self._closing = False
@@ -803,8 +1030,8 @@ class OneBotClient:
         text = got.get("text") if isinstance(got, dict) else None
         return text.strip() if isinstance(text, str) and text.strip() else None
 
-    async def _fetch_quote(self, message_id: str, *, where_key: str = '') -> dict[str, Any]:
-        """把被引用的那条捞出来（LLBot 的 get_msg）。拿不到就给空 dict。"""
+    async def _fetch_quote(self, message_id: str, *, where_key: str = '', self_id: Any = None) -> dict[str, Any]:
+        """捞取并验证引用；转发独立保留有限预览，不挤进引用摘要。"""
 
         msg = await self.call("get_msg", message_id=str(message_id))
         if not isinstance(msg, dict):
@@ -842,9 +1069,17 @@ class OneBotClient:
                                    if account == me and mid == str(message_id)}
                     if domains != {where_key}:
                         return {}  # Sender=self alone cannot prove the private peer.
-        sender = msg.get("sender") or {}
+        sender = msg.get('sender')
+        sender = sender if isinstance(sender, dict) else {}
+        display_self_id = _strict_id(self_id) or _strict_id(msg.get('self_id'))
         who = str(sender.get("card") or sender.get("nickname") or sender.get("user_id") or "")
         raw = _segments(msg.get("message"))
+        forwarded: dict[str, Any] = {}
+        if isinstance(raw, list) and any(
+                isinstance(s, dict) and s.get('type') in ('forward', 'node') for s in raw[:200]):
+            from .forward_messages import receive
+            forwarded = {'where': where_key, '原始段': raw, '_mention_self_id': display_self_id}
+            await receive(forwarded, self.call)
         # 只在身份核验通过后、且引用的确有语音时才问转写。
         voice: Any = _NO_VOICE
         if isinstance(raw, list) and any(
@@ -866,10 +1101,13 @@ class OneBotClient:
                 if s.get("type") == "text":
                     bits.append(str(data.get("text") or ""))
                 elif s.get("type") == "at":
-                    bits.append(mention_text(data))
+                    bits.append(mention_text(data, self_id=display_self_id, sender_id=msg.get('user_id'),
+                                             sender_card=sender.get('card') if kind == 'group' else None))
                 elif s.get("type") == "record":
                     records += 1
                     bits.append(_voice_placeholder(records, voice))
+                elif s.get("type") in ("forward", "node"):
+                    bits.append("[合并转发聊天记录]")
                 elif s.get("type") == "video":
                     bits.append("[视频，尚未查看]")
                     videos.append({'url': str(data.get('url') or '')})
@@ -891,7 +1129,8 @@ class OneBotClient:
             author = ""  # 平台字段冲突时不猜作者；会话来源检查仍以上述规则为准。
         return {"id": str(message_id), "uid": author,
                 "谁": who, "内容": truncate(content, 200),
-                "图片": images, "图片是表情": image_faces, "视频": videos}
+                "图片": images, "图片是表情": image_faces, "视频": videos,
+                **({key: forwarded[key] for key in ('合并转发', '转发图片')} if forwarded else {})}
 
     async def _run(self) -> None:
         if self._receive_operation is not None:
@@ -903,6 +1142,7 @@ class OneBotClient:
 
     async def _receive_loop(self) -> None:
         import websockets
+        from .config import get_config
 
         backoff = 1.0
         while not self._closing:
@@ -927,7 +1167,8 @@ class OneBotClient:
                         _touch_beat(event)
                         if event.get("post_type") == "notice":
                             _receive_self_ban(event)
-                            continue
+                            if event.get('notice_type') != 'notify' or event.get('sub_type') != 'poke':
+                                continue
                         if event.get("post_type") == "request":
                             # 申请（好友/群）只投给独立回调；校验和通知都在
                             # request_notifications 里，聊天链路一点不碰。
@@ -945,6 +1186,15 @@ class OneBotClient:
                             _SEEN_ORDER.append(mid)
                             if len(_SEEN_ORDER) > _SEEN_CAP:
                                 _SEEN_MIDS.discard(_SEEN_ORDER.popleft())
+                        group_message = event.get("post_type") == "message" and event.get("message_type") == "group"
+                        group_poke = (event.get("post_type") == "notice" and event.get("notice_type") == "notify"
+                                      and event.get("sub_type") == "poke" and event.get("group_id"))
+                        if (group_message or group_poke) and str(event.get("group_id")) in get_config().get("qq_disabled_groups", []):
+                            continue
+                        facts = _poke_facts(event)
+                        if facts is not None and facts['sender_id'] == facts['self_id']:
+                            _deliver_poke(facts)
+                            continue  # 只交给当前工具等待器；无人等待或迟到直接丢弃，不共享、不入队。
                         # ponytail: 转写沿收件链串行等待；语音密集影响收件时再改为有序异步队列。
                         voice: Any = _NO_VOICE
                         if event.get("post_type") == "message":
@@ -961,13 +1211,17 @@ class OneBotClient:
                             ref = str(incoming.get("引用id") or "")
                             if ref:
                                 try:
-                                    incoming["引用"] = await self._fetch_quote(ref, where_key=str(incoming.get('where') or ''))
+                                    incoming["引用"] = await self._fetch_quote(
+                                        ref, where_key=str(incoming.get('where') or ''),
+                                        self_id=incoming.get('_mention_self_id'))
                                 except Exception:  # noqa: BLE001
                                     log.debug("取引用失败（%s）", ref, exc_info=True)
                             if self._closing:
                                 break
                             from .video_attachments import receive as receive_videos
                             receive_videos(incoming)
+                            from .qq_file_attachments import receive as receive_files
+                            receive_files(incoming, event)
                             try:
                                 self._on_incoming(incoming)
                             except Exception:  # noqa: BLE001 - 上层错不能拽断连接
@@ -1032,7 +1286,23 @@ class OneBotClient:
         kind, target = split_where(where_key)
         if not kind or not str(text or "").strip():
             return False
-        segs: list[dict[str, Any]] = [seg_reply(reply_to)] if str(reply_to or "").strip() else []
+        segs: list[dict[str, Any]] = []
+        if reply_to is not None and reply_to != "":
+            if not _message_id(reply_to):
+                error = _reply_error(where_key, reply_to, None, me='')
+                return _reply_blocked(error) if detailed else False
+            try:
+                msg = await self.call("get_msg", message_id=_message_id(reply_to))
+            except (outbound.GateClosed, BudgetExceeded):
+                raise
+            except Exception:  # Lookup failure must never degrade to an unquoted send.
+                msg = None
+            with _SENT_QUOTES_LOCK:
+                sent_quotes = tuple(_SENT_QUOTES)
+            error = _reply_error(where_key, reply_to, msg, me=str(ONLINE['qq号'] or ''), sent_quotes=sent_quotes)
+            if error:
+                return _reply_blocked(error) if detailed else False
+            segs.append(seg_reply(_message_id(reply_to)))
         segs.append(seg_text(str(text)))
         params: dict[str, Any] = {"message": segs}
         params["group_id" if kind == "group" else "user_id"] = int(target)
@@ -1197,6 +1467,8 @@ def status() -> dict[str, Any]:
 
 # -- 同步桥：httpx 同步客户端，给工具用（工具跑在 to_thread 里）---------------
 
+# 本机 OneBot 直连；远端网关仍沿用 HTTPX 原有代理配置。
+_LOCAL_DIRECT = {f'all://{host}': None for host in ('127.0.0.1', 'localhost', '[::1]')}
 _sync: httpx.Client | None = None
 _sync_lock = threading.Lock()
 _sync_users = 0
@@ -1207,7 +1479,7 @@ def _sync_transport():
     global _sync, _sync_users
     with _sync_lock:
         if _sync is None:
-            _sync = httpx.Client(timeout=httpx.Timeout(15.0, connect=0.7))
+            _sync = httpx.Client(timeout=httpx.Timeout(15.0, connect=0.7), mounts=_LOCAL_DIRECT)
         transport = _sync
         _sync_users += 1
     try:
@@ -1252,7 +1524,7 @@ def _receipt(data: Any) -> dict[str, Any]:
               and data["retcode"] != 0):
             status = "rejected"
     text = {"blocked": "策略或额度阻断，本次未提交。",
-            "confirmed": "已取得发送确认。", "not_sent": "连接未建立或未取得连接，本次未提交。", 
+            "confirmed": "已取得发送确认。", "not_sent": "连接未建立或未取得连接，本次未提交。",
             "rejected": "网关明确拒绝本次请求。",
             "unknown": "结果未知，可能已发送；请勿自动重试，先核实结果。"}[status]
     result = {"ok": status == "confirmed", "status": status, "text": text,
@@ -1313,7 +1585,23 @@ def send_text_sync(where_key: str, text: str, *, reply_to: str = "", detailed: b
     kind, target = split_where(where_key)
     if not kind or not str(text or "").strip():
         return False
-    segs: list[dict[str, Any]] = [seg_reply(reply_to)] if str(reply_to or "").strip() else []
+    segs: list[dict[str, Any]] = []
+    if reply_to is not None and reply_to != "":
+        if not _message_id(reply_to):
+            error = _reply_error(where_key, reply_to, None, me='')
+            return _reply_blocked(error) if detailed else False
+        try:
+            msg = call_sync("get_msg", message_id=_message_id(reply_to))
+        except (outbound.GateClosed, BudgetExceeded):
+            raise
+        except Exception:  # Lookup failure must never degrade to an unquoted send.
+            msg = None
+        with _SENT_QUOTES_LOCK:
+            sent_quotes = tuple(_SENT_QUOTES)
+        error = _reply_error(where_key, reply_to, msg, me=str(ONLINE['qq号'] or ''), sent_quotes=sent_quotes)
+        if error:
+            return _reply_blocked(error) if detailed else False
+        segs.append(seg_reply(_message_id(reply_to)))
     segs.append(seg_text(str(text)))
     params: dict[str, Any] = {"message": segs}
     params["group_id" if kind == "group" else "user_id"] = int(target)

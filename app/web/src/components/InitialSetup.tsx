@@ -133,7 +133,7 @@ function SetupDialog() {
         <p className="text-mute">沿用现有管理鉴权。此指引不会自动接管账户、开启自主活动或扩大权限，也不会自动测试上游网络。</p>
         <section aria-label="第一步：模型 API">
           <h3>1 · 模型 API（独立保存）</h3>
-          <p>在下面保存并使用模型方案。密钥留空、历史方案与高级请求设置均沿用已有规则；保存不等于连通性验证。</p>
+          <p>添加服务商，选择或手动输入模型 ID，然后点「保存并使用」启用。也可以从已保存的服务商中选择模型。</p>
           <ModelProfiles />
         </section>
         <section aria-label="第二步：主人身份">

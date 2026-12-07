@@ -28,6 +28,8 @@ BUSINESS_ROUTES = frozenset({
     ('POST', '/api/tasks/{tid}/run'), ('POST', '/api/zb/tasks/{tid}/{动作}'),
     ('POST', '/api/worker/tick'), ('POST', '/api/zb/tick'), ('POST', '/api/proactive/run'),
     ('POST', '/api/zb/owner/study'),
+    ('GET', '/api/zb/groups'), ('POST', '/api/zb/groups/{group_id}'),
+    ('POST', '/api/zb/groups/{group_id}/participation'),
     ('POST', '/api/zb/setup/owner'),
     ('POST', '/api/study'), ('POST', '/api/zb/study/now'), ('POST', '/api/zb/people/{uid}/study'),
     ('POST', '/api/zb/plan'), ('POST', '/api/test/llm'), ('GET', '/api/zb/models/test'),
@@ -36,6 +38,7 @@ BUSINESS_ROUTES = frozenset({
     ('POST', '/api/zb/embedding/selftest'), ('POST', '/api/faces/collect'),
     ('POST', '/api/memory/tidy'), ('POST', '/api/zb/memory/tidy'),
     ('POST', '/api/zb/plugin-settings/{pid}'),
+    ('POST', '/api/zb/image-loras/install'),
     ('POST', '/api/zb/helpers/活'), ('POST', '/api/zb/plugins/{pid}/{action}'),
     ('POST', '/api/zb/plugins/{pid}/{动作}'), ('GET', '/api/qq'),
     ('POST', '/api/zb/commissions/{cid}'),
@@ -49,6 +52,13 @@ BUSINESS_ROUTES = frozenset({
     ('POST', '/api/zb/activity-notes'),
     ('PUT', '/api/zb/activity-notes/{note_id}'),
     ('DELETE', '/api/zb/activity-notes/{note_id}'),
+    # 日历/每周课表写入口；GET 纯读不登记。
+    ('POST', '/api/zb/planner/events'),
+    ('PUT', '/api/zb/planner/events/{item_id}'),
+    ('DELETE', '/api/zb/planner/events/{item_id}'),
+    ('POST', '/api/zb/planner/classes'),
+    ('PUT', '/api/zb/planner/classes/{item_id}'),
+    ('DELETE', '/api/zb/planner/classes/{item_id}'),
     # 工作现场管理入口：发/撤授权、建工作回合、请求停止（GET 纯读不登记）
     ('POST', '/api/zb/work-scene/authorization'),
     ('POST', '/api/zb/work-scene/authorization/{grant_id}/revoke'),
@@ -58,7 +68,9 @@ BUSINESS_ROUTES = frozenset({
     ('POST', '/api/zb/task-scene/{tid}/{action}'),
     # 模型方案：保存并应用 / 激活都会改全局 llm_* 配置，关停期拒绝写（GET 纯读不登记）
     ('POST', '/api/zb/models/profiles'),
+    ('POST', '/api/zb/models/profiles/discover'),
     ('POST', '/api/zb/models/profiles/{profile_id}/activate'),
+    ('DELETE', '/api/zb/models/profiles/{profile_id}'),
     # 本地私聊：读历史与读附件是纯读，但同样走 ManualRoute 的准入与关闭期检查；
     # 写消息/上传附件是业务动作（自己还会再验 header 口令）。
     ('GET', '/api/zb/private-chat'),

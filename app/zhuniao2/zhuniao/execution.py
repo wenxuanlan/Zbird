@@ -22,18 +22,28 @@ from . import work_grants
 
 
 class BudgetExceeded(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason_code: str = ""):
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 class Budget:
     # 默认独立预算保留 calls/tokens 硬上限；ContinuousBudget 只留 deadline/cancel。
     _hard_caps = True
 
-    def __init__(self, calls: int = 24, tokens: int = 500_000, seconds: float | None = 300, *, monotonic=time.monotonic):
+    def __init__(self, calls: int = 24, tokens: int = 500_000, seconds: float | None = 300, *, monotonic=time.monotonic,
+                 hard_deadline: float | None = None, on_resume: Callable[[float], None] | None = None):
         if type(calls) is not int or calls < 1 or type(tokens) is not int or tokens < 1:
             raise ValueError('positive integer calls/tokens required')
         if seconds is not None and (type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0):
             raise ValueError('positive finite seconds or None required')
+        if hard_deadline is not None and (type(hard_deadline) not in (int, float) or not math.isfinite(hard_deadline)):
+            raise ValueError('finite hard_deadline or None required')
+        self.hard_deadline = hard_deadline
+        self._on_resume = on_resume
+        self._suspend_depth = 0
+        self._suspend_started: float | None = None
+        self._suspended_seconds = 0.0
         self.calls_limit, self.tokens_limit = calls, tokens
         self.monotonic = monotonic
         self.deadline = None if seconds is None else monotonic() + seconds
@@ -47,10 +57,46 @@ class Budget:
             return self._remaining()
 
     def _remaining(self) -> float:
-        remaining = math.inf if self.deadline is None else self.deadline - self.monotonic()
-        if self._cancelled or remaining <= 0:
-            raise BudgetExceeded('execution cancelled or time budget exhausted')
-        return remaining
+        now = self.monotonic()
+        if self._cancelled:
+            raise BudgetExceeded('execution cancelled or time budget exhausted', reason_code='cancelled')
+        elapsed = 0.0 if self._suspend_started is None else max(0.0, now - self._suspend_started)
+        remaining = math.inf if self.deadline is None else self.deadline + elapsed - now
+        hard_left = math.inf if self.hard_deadline is None else self.hard_deadline - now
+        if min(remaining, hard_left) <= 0:
+            raise BudgetExceeded('execution cancelled or time budget exhausted', reason_code='deadline')
+        return hard_left if self._suspend_depth else min(remaining, hard_left)
+
+    @property
+    def suspended_seconds(self) -> float:
+        """Total excluded time, including the current unsettled outer suspension."""
+        with self._lock:
+            elapsed = 0.0 if self._suspend_started is None else max(0.0, self.monotonic() - self._suspend_started)
+            return self._suspended_seconds + elapsed
+
+    @contextmanager
+    def suspend_deadline(self):
+        """Exclude actual elapsed time from the relative deadline, never hard limits."""
+        with self._lock:
+            self._remaining()  # Never revive an expired or cancelled budget.
+            if not self._suspend_depth:
+                self._suspend_started = self.monotonic()
+            self._suspend_depth += 1
+        try:
+            yield
+        finally:
+            elapsed = None
+            with self._lock:
+                self._suspend_depth -= 1
+                if not self._suspend_depth:
+                    elapsed = max(0.0, self.monotonic() - self._suspend_started)
+                    self._suspend_started = None
+                    self._suspended_seconds += elapsed
+                    if self.deadline is not None:
+                        self.deadline += elapsed
+            # Never call runtime/DB code under the budget lock.
+            if elapsed is not None and self._on_resume is not None:
+                self._on_resume(elapsed)
 
     def cancel(self) -> None:
         with self._lock:
@@ -93,8 +139,9 @@ class ContinuousBudget(Budget):
 
     _hard_caps = False
 
-    def __init__(self, *, seconds: float | None, monotonic=time.monotonic):
-        super().__init__(seconds=seconds, monotonic=monotonic)
+    def __init__(self, *, seconds: float | None, monotonic=time.monotonic,
+                 hard_deadline: float | None = None, on_resume: Callable[[float], None] | None = None):
+        super().__init__(seconds=seconds, monotonic=monotonic, hard_deadline=hard_deadline, on_resume=on_resume)
 
     def reserve(self, payload: dict[str, Any], output_tokens: int) -> object:
         if type(output_tokens) is not int or output_tokens < 1:
@@ -299,7 +346,7 @@ def chat_task_context(snapshot: ExecutionContext, current_policy: ExecutionConte
                    budget=ContinuousBudget(seconds=None, monotonic=monotonic))
 
 
-WORK_GRANT_PREFIX = 'owner:work-grant:' 
+WORK_GRANT_PREFIX = 'owner:work-grant:'
 """工作授权预授权上下文的 approval_source 前缀，后缀是 grant id；模型工具按它分流。"""
 
 
@@ -310,8 +357,8 @@ def preauthorized_context(grant_id: str, *, owner: str, session_id: str,
     有效性按 grant.tools 逐个 require 判定；命令无需额外风险确认或文件权限档位。
     文件写操作仍复核权限档位签发时间。
     grants 只取已经注册的工具，一个都没有就拒绝。每次 permits 都重新查库，所以撤销、
-    到期、身份不符、授权范围外都当场失效，narrow/child 继承同一道 guard 也绕不过去
-    （child 仍按原样清掉 danger 批准）。授权只决定「允许启动这条命令」，不是 OS 沙箱，
+    到期、身份不符、授权范围外都当场失效，narrow/child 继承同一道 guard 也绕不过去。
+    授权只决定「允许启动这条命令」，不是 OS 沙箱，
     也不把 scope_note 当执行边界；到期/撤销只挡新的启动，不会自动杀掉已在跑的进程。
     """
     from . import work_authorization

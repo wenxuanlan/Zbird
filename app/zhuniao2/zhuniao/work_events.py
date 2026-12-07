@@ -13,7 +13,7 @@ from . import db
 from .textutil import now_ms, truncate
 
 KINDS = frozenset({"tool_start", "tool_result", "progress", "context_compressed", "subagent_message",
-                   "message_received", "turn_input", "message_sent"})
+                   "message_received", "input_prepare", "turn_input", "message_sent"})
 MAX_TEXT = 2000
 
 # 工作现场只留最近 5 天：不跑定时清理，下一次写入时在同一事务里顺带淘汰更早的行。

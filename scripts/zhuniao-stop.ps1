@@ -1,4 +1,4 @@
-# 竹鸟 2.0 · 关闭；无法证明归属的实例保留，不按名称强杀。
+﻿# 竹鸟 2.0 · 关闭；无法证明归属的实例保留，不按名称强杀。
 # 已退役：模型代理 8890 与帮手接线员（tools\dsh-relay.mjs）。
 #   全停不再碰这两个旧引擎（本次也没有进程操作授权）；显式传 -Component proxy/relay
 #   只给出退役说明，不枚举、不停止。-KeepProxy 只兼容旧命令行，不起作用。
@@ -6,11 +6,13 @@ param(
   [switch]$KeepProxy,   # 已退役：只兼容旧命令行，模型代理不再由这里停止
   [switch]$KeepLLBot,
   [switch]$只看,
-  [ValidateSet('all','service','worker','relay','proxy','gateway','voice')][string]$Component = 'all',
+  [ValidateSet('all','service','worker','relay','proxy','gateway','voice','comfy')][string]$Component = 'all',
   [ValidateRange(0,5)][int]$DelaySeconds = 0,
   # 语音工具的绑定地址由程序从插件设置传入；不给就不猜（保留并报明）。
   [string]$VoiceHost = '',
   [int]$VoicePort = 0,
+  [string]$ComfyHost = '',
+  [int]$ComfyPort = 0,
   [switch]$ResultJson
 )
 
@@ -26,6 +28,7 @@ if ($只看) {
   Write-Output '模型代理 8890 / 帮手接线员：已退役，全停不碰；本次不做任何旧引擎进程操作'
   Write-Output '耳朵 9222：不停止；任何归属不明/路径不可得/PID 重用/停止失败均不计成功'
   Write-Output '语音工具（GPT-SoVITS）：仅固定 runtime\python.exe + 绝对 api_v2.py + 严格 -a/-p/-c 匹配才停止；地址取不到就保留报明'
+  Write-Output 'ComfyUI：仅固定 venv/base Python + 绝对 main.py + 完整固定参数；127.0.0.1/localhost/::1 地址无效则保留'
   return
 }
 
@@ -42,23 +45,28 @@ function Say($text, $color = 'Gray') {
   try { Add-Content -Path $LogFile -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + '  ' + $text) -Encoding utf8 -ErrorAction Stop } catch {}
 }
 
-function KillBy($filter, $pattern, $label, $exe = '', $entry = '', $tail = '') {
+function KillBy($filter, $pattern, $label, $exe = '', $entry = '', $tail = '', $commandExe = $null, [switch]$allowExited) {
   $stopped = 0
   try { $procs = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop | Where-Object { $_.CommandLine -match $pattern }) }
   catch { $script:retained++; Say "   $label 无法枚举，未停止：$($_.Exception.Message)" 'Yellow'; return 0 }
+  if ($allowExited) { $procs = @($procs | Sort-Object CreationDate -Descending) }
+  if ($null -eq $commandExe) { $commandExe = $exe }
   foreach ($p in $procs) {
     try {
-      # 必须是 node 的第一个脚本参数，不接受注释/别的参数里夹带相同路径。
-      $command = '^\s*(?:"' + [regex]::Escape($exe) + '"|' + [regex]::Escape($exe) + ')\s+(?:"' + [regex]::Escape($entry) + '"|' + [regex]::Escape($entry) + ')(?=\s|$)' + $tail
-      if (-not $exe -or -not $entry -or -not $p.ExecutablePath -or $p.ExecutablePath -ine $exe -or
+      # 首脚本 + 完整 tail；只有 comfy 可传固定 venv/base 白名单，默认仍是单一 exe。
+      $heads = @($commandExe | ForEach-Object { '(?:"' + [regex]::Escape($_) + '"|' + [regex]::Escape($_) + ')' })
+      $command = '^\s*(?:' + ($heads -join '|') + ')\s+(?:"' + [regex]::Escape($entry) + '"|' + [regex]::Escape($entry) + ')(?=\s|$)' + $tail
+      if (-not $exe -or -not $entry -or -not $p.ExecutablePath -or -not (@($exe) -icontains $p.ExecutablePath) -or
           -not $p.CreationDate -or $p.CommandLine -notmatch $command) { throw '无法证明归属（路径/入口/创建时间不匹配或不可得）' }
       $fresh = @(Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ProcessId)" -ErrorAction Stop)
+      # 仅 comfy：原始完整身份通过后，已退出的 venv 垫片不误报失败；查询错误绝不算退出。
+      if ($allowExited -and $fresh.Count -eq 0) { continue }
       if ($fresh.Count -ne 1 -or $fresh[0].CreationDate -ne $p.CreationDate -or
           $fresh[0].ExecutablePath -ine $p.ExecutablePath -or $fresh[0].CommandLine -cne $p.CommandLine) { throw '实例已退出、PID 重用或身份变化' }
       $process = Get-Process -Id $p.ProcessId -ErrorAction Stop
       # CIM CreationDate 截断到微秒；只统一精度，不允许任意时间窗口。
       $ticks = $process.StartTime.ToUniversalTime().Ticks
-      if (($ticks - ($ticks % 10)) -ne $p.CreationDate.ToUniversalTime().Ticks -or $process.Path -ine $exe) { throw '进程对象身份不匹配或路径不可得' }
+      if (($ticks - ($ticks % 10)) -ne $p.CreationDate.ToUniversalTime().Ticks -or $process.Path -ine $p.ExecutablePath) { throw '进程对象身份不匹配或路径不可得' }
       # ponytail: 复核后仍存在并发退出窗口；不宣称检查与停止完全原子，不按 PID 重试。
       Stop-Process -InputObject $process -Force -ErrorAction Stop
       if (-not $process.WaitForExit(1000)) { throw '停止请求后未确认退出' }
@@ -241,6 +249,42 @@ if ($Component -in @('all','voice')) {
   } else {
     $VOICE_TAIL = '\s+-a\s+' + [regex]::Escape($voiceHost) + '\s+-p\s+' + $voicePort + '\s+-c\s+(?:"' + [regex]::Escape($VOICE_CONF) + '"|' + [regex]::Escape($VOICE_CONF) + ')\s*$'
     KillBy "Name='python.exe'" 'api_v2\.py' '语音工具（GPT-SoVITS）' $VOICE_PY $VOICE_ENTRY $VOICE_TAIL | Out-Null
+  }
+}
+if ($Component -in @('all','comfy')) {
+  # 固定安装/固定 base（静态 pyvenv.cfg 已核验）；绝不按任意 pyvenv 配置扩白名单。
+  $COMFY_PY = Join-Path $ROOT 'tools\ComfyUI\.venv\Scripts\python.exe'
+  $COMFY_BASE = Join-Path $ROOT 'tools\python\cpython-3.12-windows-x86_64-none\python.exe'
+  $COMFY_ENTRY = Join-Path $ROOT 'tools\ComfyUI\main.py'
+  try {
+    $comfyAddr = $ComfyHost
+    $comfyNumber = $ComfyPort
+    if (-not $PSBoundParameters.ContainsKey('ComfyHost') -and -not $PSBoundParameters.ContainsKey('ComfyPort')) {
+      $cfgFile = Join-Path $ROOT 'config\image-generation.json'
+      $url = 'http://127.0.0.1:8188'
+      # 缺文件用默认；已存在但无法读取/解析/非对象，必须拒绝。
+      if (Test-Path -LiteralPath $cfgFile -ErrorAction Stop) {
+        $cfgText = Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8 -ErrorAction Stop
+        if ($cfgText.TrimStart() -notlike '{*') { throw '配置不是对象' }
+        $cfg = $cfgText | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $cfg -or $cfg -isnot [pscustomobject]) { throw '配置不是对象' }
+        if ($cfg.PSObject.Properties.Name -contains 'comfy_url') {
+          if ($cfg.comfy_url -isnot [string]) { throw 'comfy_url 不是字符串' }
+          $url = $cfg.comfy_url
+        }
+      }
+      if ($url -cnotmatch '^http://(localhost|127\.0\.0\.1|\[::1\]):([0-9]{1,5})/?$') { throw '地址无效' }
+      $comfyAddr = $Matches[1]
+      $comfyNumber = [int]$Matches[2]
+      if ($comfyAddr -eq '[::1]') { $comfyAddr = '::1' }
+    }
+    if ($comfyAddr -eq 'localhost') { $comfyAddr = '127.0.0.1' }
+    if ($comfyAddr -cnotin @('127.0.0.1','::1') -or $comfyNumber -lt 1 -or $comfyNumber -gt 65535) { throw '绑定地址无效' }
+    $COMFY_TAIL = '\s+--listen\s+' + [regex]::Escape($comfyAddr) + '\s+--port\s+' + $comfyNumber + '\s+--reserve-vram\s+1\s+--disable-all-custom-nodes\s+--offline\s+--disable-auto-launch(?:\s+--whitelist-custom-nodes\s+anima-role-ref-kv)?\s*$'
+    KillBy "Name='python.exe'" '(?i)ComfyUI[\\/]main\.py|(?:^|\s)["'']?main\.py(?:["'']?\s|$)' 'ComfyUI' @($COMFY_PY,$COMFY_BASE) $COMFY_ENTRY $COMFY_TAIL @($COMFY_PY,$COMFY_BASE) -allowExited | Out-Null
+  } catch {
+    $script:retained++
+    Say '   ComfyUI：地址配置不可用或无效，保留未停' 'Yellow'
   }
 }
 Say "检查结束：停止命令成功 $script:totalStopped；保留/失败 $script:retained；不保证端口已关闭。" 'Yellow'

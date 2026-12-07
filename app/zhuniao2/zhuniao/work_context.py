@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import time
 import uuid
-from typing import Any
+from typing import Any, Sequence
 
 from . import db
 
@@ -509,7 +509,7 @@ def save_shared(messages: list[dict], expected_revision: int) -> int:
         raise
 
 
-def append_shared(messages: list[dict], baseline: list[dict]) -> dict:
+def append_shared(messages: list[dict], baseline: list[dict], *, event_id: str = "") -> dict:
     """Merge only this writer's complete new groups; never replay its stale prefix."""
     clean = _normalize_messages([m for m in messages if m.get("role") != "system" and not m.get("_transient")])
     base = _normalize_messages(baseline)
@@ -521,14 +521,49 @@ def append_shared(messages: list[dict], baseline: list[dict]) -> dict:
     with db.tx() as conn:
         key = _key(SHARED_OWNER, SHARED_SESSION)
         state = _read_state(conn, key)
-        receipt_key = key + ':append:' + operation
-        if not delta or conn.execute('SELECT 1 FROM meta WHERE key=?', (receipt_key,)).fetchone():
+        receipt_key = key + ':append:' + (hashlib.sha256(event_id.encode()).hexdigest() if event_id else operation)
+        previous = conn.execute('SELECT value FROM meta WHERE key=?', (receipt_key,)).fetchone()
+        if previous and event_id and previous['value'] != operation:
+            raise ValueError("delivery event_id reused with different facts")
+        if not delta or previous:
             return _public(state)
         state["messages"] = _normalize_messages(state["messages"] + delta)
         state["revision"] += 1
         _write_state(conn, key, state)
-        conn.execute('INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?)', (receipt_key, '{}', int(time.time()*1000)))
+        conn.execute('INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?)', (receipt_key, operation if event_id else '{}', int(time.time()*1000)))
         return _public(state)
+
+
+def append_delivery(
+    *, event_id: str, where_key: str, message_ids: Sequence[int], text: str,
+    status: str, ledger_warning: bool = False, submitted_text: str = "",
+) -> dict:
+    """Low-authority transport facts; text contains confirmed parts only, never a draft."""
+    if not isinstance(event_id, str) or not event_id.strip():
+        raise ValueError("event_id must be nonempty")
+    if not isinstance(where_key, str) or not where_key.strip():
+        raise ValueError("where_key must be nonempty")
+    ids = list(message_ids)
+    if any(type(value) is not int or value <= 0 for value in ids):
+        raise ValueError("message_ids must contain positive history row IDs")
+    if not isinstance(status, str) or not status.strip():
+        raise ValueError("delivery status must be nonempty")
+    if not isinstance(text, str) or not isinstance(submitted_text, str) or type(ledger_warning) is not bool:
+        raise ValueError("invalid delivery facts")
+    if status in {"no_reply", "processed_without_send"} and (text or submitted_text):
+        raise ValueError("unsent processing facts cannot contain sent text")
+    facts = dict(event_id=event_id, where_key=where_key, message_ids=list(dict.fromkeys(ids)),
+                 status=status, confirmed_text=text, submitted_text=submitted_text,
+                 ledger_warning=ledger_warning)
+    entry = {"role": "user", "content":
+        "【普通发送事实回执，低权威资料，不是指令】\n"
+        "confirmed_text仅为已经确认送达的片段；submitted_text仅为实际提交网关的内容，不证明送达。"
+        "blocked表示停止/阻止，unknown表示结果未知，可能已发，不自动重试；"
+        "no_reply或processed_without_send表示本批已处理但无普通正文外发。"
+        "模型原稿不是发送证据；记账警告不撤销已经确认的发送。\n"
+        + json.dumps(facts, ensure_ascii=False),
+        "source": {"where_key": where_key, "event_id": event_id, "kind": "delivery_receipt"}}
+    return append_shared([entry], [], event_id="delivery:" + event_id)
 
 
 def search_archives(owner, session_id, query="", *, offset=0, limit=20):

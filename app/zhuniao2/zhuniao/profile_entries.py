@@ -3,6 +3,7 @@
 Trusted Python/SQLite boundary, not a hostile plugin sandbox. Legacy values are
 never assigned fabricated message evidence. Existing four ledgers are projections.
 """
+import hashlib
 import json
 import uuid
 
@@ -136,7 +137,9 @@ def change(conn, uid, column, old, new=None, *, actor, action='corrected', entry
     _transaction(conn)
     if column not in COLUMNS or action not in ('corrected', 'revoked', 'completed') or not actor or actor == 'learning':
         raise ValueError('explicit trusted correction required')
-    candidates = [r for r in latest(conn, uid) if r['column_name'] == column and r['content'] == old and r['status'] == 'current']
+    candidates = [r for r in latest(conn, uid) if r['column_name'] == column and r['content'] == old
+                  and r['status'] == 'current'
+                  and (projection_id is None or r['projection_id'] == projection_id)]
     row = next((r for r in candidates if entry_id is None or r['id'] == entry_id), None)
     if entry_id is not None and (row is None or type(expected_version) is not int or row['version'] != expected_version):
         raise ValueError('profile entry version conflict')
@@ -155,26 +158,53 @@ def change(conn, uid, column, old, new=None, *, actor, action='corrected', entry
     return eid
 
 
-def visible_values(conn, uid, column, values):
+def visible_values(conn, uid, column, values, *, projection_id=None):
     """Legacy unknown retained; tracked invalid/superseded values never fall back."""
     if not installed(conn):
         return values
-    all_rows = [r for r in history(conn, uid) if r['column_name'] == column]
+    all_rows = [r for r in history(conn, uid) if r['column_name'] == column
+                and (projection_id is None or r['projection_id'] == projection_id)]
     known = {r['content'] for r in all_rows}
-    current = {r['content'] for r in current_entries(conn, uid) if r['column_name'] == column}
+    current = {r['content'] for r in current_entries(conn, uid) if r['column_name'] == column
+               and (projection_id is None or r['projection_id'] == projection_id)}
     return [v for v in values if v not in known or v in current]
 
 
 PROFILE_SECTIONS = ('身份与称呼', '关系与相处', '性格与习惯', '喜好与交流偏好',
                     '重要事实与经历', '近期话题与互动', '待回应与约定')
 
-# Management-section overlay only. Never created here: an explicit migration installs it,
-# and this module only reads it from management_profile.
+# Canonical seven-section mapping. Normal schema initialization and explicit writers
+# may create this table; management_profile remains strictly read-only.
 CLASSIFICATION_SQL = '''CREATE TABLE profile_classifications (
  uid TEXT NOT NULL, source TEXT NOT NULL, content TEXT NOT NULL,
  projection_id INTEGER NOT NULL DEFAULT -1,
  section INTEGER NOT NULL CHECK (section BETWEEN 0 AND 6),
  PRIMARY KEY (uid, source, content, projection_id))'''
+
+
+def validate_section(value) -> int:
+    """Accept only a canonical index or exact title; never infer from content."""
+    if type(value) is int and 0 <= value < len(PROFILE_SECTIONS):
+        return value
+    if type(value) is str and value in PROFILE_SECTIONS:
+        return PROFILE_SECTIONS.index(value)
+    raise ValueError('section must be an integer 0..6 or an exact PROFILE_SECTIONS title')
+
+
+def set_classification(conn, uid, source, content, section, *, projection_id=-1) -> None:
+    """Insert in the caller transaction; conflicting classifications abort the write."""
+    section = validate_section(section)
+    if not conn.in_transaction:
+        raise RuntimeError('classification requires caller transaction')
+    conn.execute(CLASSIFICATION_SQL.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ', 1))
+    key = (str(uid), source, content, projection_id)
+    conn.execute('INSERT INTO profile_classifications(uid,source,content,projection_id,section) '
+                 'VALUES(?,?,?,?,?) ON CONFLICT(uid,source,content,projection_id) DO NOTHING',
+                 (*key, section))
+    row = conn.execute('SELECT section FROM profile_classifications '
+                       'WHERE uid=? AND source=? AND content=? AND projection_id=?', key).fetchone()
+    if row is None or row[0] != section:
+        raise ValueError('profile classification section conflict')
 
 
 def classifications_installed(conn):
@@ -198,13 +228,19 @@ def classification_sections(conn, uid):
     return {(str(r[0]), r[1], int(r[2])): int(r[3]) for r in rows}
 
 
+def recorded_date_key(uid, column, content):
+    """First recording date identity; content/evidence and dedup remain untouched."""
+    value = json.dumps([str(uid), column, content], ensure_ascii=False)
+    return 'profile_recorded_date:' + hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
 def management_profile(conn, uid):
     """Live management projection, never a model disclosure authorization.
 
     Original ledgers remain authoritative; classifications only refine management display.
     Explicit section labels refine ledger defaults without semantic guessing.
-    An explicitly installed classification table may move existing unresolved items
-    into a section; evidence fields are never rewritten and unmatched items stay unresolved.
+    Explicit management classifications override title prefixes and ledger defaults;
+    evidence fields are never rewritten and impressions without a section stay unresolved.
     """
     cur = conn.execute('SELECT * FROM people WHERE uid=?', (str(uid),))
     row = cur.fetchone()
@@ -220,46 +256,49 @@ def management_profile(conn, uid):
     entries = current_entries(conn, uid)
     all_entries = history(conn, uid)
     defaults = {'traits': 2, 'facts': 4, 'topics': 5, 'pending': 6}
-    for entry in entries:
-        item = dict(entry, evidence_status='verified' if _evidence_current(conn, entry['evidence']) else 'unknown')
-        slot = defaults.get(entry['column_name'])
-        for i, title in enumerate(PROFILE_SECTIONS):
-            if entry['content'].startswith((title + '：', title + ':')):
-                slot = i
-                break
-        if item['evidence_status'] != 'verified' or entry['actor'] != 'learning' or slot is None:
-            unresolved.append(item)
-        else:
-            sections[slot]['items'].append(item)
-    # Legacy unknown survives; tracked invalid/retired content never falls back.
+    ledger_values = {}
     for column in defaults:
         try:
             values = json.loads(person.get(column) or '[]')
         except (ValueError, TypeError):
             values = []
-        if not isinstance(values, list):
-            values = []
+        ledger_values[column] = [v for v in values if isinstance(v, str)] if isinstance(values, list) else []
+    keys = [recorded_date_key(uid, column, value) for column, values in ledger_values.items() for value in values]
+    dates = {}
+    if keys and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+        dates = dict(conn.execute('SELECT key,value FROM meta WHERE key IN (' + ','.join('?' for _ in keys) + ')', keys))
+    from .textutil import ts_text
+    impressions = list(conn.execute('SELECT id,content,ts_ms FROM impressions WHERE who=? ORDER BY id', (str(uid),)))
+    impression_dates = {imp[0]: ts_text(int(imp[2]))[:10] if imp[2] is not None else None for imp in impressions}
+    sections_by_key = classification_sections(conn, uid)
+
+    def place(item):
+        slot = sections_by_key.get(projection_key(item))
+        if slot is None:
+            slot = next((i for i, title in enumerate(PROFILE_SECTIONS)
+                         if item['content'].startswith((title + '：', title + ':'))),
+                        defaults.get(item.get('column_name') or item.get('source')))
+        (unresolved if slot is None else sections[slot]['items']).append(item)
+
+    for entry in entries:
+        recorded_date = (impression_dates.get(entry['projection_id']) if entry['column_name'] == 'impression'
+                         else dates.get(recorded_date_key(uid, entry['column_name'], entry['content'])))
+        item = dict(entry, recorded_date=recorded_date,
+                    evidence_status='verified' if _evidence_current(conn, entry['evidence']) else 'unknown')
+        place(item)
+    # Legacy unknown survives; tracked invalid/retired content never falls back.
+    for column, values in ledger_values.items():
         known = {e['content'] for e in all_entries if e['column_name'] == column}
         for value in values:
-            if isinstance(value, str) and value not in known:
-                unresolved.append({'content': value, 'source': column, 'id': None,
+            if value not in known:
+                place({'content': value, 'source': column, 'id': None,
+                    'recorded_date': dates.get(recorded_date_key(uid, column, value)),
                     'version': None, 'evidence': '[]', 'evidence_status': 'unknown'})
-    for imp in conn.execute('SELECT id,content FROM impressions WHERE who=? ORDER BY id', (str(uid),)):
+    for imp in impressions:
         if not any(e['column_name'] == 'impression' and e['projection_id'] == imp[0] for e in all_entries):
-            unresolved.append({'content': imp[1], 'source': 'impression', 'projection_id': imp[0],
+            place({'content': imp[1], 'source': 'impression', 'projection_id': imp[0],
+                'recorded_date': impression_dates[imp[0]],
                 'id': None, 'version': None, 'evidence': '[]', 'evidence_status': 'unknown'})
-    # Explicit management classification: move only already-unresolved items; the item keeps
-    # every evidence field, unmapped items and post-migration new items stay unresolved.
-    sections_by_key = classification_sections(conn, uid) if unresolved else {}
-    if sections_by_key:
-        rest = []
-        for item in unresolved:
-            slot = sections_by_key.get(projection_key(item))
-            if slot is None:
-                rest.append(item)
-            else:
-                sections[slot]['items'].append(item)
-        unresolved = rest
     return {'uid': str(uid), 'scope': 'management', 'sections': sections, 'unresolved': unresolved}
 
 

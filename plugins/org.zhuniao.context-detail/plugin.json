@@ -4,5 +4,6 @@
   "version": "1.0.0",
   "description": "在已绑定工作会话的归档中只读检索原文细节，返回短片段与续扫位置。",
   "entry": "main.py",
-  "enabled": true
+  "enabled": true,
+  "开关": true
 }

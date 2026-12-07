@@ -2,7 +2,9 @@
 
 No IO, tasks, waiters, clocks or locks; NOT thread-safe. The integration owner creates
 exactly ``workers`` workers and calls finish only after real work has stopped.
-Pending budgets exclude running; a batch can hold up to pending_global items in one
+Pending admission budgets exclude active batches but include parked batches; parked
+batches still count as running until finish (suspend never frees their identity/bytes).
+A batch can hold up to pending_global items in one
 running slot, so conservatively resident count <= pending_global * (workers + 1) and
 encoded payload <= pending_bytes * (workers + 1) (the current owner is fully serial,
 hence smaller in practice, but the queue itself is generic). This is a bound, not a
@@ -213,6 +215,7 @@ class InboundQueue:
         self._pending: dict[str, deque[Lease]] = {}
         self._ready: deque[str] = deque()
         self._active: dict[str, tuple[Lease, ...]] = {}
+        self._parked: dict[Lease, tuple[Lease, ...]] = {}
         self._count = self._bytes = self._running_bytes = 0
         self._accepting = True
 
@@ -236,12 +239,13 @@ class InboundQueue:
         size = len(encoded)
         global_cap = limits.pending_global - (0 if is_command else limits.command_reserve_global)
         chat_cap = limits.pending_per_chat - (0 if is_command else limits.command_reserve_per_chat)
-        if self._count >= global_cap:
+        parked = [item for batch in self._parked.values() for item in batch]
+        if self._count + len(parked) >= global_cap:
             return reject('pending_global', size)
         queue = self._pending.get(chat_key)
-        if (len(queue) if queue else 0) >= chat_cap:
+        if (len(queue) if queue else 0) + sum(item.chat_key == chat_key for item in parked) >= chat_cap:
             return reject('pending_per_chat', size)
-        if self._bytes + size > limits.pending_bytes:
+        if self._bytes + sum(item.size_bytes for item in parked) + size > limits.pending_bytes:
             return reject('pending_bytes', size)
         if queue is None:
             queue = self._pending[chat_key] = deque()
@@ -266,48 +270,48 @@ class InboundQueue:
         self._running_bytes += lease.size_bytes
         return lease
 
-    def take_batch(self, *, ready=None, compatible=None) -> tuple[Lease, ...]:
+    def take_batch(self, *, ready=None, compatible=None, limit=None, score=None) -> tuple[Lease, ...]:
         """一次领走同一会话的一批（默认单条）；ready/compatible 由调用方按业务判断。
 
+        score(chat_key, frozen_pending) 可选，分数最高的 ready 会话先领取；同分保持原顺序。
         ready(chat_key, head_lease) 说这条会话现在能不能处理；
         compatible(first, next) 说下一条能不能并进首条这一批（每条都跟首条比，
         不做邻接链，避免不同来源被 Linked 进同一批）。
         """
 
-        if (ready is not None and not callable(ready)) or (compatible is not None and not callable(compatible)):
-            raise ValueError('ready/compatible must be callable or None')
+        if any(fn is not None and not callable(fn) for fn in (ready, compatible, score)):
+            raise ValueError('ready/compatible/score must be callable or None')
         if len(self._active) >= self._limits.workers or not self._ready:
             return ()
-        chat = None
-        for _ in range(len(self._ready)):
-            candidate = self._ready[0]
+        candidates = []
+        for candidate in tuple(self._ready):
             queue = self._pending.get(candidate)
-            if not queue:  # 记账不一致的残渣：直接丢掉这条 ready 标记
-                self._ready.popleft()
+            if not queue:
+                self._ready.remove(candidate)
                 continue
             if candidate in self._active:
-                self._ready.rotate(-1)
                 continue
-            if ready is not None:
-                try:
-                    if not ready(candidate, queue[0]):
-                        self._ready.rotate(-1)
-                        continue
-                except Exception:  # noqa: BLE001 - 判断出错就当没准备好，别把别的会话饿死
-                    log.warning('ready 判断出错，跳过这个会话（%s）', candidate, exc_info=True)
-                    self._ready.rotate(-1)
+            try:
+                if ready is not None and not ready(candidate, queue[0]):
                     continue
-            chat = candidate
-            break
-        if chat is None:
+                rank = score(candidate, tuple(queue)) if score is not None else 0
+            except Exception:
+                log.warning('ready/score 判断出错，跳过会话（%s）', candidate, exc_info=True)
+                continue
+            candidates.append((rank, candidate))
+        if not candidates:
             return ()
-        self._ready.popleft()
+        chat = max(candidates, key=lambda item: item[0])[1]
         queue = self._pending[chat]
+        # Freeze the prefix before ownership changes; late arrivals stay pending.
+        frozen = tuple(queue)
+        count = len(frozen) if limit is None else max(1, min(len(frozen), limit(frozen)))
+        self._ready.remove(chat)
         first = queue.popleft()
         batch = [first]
         self._count -= 1
         self._bytes -= first.size_bytes
-        while queue:
+        while queue and len(batch) < count:
             nxt = queue[0]
             try:
                 merge = compatible is not None and bool(compatible(first, nxt))
@@ -327,20 +331,45 @@ class InboundQueue:
         self._running_bytes += sum(item.size_bytes for item in leases)
         return leases
 
+    def suspend(self, lease: Lease) -> FinishResult:
+        """Park the exact active batch without ending its running ownership."""
+        active = self._active.get(lease.chat_key) if type(lease) is Lease else None
+        if not active or active[0] is not lease:
+            return FinishResult(False, 'invalid_or_finished_lease')
+        del self._active[lease.chat_key]
+        self._parked[lease] = active
+        if lease.chat_key in self._pending:
+            self._ready.append(lease.chat_key)
+        return FinishResult(True, 'suspended')
+
+    def resume(self, lease: Lease) -> FinishResult:
+        parked = self._parked.get(lease) if type(lease) is Lease else None
+        if not parked:
+            return FinishResult(False, 'invalid_or_finished_lease')
+        if lease.chat_key in self._active or len(self._active) >= self._limits.workers:
+            return FinishResult(False, 'active_slot_busy')
+        del self._parked[lease]
+        self._active[lease.chat_key] = parked
+        if lease.chat_key in self._ready:
+            self._ready.remove(lease.chat_key)
+        return FinishResult(True, 'resumed')
+
     def finish(self, lease: Lease, *, outcome: str = 'completed') -> FinishResult:
-        """Call in owner finally, but NOT when merely cancelling a live thread await."""
+        """Finish only the exact active or parked batch, after real work stops."""
         if outcome not in ('completed', 'failed', 'cancelled'):
             raise ValueError('unknown finish outcome')
         if type(lease) is not Lease:
             return FinishResult(False, 'invalid_or_finished_lease')
         active = self._active.get(lease.chat_key)
-        if not active or active[0] is not lease:
+        if active and active[0] is lease:
+            del self._active[lease.chat_key]
+            if lease.chat_key in self._pending:
+                self._ready.append(lease.chat_key)
+        else:
+            active = self._parked.pop(lease, None)
+        if not active:
             return FinishResult(False, 'invalid_or_finished_lease')
-        del self._active[lease.chat_key]
-        for item in active:
-            self._running_bytes -= item.size_bytes
-        if lease.chat_key in self._pending:
-            self._ready.append(lease.chat_key)
+        self._running_bytes -= sum(item.size_bytes for item in active)
         return FinishResult(True, outcome)
 
     def close(self, *, clear_pending: bool = False) -> CloseResult:
@@ -361,12 +390,12 @@ class InboundQueue:
             self._pending.clear()
             self._ready.clear()
             self._count = self._bytes = 0
-        return CloseResult(already, cancelled, self._count, len(self._active))
+        return CloseResult(already, cancelled, self._count, len(self._active) + len(self._parked))
 
     def snapshot(self) -> Snapshot:
         return Snapshot(self._accepting, self._count, self._bytes,
-                        len(self._active), self._running_bytes,
-                        len(self._pending.keys() | self._active.keys()), len(self._ready))
+                        len(self._active) + len(self._parked), self._running_bytes,
+                        len(self._pending.keys() | self._active.keys() | {item.chat_key for item in self._parked}), len(self._ready))
 
     def backlog(self) -> tuple[ChatBacklog, ...]:
         """Read-only per-chat view: ids and counts only, no payload/credential bytes.
@@ -375,11 +404,12 @@ class InboundQueue:
         never mutates queue state, so an observer cannot affect delivery.
         """
         chats = []
-        for chat_key in self._pending.keys() | self._active.keys():
+        for chat_key in self._pending.keys() | self._active.keys() | {item.chat_key for item in self._parked}:
             queue = self._pending.get(chat_key)
             active = self._active.get(chat_key)
             chats.append(ChatBacklog(
                 chat_key,
                 tuple(item.message_id for item in queue) if queue else (),
-                tuple(item.message_id for item in active) if active else ()))
+                tuple(item.message_id for batch in ((active,) if active else ()) for item in batch)
+                + tuple(item.message_id for batch in self._parked.values() for item in batch if item.chat_key == chat_key)))
         return tuple(chats)

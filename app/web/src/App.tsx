@@ -5,6 +5,7 @@ import { 桌面, 在软件里 } from './lib/desktop';
 import { PageBoundary, Tag, ToastHost, useToast } from './components/ui';
 import Owner from './pages/Owner';
 import Overview from './pages/Overview';
+import { Calendar, WeeklyTimetable } from './pages/Planner';
 import WorkScene from './pages/WorkScene';
 import Tasks from './pages/Tasks';
 import PrivateChat from './pages/PrivateChat';
@@ -17,6 +18,7 @@ import TempMemory from './pages/TempMemory';
 import GroupEvents from './pages/GroupEvents';
 import Gallery from './pages/Gallery';
 import Faces from './pages/Faces';
+import ImageToolConfig from './pages/ImageToolConfig';
 import Corpus from './pages/Corpus';
 import Logs from './pages/Logs';
 import RawFiles from './pages/RawFiles';
@@ -24,17 +26,20 @@ import Backup from './pages/Backup';
 import Tools from './pages/Tools';
 import Plugins from './pages/Plugins';
 import Power from './pages/Power';
+import GroupSettings from './pages/GroupSettings';
 import Settings from './pages/Settings';
 
 type PageKey =
-  | 'owner' | 'overview' | 'work-scene' | 'tasks' | 'private-chat' | 'people' | 'impressions' | 'diary' | 'surf-notes' | 'self-notes' | 'turns' | 'temp-memory'
-  | 'group-events' | 'gallery' | 'faces' | 'corpus' | 'logs' | 'raw-files' | 'backup'
-  | 'tools' | 'plugins' | 'power' | 'settings';
+  | 'owner' | 'overview' | 'calendar' | 'timetable' | 'work-scene' | 'tasks' | 'private-chat' | 'people' | 'impressions' | 'diary' | 'surf-notes' | 'self-notes' | 'turns' | 'temp-memory'
+  | 'group-events' | 'gallery' | 'faces' | 'image-tool-config' | 'corpus' | 'logs' | 'raw-files' | 'backup'
+  | 'tools' | 'plugins' | 'power' | 'group-settings' | 'settings';
 
 /** 记忆页注册表保留原名与页码；展示顺序由 CHAPTERS 组织。 */
 const MEMORY_PAGES: { key: PageKey; label: string; comp: () => React.ReactElement }[] = [
   { key: 'owner', label: '主人', comp: Owner },
   { key: 'overview', label: '总览', comp: Overview },
+  { key: 'calendar', label: '日历', comp: Calendar },
+  { key: 'timetable', label: '每周课表', comp: WeeklyTimetable },
   { key: 'work-scene', label: '运行现场', comp: WorkScene },
   { key: 'tasks', label: '任务现场', comp: Tasks },
   { key: 'private-chat', label: '私密对话', comp: PrivateChat },
@@ -48,6 +53,7 @@ const MEMORY_PAGES: { key: PageKey; label: string; comp: () => React.ReactElemen
   { key: 'group-events', label: '群事件', comp: GroupEvents },
   { key: 'gallery', label: '图库', comp: Gallery },
   { key: 'faces', label: '表情包库', comp: Faces },
+  { key: 'image-tool-config', label: '生图工具配置', comp: ImageToolConfig },
   { key: 'corpus', label: '知识库', comp: Corpus },
   { key: 'logs', label: '日志', comp: Logs },
   { key: 'raw-files', label: '原始文件', comp: RawFiles },
@@ -59,6 +65,7 @@ const SOFTWARE_PAGES: { key: PageKey; label: string; comp: () => React.ReactElem
   { key: 'tools', label: '工具', comp: Tools },
   { key: 'plugins', label: '插件 · 帮手', comp: Plugins },
   { key: 'power', label: '开关', comp: Power },
+  { key: 'group-settings', label: '群聊配置', comp: GroupSettings },
   { key: 'settings', label: '设置', comp: Settings },
 ];
 
@@ -72,11 +79,11 @@ function initialTheme(): Theme {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 const CHAPTERS: { title: string; latin: string; pages: PageKey[] }[] = [
-  { title: '手札概览', latin: 'Prologue', pages: ['overview', 'work-scene', 'tasks', 'private-chat'] },
+  { title: '手札概览', latin: 'Prologue', pages: ['overview', 'calendar', 'timetable', 'work-scene', 'tasks', 'private-chat'] },
   { title: '人物档案', latin: 'Portraits', pages: ['owner', 'people', 'impressions'] },
   { title: '记忆收藏', latin: 'Memoria', pages: ['diary', 'surf-notes', 'self-notes', 'turns', 'temp-memory', 'group-events', 'corpus'] },
-  { title: '素材图版', latin: 'Specimens', pages: ['gallery', 'faces'] },
-  { title: '工作室', latin: 'Atelier', pages: ['logs', 'raw-files', 'backup', 'tools', 'plugins', 'power', 'settings'] },
+  { title: '素材图版', latin: 'Specimens', pages: ['gallery', 'faces', 'image-tool-config'] },
+  { title: '工作室', latin: 'Atelier', pages: ['logs', 'raw-files', 'backup', 'tools', 'plugins', 'power', 'group-settings', 'settings'] },
 ];
 const bootTheme = initialTheme();
 if (typeof document !== 'undefined') document.documentElement.dataset.theme = bootTheme;
@@ -250,7 +257,7 @@ function App() {
             </div>
             <div className="page-content" data-page={current.key}><PageBoundary key={current.key}><Cur /></PageBoundary></div>
           </main>
-          <footer className="collection-footer"><i>Bambusoideae</i><span>翠竹手札 · 本机自用，不分发</span><a href="#power">运行与开关 →</a></footer>
+          <footer className="collection-footer"><i>Bambusoideae</i><span>翠竹手札 · 本地运行</span><a href="#power">运行与开关 →</a></footer>
         </div>
       </div>
     </ToastHost>

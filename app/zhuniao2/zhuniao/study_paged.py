@@ -1,8 +1,6 @@
 """单库分页消化：按会话游标推进，每轮每个会话最多一页。
 
-启用后 `study.consolidate` 走这里；未启用时本模块不建表、不迁移，legacy 不变。
-启用标记是主库 meta 的 `study_paged_enabled='1'`，由人工执行的
-`python -m zhuniao.study_paged --db ... --floor-ms ... --confirm` 最后写入。
+旧 CLI、启用和运行入口已停用。以下处理语义仅用于理解历史状态和回执。
 
 原子性完全复用 study_batch / study_page：
 - `prepare_page` 固定 expected 游标和这一页的快照；
@@ -21,8 +19,8 @@
 
 失败与重试：
 - 每页失败都按固定码记录 stage/reason、尝试次数、同页 expected/end 身份与
-  next_retry_ms（临时失败退避 60 秒、300 秒）。连续 3 次失败挂起，不再自动重试，
-  等人工 `force`；一个会话失败不影响其它会话。
+  next_retry_ms（退避 60 秒、300 秒）。连续 3 次失败通常挂起；
+  仅 request 阶段的生成/复审异常继续按 300 秒退避重试原页。
 - commit_unknown 仍按原 batch 身份查回执：确认则记成功，查不到锁 unknown，
   后续（含 force）绝不自动重放。
 - `force=True` 是显式人工重试：忽略退避/挂起、重置尝试次数，也绕过分页最小条数；
@@ -37,12 +35,10 @@ invalid_output / review_rejected / expression_prepare）。
 
 from __future__ import annotations
 
-import argparse
 import inspect
 import json
 import sqlite3
 import threading
-import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -295,8 +291,6 @@ def _load_round(conn: sqlite3.Connection) -> dict[str, Any] | None:
             queue.append(key)
     started = data.get("started_ms")
     started_ms = started if _ident(started) is not None else 0
-    if not queue:
-        return None
     return {"started_ms": started_ms, "queue": queue, "bound": bound}
 
 
@@ -325,8 +319,8 @@ def _outline(conn: sqlite3.Connection, floor: int, *,
         id_row = conn.execute(
             f"SELECT MAX(m.id) AS mid FROM {src} AS m "
             "LEFT JOIN study_cursors AS c ON c.where_key = m.where_key "
-            f"WHERE {where} AND m.ts_ms = ? AND {cursor_ok}",
-            [*params, ts],
+            f"WHERE {where} AND m.where_key = ? AND m.ts_ms = ? AND {cursor_ok}",
+            [*params, key, ts],
         ).fetchone()
         mid = _ident(id_row[0]) if id_row is not None else None
         if mid is None:
@@ -376,8 +370,23 @@ def _stage(entry: Any) -> str:
     return str(entry.get("stage") or "") if isinstance(entry, dict) else ""
 
 
+def _extended_retry(entry: Any) -> bool:
+    return (isinstance(entry, dict) and type(entry.get("attempts")) is int
+            and _attempts(entry) >= MAX_ATTEMPTS and entry.get("stage") == "request"
+            and entry.get("reason") in ("generation_exception", "review_model_exception")
+            and _ident(entry.get("ms")) not in (None, 0))
+
+
 def _hung(entry: Any) -> bool:
-    return entry is not None and _attempts(entry) >= MAX_ATTEMPTS
+    return entry is not None and _attempts(entry) >= MAX_ATTEMPTS and not _extended_retry(entry)
+
+
+def _retry_at(entry: Any) -> int:
+    retry = entry.get("next_retry_ms") if isinstance(entry, dict) else None
+    if type(retry) is int and retry > 0:
+        return retry
+    # Older third failures stored a zero deadline when they were suspended.
+    return entry["ms"] + RETRY_BACKOFF_MS[-1] if _extended_retry(entry) else 0
 
 
 def _retry_due(entry: Any, now: int) -> bool:
@@ -387,10 +396,7 @@ def _retry_due(entry: Any, now: int) -> bool:
         return True
     if _hung(entry):
         return False
-    retry = entry.get("next_retry_ms") if isinstance(entry, dict) else None
-    if isinstance(retry, bool) or not isinstance(retry, int) or retry <= 0:
-        return True
-    return retry <= now
+    return _retry_at(entry) <= now
 
 
 def _previous_expected(entry: Any) -> tuple[int, int] | None:
@@ -410,7 +416,7 @@ def _record_failure(failed: dict[str, Any], where_key: str, *, stage: str,
     attempts = 1 if prev is None else _attempts(prev) + 1
     exp = expected or (0, 0)
     tail = end or (0, 0)
-    failed[where_key] = {
+    entry = {
         "stage": str(stage or "unknown"),
         "reason": str(reason or ""),
         "attempts": attempts,
@@ -420,9 +426,34 @@ def _record_failure(failed: dict[str, Any], where_key: str, *, stage: str,
         "end_ts": int(tail[0]),
         "end_id": int(tail[1]),
         "batch_id": str(batch_id or ""),
-        "next_retry_ms": (int(now) + RETRY_BACKOFF_MS[attempts - 1]
-                          if attempts < MAX_ATTEMPTS else 0),
+        "next_retry_ms": 0,
     }
+    if not _hung(entry):
+        delay = RETRY_BACKOFF_MS[min(attempts - 1, len(RETRY_BACKOFF_MS) - 1)]
+        entry["next_retry_ms"] = int(now) + delay
+    failed[where_key] = entry
+
+
+def _round_view(conn: sqlite3.Connection, floor: int, rnd: dict[str, Any] | None,
+                failed: dict[str, Any], unknown: dict[str, Any], now: int,
+                *, force: bool = False, where_key: str = "") -> dict[str, Any]:
+    """只读轮分类；退避保留，挂起/unknown/已耗尽退出，绝不修改游标。"""
+    ready: dict[str, int] = {}
+    retired: list[str] = []
+    for key in rnd["queue"] if rnd is not None else ():
+        forced = force and (not where_key or key == where_key)
+        if key in unknown or (_hung(failed.get(key)) and not forced):
+            retired.append(key)
+            continue
+        count = _count_within(conn, floor, key, rnd["bound"][key])
+        if count <= 0:
+            retired.append(key)
+        elif not forced and not _retry_due(failed.get(key), now):
+            continue
+        else:
+            ready[key] = count
+    return {"ready": ready, "retired": retired,
+            "maintenance_pending": rnd is not None and (not rnd["queue"] or bool(retired))}
 
 
 def _drop(rnd: dict[str, Any], where_key: str) -> None:
@@ -473,12 +504,14 @@ def _persist(conn: sqlite3.Connection, *, rnd: dict[str, Any] | None,
 
 def _empty_backlog() -> dict[str, Any]:
     return {"messages": 0, "chats": 0, "recovery_pending": False,
-            "catchup_messages": 0, "catchup_chats": 0, "retry_due": 0}
+            "catchup_messages": 0, "catchup_chats": 0, "retry_due": 0,
+            "maintenance_pending": False}
 
 
 def _unknown_backlog() -> dict[str, Any]:
     return {"messages": None, "chats": None, "recovery_pending": None,
-            "catchup_messages": None, "catchup_chats": None, "retry_due": None}
+            "catchup_messages": None, "catchup_chats": None, "retry_due": None,
+            "maintenance_pending": None}
 
 
 def backlog() -> dict[str, Any]:
@@ -510,6 +543,7 @@ def backlog() -> dict[str, Any]:
                 rnd = _load_round(conn)
                 inflight = _json_map(_read(conn, INFLIGHT_KEY))
                 now = now_ms()
+                view = _round_view(conn, floor, rnd, failed, unknown, now)
                 msgs = chats = catch_msgs = catch_chats = retry_due = 0
                 for where_key, count in pending:
                     if where_key in unknown:
@@ -521,10 +555,8 @@ def backlog() -> dict[str, Any]:
                         msgs += count
                         chats += 1
                         continue
-                    if where_key not in rnd["queue"]:
-                        # 晚到的新会话/新消息归下一轮，不驱动轻轮。
-                        continue
-                    within = _count_within(conn, floor, where_key, rnd["bound"][where_key])
+                    # 晚到的新会话/新消息归下一轮，不驱动轻轮。
+                    within = view["ready"].get(where_key, 0)
                     if within <= 0:
                         continue
                     if entry is not None:
@@ -538,7 +570,8 @@ def backlog() -> dict[str, Any]:
             return {"messages": msgs, "chats": chats,
                     "recovery_pending": bool(inflight),
                     "catchup_messages": catch_msgs, "catchup_chats": catch_chats,
-                    "retry_due": retry_due}
+                    "retry_due": retry_due,
+                    "maintenance_pending": view["maintenance_pending"]}
     except sqlite3.Error:
         return _unknown_backlog()
 
@@ -648,24 +681,8 @@ def _said_count(products: Any) -> int:
 
 def run(where_key: str = "", *, since_ms: int | None = None,
         force: bool = False, max_turns: int | None = None) -> dict[str, Any]:
-    """跑一轮：每会话最多一页，一页一个事务；一个会话失败不拖累其它会话。
-
-    `where_key` 只筛选本轮真正执行/上报的会话；新轮上界与队列始终按全库积压冻结。
-    `since_ms` 会绕过分页游标，显式拒绝；`max_turns` 作为本轮每页条数上限（合法正整数）。
-    `force=True` 是人工重试：忽略退避与挂起、重置尝试次数、绕过分页最小条数，
-    但 unknown 会话照旧只等人工核验，不自动重放。
-    """
-
-    if since_ms is not None:
-        return _reply("invalid_input")
-    if max_turns is not None and (type(max_turns) is not int or max_turns <= 0):
-        return _reply("invalid_input")
-    if not _ROUND_LOCK.acquire(blocking=False):
-        return _reply("busy")
-    try:
-        return _round(where_key=where_key, force=force, max_turns=max_turns)
-    finally:
-        _ROUND_LOCK.release()
+    """旧生产入口已停用；保留历史状态供只读核验。"""
+    return _reply("retired")
 
 
 def _inflight_entry(prepared: study_page.PreparedPage, *, floor: int) -> dict[str, Any]:
@@ -732,15 +749,18 @@ def _start_round(cfg, *, outline: list[dict[str, Any]], failed: dict[str, Any],
                 reports.append({"会话": key, "跳过": "上次提交结果未知，等人工核验"})
             continue
         prev = failed.get(key)
-        if _hung(prev) and not force:
+        forced = force and visible
+        if _hung(prev) and not forced:
             if visible:
                 reports.append({"会话": key,
                                 "跳过": f"已失败 {MAX_ATTEMPTS} 次挂起，等人工 force 重试"})
             continue
+        if not forced and _extended_retry(prev) and not _retry_due(prev, started_ms):
+            continue
         is_group = key.startswith("group:")
         min_turns = int(cfg.get("study_min_turns_group" if is_group
                                 else "study_min_turns_private", 8))
-        if item["messages"] < min_turns and not force:
+        if item["messages"] < min_turns and not forced:
             if visible:
                 reports.append({"会话": key,
                                 "跳过": f"只有 {item['messages']} 条，不够 {min_turns} 条"})
@@ -778,6 +798,7 @@ def _round(*, where_key: str, force: bool, max_turns: int | None = None) -> dict
         except (batch_api.BatchError, sqlite3.Error):
             return _reply("state_invalid")
 
+        continuing = rnd is not None or bool(inflight)
         reports: list[dict[str, Any]] = []
         last_stage: str | None = None
         success_ms: int | None = None
@@ -833,6 +854,43 @@ def _round(*, where_key: str, force: bool, max_turns: int | None = None) -> dict
         except (batch_api.BatchError, sqlite3.Error):
             return _reply("state_invalid")
 
+        # 任何 scoped/no_input 早退之前先收旧轮；只改轮元数据，失败记录原样保留。
+        try:
+            view = _round_view(conn, floor, rnd, failed, unknown, started,
+                               force=force, where_key=where_key)
+            for wk in view["retired"]:
+                if not where_key or wk == where_key:
+                    if wk in unknown:
+                        reports.append({"会话": wk, "跳过": "上次提交结果未知，等人工核验"})
+                        last_stage = last_stage or "commit_unknown"
+                    elif _hung(failed.get(wk)):
+                        reports.append({"会话": wk, "跳过": f"已失败 {MAX_ATTEMPTS} 次挂起，等人工 force 重试",
+                                        "阶段": _stage(failed[wk])})
+                _drop(rnd, wk)
+            if view["maintenance_pending"]:
+                _persist(conn, rnd=rnd, failed=failed, inflight=inflight)
+            if rnd is not None and not rnd["queue"]:
+                rnd = None
+
+            # 人工指定目标已出旧队：只补这个目标，不重冻/强制其它会话。
+            if force and where_key in unknown and rnd is not None:
+                if not any(r.get("会话") == where_key for r in reports):
+                    reports.append({"会话": where_key, "跳过": "上次提交结果未知，等人工核验"})
+            if force and where_key and where_key not in unknown and scoped:
+                target = scoped[0]
+                if rnd is None and continuing:
+                    rnd = {"started_ms": started, "queue": [], "bound": {}}
+                if rnd is not None and where_key not in rnd["queue"]:
+                    rnd["queue"].append(where_key)
+                    rnd["bound"][where_key] = [target["ts"], target["id"]]
+                    _write(conn, {ROUND_KEY: _dump(rnd)})
+        except (batch_api.BatchError, sqlite3.Error):
+            return _reply("state_invalid", reports=reports)
+
+        # 旧轮/回执收尾当次不得顺带开新轮；新轮仍归下一次时段调度。
+        if rnd is None and continuing and not force:
+            return _reply("no_input", reports=reports, ok=True, success_ms=success_ms)
+
         # 没有本轮要干的活（含 only 别的会话有积压）：不开新轮直接返回。
         if not scoped:
             return _reply("no_input", reports=reports)
@@ -863,24 +921,12 @@ def _round(*, where_key: str, force: bool, max_turns: int | None = None) -> dict
             if bound is None:
                 _drop(rnd, wk)
                 continue
-            if wk in unknown:
-                reports.append({"会话": wk, "跳过": "上次提交结果未知，等人工核验"})
-                last_stage = last_stage or "commit_unknown"
-                _drop(rnd, wk)
-                continue
-
             prev = failed.get(wk)
             if not force:
-                if _hung(prev):
-                    reports.append({"会话": wk,
-                                    "跳过": f"已失败 {_attempts(prev)} 次挂起，等人工 force 重试",
-                                    "阶段": _stage(prev)})
-                    _drop(rnd, wk)
-                    continue
                 if prev is not None and not _retry_due(prev, started):
                     reports.append({"会话": wk, "跳过": "失败退避中，未到重试时间",
                                     "阶段": _stage(prev),
-                                    "重试时间": ts_text(int(prev.get("next_retry_ms") or 0))})
+                                    "重试时间": ts_text(_retry_at(prev))})
                     continue
             else:
                 # 人工重试：重置挂起/退避，按新的一页重新计次。
@@ -922,6 +968,15 @@ def _round(*, where_key: str, force: bool, max_turns: int | None = None) -> dict
                 run_extra["retry_reason"] = retry_reason
 
             try:
+                if _extended_retry(prev) and recorded == cursor_now:
+                    end = (_ident(prev.get("end_ts")), _ident(prev.get("end_id")))
+                    if None not in end and cursor_now < end <= tuple(bound):
+                        # Keep the original page boundary even if the round or page cap changed.
+                        count = _count_within(conn, floor, wk, end)
+                        if count:
+                            limit = min(limit, count)
+                            if "until" in prepare_extra:
+                                prepare_extra["until"] = batch_api.Cursor(*end)
                 prepared = study_page.prepare_page(
                     conn, wk, epoch=epoch, legacy_floor_ms=floor, limit=limit,
                     bot_name=str(cfg.get("bot_name", "竹鸟")), master_uid=master_uid,
@@ -929,6 +984,8 @@ def _round(*, where_key: str, force: bool, max_turns: int | None = None) -> dict
             except Exception as exc:
                 _record_failure(failed, wk, stage="prepare", reason=type(exc).__name__,
                                 prev=prev, now=now_ms(), expected=cursor_now)
+                if _hung(failed[wk]):
+                    _drop(rnd, wk)
                 last_stage = "prepare"
                 reports.append({"会话": wk, "跳过": "分页前置失败", "阶段": "prepare",
                                 "尝试": _attempts(failed[wk])})
@@ -952,6 +1009,8 @@ def _round(*, where_key: str, force: bool, max_turns: int | None = None) -> dict
                 _record_failure(failed, wk, stage=stage,
                                 reason=prepared.error_type or prepared.status,
                                 prev=prev, now=now_ms(), expected=cursor_now)
+                if _hung(failed[wk]):
+                    _drop(rnd, wk)
                 last_stage = stage
                 reports.append({"会话": wk, "跳过": "分页前置失败", "阶段": stage,
                                 "尝试": _attempts(failed[wk])})
@@ -971,6 +1030,8 @@ def _round(*, where_key: str, force: bool, max_turns: int | None = None) -> dict
                 inflight.pop(wk, None)
                 _record_failure(failed, wk, stage="state_invalid", reason="sqlite",
                                 prev=prev, now=now_ms(), expected=cursor_now)
+                if _hung(failed[wk]):
+                    _drop(rnd, wk)
                 last_stage = "state_invalid"
                 reports.append({"会话": wk, "跳过": "在途标记写不进去，本轮不动",
                                 "阶段": "state_invalid"})
@@ -1063,6 +1124,8 @@ def _round(*, where_key: str, force: bool, max_turns: int | None = None) -> dict
                 end=(batch.end.ts_ms, batch.end.message_id),
                 batch_id=batch.batch_id)
             inflight.pop(wk, None)
+            if _hung(failed[wk]):
+                _drop(rnd, wk)
             last_stage = stage
             try:
                 _persist(conn, rnd=rnd, failed=failed, inflight=inflight,
@@ -1091,110 +1154,13 @@ def _init_reply(code: str, **fields: Any) -> dict[str, Any]:
 
 
 def initialize(db_path: str | Path, floor_ms: int) -> dict[str, Any]:
-    """人工批准后的显式启用；不跑消化、不调模型、不创建新库。
-
-    首次：复用 study_batch.install_schema/initialize，最后写归属标记和启用标记。
-    同 floor 再入：只确认，不重置游标、不换 epoch。
-    不同 floor：拒绝。已有 study_state 但没有本模式归属：拒绝接管。
-    """
-
-    if type(floor_ms) is not int or floor_ms <= 0:
-        return _init_reply("floor_required")
-    try:
-        path = Path(db_path).expanduser().resolve()
-    except (OSError, ValueError):
-        return _init_reply("invalid_path")
-    if not path.is_file():
-        return _init_reply("database_missing")
-    try:
-        conn = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None)
-    except sqlite3.Error:
-        return _init_reply("database_missing")
-    conn.row_factory = sqlite3.Row
-    try:
-        if not _table_exists(conn, "meta") or not _table_exists(conn, "messages"):
-            return _init_reply("database_not_initialized")
-        if _table_exists(conn, COORDINATOR_TABLE):
-            return _init_reply("coordinator_conflict")
-
-        if not _table_exists(conn, "study_state"):
-            try:
-                batch_api.install_schema(conn)
-            except sqlite3.Error:
-                return _init_reply("initialize_failed")
-            epoch = uuid.uuid4().hex
-            stamp = now_ms()
-            try:
-                batch_api.initialize(conn, epoch=epoch, legacy_floor_ms=floor_ms,
-                                     initialized_ms=stamp)
-                _write(conn, {
-                    OWNER_KEY: _dump({"tag": OWNER_TAG, "epoch": epoch, "floor_ms": floor_ms}),
-                    ENABLED_KEY: "1",
-                }, stamp=stamp)
-            except Exception:
-                return _init_reply("initialize_failed")
-            return {"ok": True, "code": "initialized", "enabled": True,
-                    "epoch": epoch, "floor_ms": floor_ms, "already": False}
-
-        try:
-            stored_epoch, stored_floor = _state(conn)
-        except (batch_api.BatchError, sqlite3.Error):
-            return _init_reply("takeover_refused")
-        try:
-            owned = _owner_matches(conn, stored_epoch, stored_floor)
-        except batch_api.BatchError:
-            owned = False
-        if not owned:
-            return _init_reply("takeover_refused", epoch=stored_epoch, floor_ms=stored_floor)
-        if floor_ms != stored_floor:
-            return _init_reply("floor_frozen", epoch=stored_epoch, floor_ms=stored_floor)
-        try:
-            flag = _flag(conn)
-        except batch_api.BatchError:
-            return _init_reply("takeover_refused", epoch=stored_epoch, floor_ms=stored_floor)
-        if flag:
-            return {"ok": True, "code": "already_initialized", "enabled": True,
-                    "epoch": stored_epoch, "floor_ms": stored_floor, "already": True}
-        try:
-            _write(conn, {ENABLED_KEY: "1"})
-        except sqlite3.Error:
-            return _init_reply("initialize_failed", epoch=stored_epoch, floor_ms=stored_floor)
-        return {"ok": True, "code": "enabled", "enabled": True,
-                "epoch": stored_epoch, "floor_ms": stored_floor, "already": True}
-    except (batch_api.BatchError, sqlite3.Error):
-        return _init_reply("initialize_failed")
-    finally:
-        conn.close()
+    """旧生产启用入口已停用，不打开数据库。"""
+    return _init_reply("retired")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="python -m zhuniao.study_paged",
-        description="显式启用单库分页消化。只供人工批准后执行；本命令不运行消化、不调模型。",
-        epilog=(
-            "安全边界：\n"
-            "  --db 必须是已存在的竹鸟主库；不用默认库，不新建库。\n"
-            "  --floor-ms 是人工给定的历史起点（毫秒，>0）：早于它的消息永不重放；\n"
-            "  同一消息仍按既有去重，但不承诺历史去重绝对无重复。\n"
-            "  同一 floor 重复执行只确认归属，不重置游标、不换 epoch；不同 floor 拒绝。\n"
-            "  已有 study_state 但没有本模式归属标记时拒绝接管（可能属于双库持久协调器）。\n"
-            "  存在 study_store 协调器表的库直接拒绝。\n"
-            "  启用不可由本命令撤销；如需回退、解除 unknown 会话，人工核验后改库。"
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument("--db", required=True, help="已存在的竹鸟主库文件")
-    parser.add_argument("--floor-ms", required=True, dest="floor_ms", type=int,
-                        help="显式历史起点（毫秒，>0）")
-    parser.add_argument("--confirm", action="store_true",
-                        help="确认理解 floor 语义并批准启用")
-    args = parser.parse_args(argv)
-    if not args.confirm:
-        print(json.dumps(_init_reply("confirm_required"), ensure_ascii=False, sort_keys=True))
-        return 2
-    result = initialize(args.db, args.floor_ms)
-    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    return 0 if result.get("ok") else 2
+    print(json.dumps(_init_reply("retired"), ensure_ascii=False, sort_keys=True))
+    return 2
 
 
 if __name__ == "__main__":

@@ -499,12 +499,10 @@ def _finish_locked(job: "_Job") -> None:
 
 
 def _identity(actor: Any, where_key: Any) -> str:
-    """真实主人会话才放行：自由活动上下文与空 where 一律拒绝（不放宽）。"""
+    """校验真实执行身份与会话标识的类型、长度及非空。"""
 
     if not isinstance(actor, str) or not actor.strip() or len(actor) > 128:
         return "actor 为空或无效"
-    if actor.strip().lower().startswith("free-activity"):
-        return "自由活动上下文不能使用宿主命令（需真实主人会话）"
     if not isinstance(where_key, str) or not where_key.strip() or len(where_key) > 256:
         return "会话标识（where_key）为空或无效"
     return ""
