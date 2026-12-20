@@ -1,0 +1,8 @@
+{
+  "id": "gemini-compat",
+  "名字": "Gemini 兼容",
+  "版本": "1.0.0",
+  "说明": "opencode.ai Go 线路 + Gemini 原生 generateContent：请求/响应转换、专用系统提醒、伪调用过滤。关掉即回到通用 OpenAI 行为。",
+  "入口": "main.py",
+  "开关": false
+}

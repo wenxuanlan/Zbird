@@ -1,0 +1,37 @@
+.focus-page { container-type: inline-size; }
+.focus-layout {
+  display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(284px, 1fr);
+  gap: 32px; align-items: start; padding-block-end: 12px;
+}
+.focus-layout > * { min-width: 0; }
+.focus-layout > aside { padding-left: 22px; border-left: 1px solid var(--gold-soft); }
+.focus-layout p { line-height: 1.8; }
+.focus-layout .overview-initial-setup { margin-block: -12px 22px; }
+.focus-today :is(.free-activity, .free-activity-key, .free-activity-heading button, .initial-setup-entry > span) { font-size: 12px; }
+.focus-today .free-activity-heading { flex-wrap: wrap; padding-top: 12px; }
+.focus-today .free-activity-heading b { font-size: 16px; }
+.focus-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 15px; }
+.focus-row > * { min-width: 0; }
+.focus-row a { margin-left: auto; font-size: 13px; }
+.focus-meta { color: var(--color-mute); font-size: 13px; }
+.focus-meta button {
+  border: 0; padding: 2px 0; background: transparent; color: var(--color-leaf);
+}
+.focus-meta button::after { content: '⌄'; margin-left: 4px; }
+.focus-meta button[aria-expanded="true"]::after { content: '⌃'; }
+.focus-recent strong { font: 600 17px/1.6 var(--font-book); }
+.focus-recent .card-body > ul > li { padding-block: 13px; }
+.focus-recent .card-body > ul > li + li, .focus-talk > div + div, .obs-rows > li + li { border-top: 1px solid var(--color-line); }
+.focus-layout .focus-body {
+  margin: 6px 0; font-size: 15px; line-height: 1.85; white-space: pre-wrap;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden;
+}
+.focus-talk > div { padding-block: 8px; }
+.focus-talk > div:first-child { padding-top: 0; }
+.obs-rows li { padding-block: 8px; }
+.obs-rows li > ul, .obs-evidence { border-left: 1px solid var(--gold-soft); padding-inline-start: 12px; }
+.obs-evidence pre { overflow: auto; max-height: 36vh; padding: 8px; background: var(--color-ink-2); }
+@container (max-width: 720px) {
+  .focus-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .focus-layout > aside { padding-left: 0; border-left: 0; }
+}

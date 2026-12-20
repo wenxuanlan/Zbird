@@ -1,0 +1,275 @@
+import { useEffect, useRef, useState } from 'react';
+import { Btn, Err, Input, Loading, Select, useLoad } from '../components/ui';
+import { api, errText } from '../lib/api';
+import { ts } from '../lib/format';
+import type { Intention } from './Intentions';
+import './Focus.css';
+
+type Binding = { id: string; revision: number; condition_id: string };
+type Identity = Binding & { observation_id: string; rule_revision: number };
+type Rule = Identity & {
+  source_ref: string; script_path: string; script_version: string;
+  skill_id?: string; skill_revision?: number; skill_available?: boolean;
+  mode: 'fact' | 'semantic'; state: 'active' | 'paused'; initial: boolean;
+  next_due_ms: number | null; interval_ms: number; last_error: string;
+};
+type Run = Identity & {
+  run_id: string; status: string; error: string;
+  started_ms: number; finished_ms: number | null;
+};
+type Material = Run & { source_ref: string; value: unknown; diff: unknown };
+const statuses: Record<string, string> = {
+  baseline: '建立基线', initial: '首次结果', unchanged: '未变化', changed: '有变化',
+  failed: '失败', running: '检查中', unknown: '结果未知', cancelled: '已取消', stale: '已过期',
+};
+const path = (row: Identity) => '/observations/' + encodeURIComponent(row.observation_id);
+const events = (item: Intention) => item.conditions.filter(c => c.kind === 'event' && c.condition_id);
+const current = (row: Binding, item: Intention) => row.id === item.id && row.revision === item.revision
+  && events(item).some(c => c.condition_id === row.condition_id);
+const matches = (a: Identity, b: Identity) => a.observation_id === b.observation_id && a.rule_revision === b.rule_revision
+  && a.id === b.id && a.revision === b.revision && a.condition_id === b.condition_id;
+
+function Evidence({ run }: { run: Run }) {
+  const { data, err, loading, reload } = useLoad(async () => {
+    const got = await api.get<Material>(path(run) + '/runs/' + encodeURIComponent(run.run_id));
+    if (got.run_id !== run.run_id || !matches(got, run)) throw Error('材料与所选记录的编号或版本不符。');
+    return got;
+  });
+  if (loading) return <Loading what="读取材料" />;
+  if (err || !data) return <><Err msg={err || '材料读取失败'} /><Btn onClick={reload}>重试读取材料</Btn></>;
+  return <div className="obs-evidence">
+    <p>当次来源：{data.source_ref}</p>
+    {data.value != null ? <><p>当次取值</p><pre>{JSON.stringify(data.value, null, 2)}</pre></> : <p>没有保存取值。</p>}
+    {data.diff != null && <><p>差异</p><pre>{JSON.stringify(data.diff, null, 2)}</pre></>}
+    <p className="text-mute">运行编号：{data.run_id}</p>
+  </div>;
+}
+
+function RunLine({ run, old }: { run: Run; old: boolean }) {
+  const [open, setOpen] = useState(false);
+  return <li>
+    <div className="focus-row">
+      <span>{ts(run.finished_ms ?? run.started_ms)} · {statuses[run.status] ?? run.status}</span>
+      {old && <span className="text-warn">历史 · 规则 {run.rule_revision} / 意向 {run.revision}</span>}
+      {run.error && <span className="text-bad">{run.error}</span>}
+      {run.status !== 'running' && <Btn onClick={() => setOpen(!open)}>{open ? '收起材料' : '查看材料'}</Btn>}
+    </div>
+    {open && <Evidence run={run} />}
+  </li>;
+}
+
+function Records({ rule, isCurrent, compact }: { rule: Rule; isCurrent: boolean; compact: boolean }) {
+  const { data, err, loading, reload } = useLoad(async () => {
+    const detail = await api.get<Rule & { runs: Run[] }>(path(rule));
+    if (!matches(detail, rule)) throw Error('观察已换版，请刷新观察后查看。');
+    return detail.runs;
+  });
+  if (loading) return <Loading what="读观察记录" />;
+  if (err || !data) return <><Err msg={err || '记录读取失败'} /><Btn onClick={reload}>重试读取记录</Btn></>;
+  const visible = compact ? data.filter(run => isCurrent && matches(run, rule)).slice(0, 3) : data;
+  return <>
+    <p className="text-mute">{compact ? '近 20 次中的本版记录，最多 3 次' : '最近 20 次记录'}</p>
+    {visible.length ? <ul>{visible.map(run =>
+      <RunLine key={run.run_id} run={run} old={!isCurrent || !matches(run, rule)} />)}</ul>
+      : <p>{data.length ? '最近记录中没有本版结果。' : '还没有观察记录。'}</p>}
+  </>;
+}
+
+function ObservationRow({ rule, isCurrent, compact, edit, disabled, refresh }: {
+  rule: Rule; isCurrent: boolean; compact: boolean; edit: () => void; disabled: boolean; refresh: number;
+}) {
+  const [open, setOpen] = useState(false);
+  return <li>
+    <div className="focus-row">
+      <span>{rule.source_ref}</span>
+      <span>{isCurrent ? rule.state === 'active' ? '已启用' : '已暂停' : '旧版 · 未绑定当前意向'}</span>
+      <Btn onClick={() => setOpen(!open)}>{open ? '收起记录' : '查看记录'}</Btn>
+      {!compact && <Btn disabled={disabled} onClick={edit}>{isCurrent ? '编辑观察' : '重新绑定'}</Btn>}
+    </div>
+    {!compact && <div className="focus-meta">
+      <p>规则第 {rule.rule_revision} 版 · 意向第 {rule.revision} 版 · 事件 {rule.condition_id}</p>
+      <p>{rule.mode === 'fact' ? '事实' : '语义'} · 间隔 {rule.interval_ms} 毫秒 · 首次{rule.initial ? '通知' : '只建基线'}
+        {isCurrent && rule.state === 'active' && rule.next_due_ms != null && ' · 预定检查 ' + new Date(rule.next_due_ms).toLocaleString('zh-CN', { hour12: false })}</p>
+      {rule.skill_id ? <p>技能 {rule.skill_id} 第 {rule.skill_revision} 版 · {rule.skill_available ? '可用' : '不可用'}</p>
+        : <p>脚本：{rule.script_path || '直接读取 JSON'}</p>}
+      <p>脚本版本：{rule.script_version}</p>
+      {rule.last_error && <p className="text-bad">最近错误：{rule.last_error}</p>}
+    </div>}
+    {open && <Records key={refresh} rule={rule} isCurrent={isCurrent} compact={compact} />}
+  </li>;
+}
+
+export type ObservationEdit = 'idle' | 'draft' | 'saving';
+type Draft = {
+  condition_id: string; source_ref: string; path: string; kind: string;
+  skill: string; version: string; mode: string; state: string;
+  initial: boolean; interval: string; next: string;
+};
+
+function editable(item: Intention, old: Rule | null): Draft {
+  return {
+    condition_id: old && current(old, item) ? old.condition_id : '',
+    source_ref: old?.source_ref ?? '', path: old?.script_path ?? '', kind: old?.skill_id ? 'skill' : 'script',
+    skill: old?.skill_id ?? '', version: String(old?.skill_revision ?? ''),
+    mode: old?.mode ?? 'fact', state: old?.state ?? 'active', initial: old?.initial ?? false,
+    interval: String(old?.interval_ms ?? ''), next: '',
+  };
+}
+const positive = (s: string) => Number.isSafeInteger(Number(s)) && Number(s) > 0;
+// 规则清单已含完整编辑字段。修订不复制之前的脚本、排期及运行信息。
+function patch(old: Rule | null, draft: Draft) {
+  const rule: Record<string, unknown> = {};
+  for (const key of ['mode', 'state', 'source_ref', 'initial'] as const) {
+    if (draft[key] !== old?.[key]) rule[key] = draft[key];
+  }
+  if (Number(draft.interval) !== old?.interval_ms) rule.interval_ms = Number(draft.interval);
+  if (draft.next && new Date(draft.next).getTime() !== old?.next_due_ms) rule.next_due_ms = new Date(draft.next).getTime();
+  if (draft.kind === 'skill') {
+    if (draft.skill !== old?.skill_id || Number(draft.version) !== old?.skill_revision)
+      Object.assign(rule, { skill_id: draft.skill, skill_revision: Number(draft.version) });
+  } else if (old?.skill_id || old?.script_path !== draft.path) rule.script_path = draft.path;
+  return rule;
+}
+
+function RuleEditor({ item, old, disabled, onEdit, close }: {
+  item: Intention; old: Rule | null; disabled: boolean;
+  onEdit: (status: ObservationEdit) => void; close: (refresh: boolean) => void;
+}) {
+  const [draft, setDraft] = useState(() => editable(item, old));
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const writing = useRef(false);
+  const form = useRef<HTMLDivElement>(null);
+  const alert = useRef<HTMLDivElement>(null);
+  const entered = useRef(false);
+  useEffect(() => {
+    if (!entered.current) { form.current?.focus(); entered.current = true; }
+  }, []);
+  useEffect(() => { if (error) alert.current?.scrollIntoView({ block: 'nearest' }); }, [error]);
+  const change = (v: Partial<Draft>) => {
+    if (!writing.current) { setError(''); setDraft({ ...draft, ...v }); }
+  };
+  const fields = patch(old, draft);
+  const rebind = !old || !current(old, item) || draft.condition_id !== old.condition_id;
+  const validBinding = events(item).some(c => c.condition_id === draft.condition_id);
+  const canSave = !disabled && !saving && validBinding && (rebind || Object.keys(fields).length > 0);
+  async function save() {
+    if (!canSave || writing.current) return;
+    if (!draft.source_ref.trim()) return setError('请填写观察来源。');
+    if (!positive(draft.interval)) return setError('检查间隔须为正整数毫秒。');
+    if (draft.kind === 'skill' && (!draft.skill.trim() || !positive(draft.version)))
+      return setError('请填写技能编号和正整数版本。');
+    if (draft.next && !Number.isFinite(new Date(draft.next).getTime())) return setError('请检查下次检查时间。');
+    writing.current = true;
+    setSaving(true);
+    setError('');
+    onEdit('saving');
+    try {
+      const result = await api.post<Rule>('/observations', {
+        // 意向单改正文也会推进绑定的 revision，但不一定改变 rule_revision。
+        rule: { ...(old && { observation_id: old.observation_id }), id: item.id, revision: item.revision,
+          condition_id: draft.condition_id, ...fields },
+        expected_revision: old?.rule_revision ?? 0,
+      });
+      if (!result.observation_id || (old && result.observation_id !== old.observation_id)
+          || !current(result, item) || result.condition_id !== draft.condition_id
+          || result.rule_revision !== (old?.rule_revision ?? 0) + 1)
+        throw Error('保存回执的观察编号或版本不符，请重读确认。');
+      close(true);
+    } catch (e) {
+      onEdit('draft');
+      setError(errText(e) + '。观察草稿仍在。');
+    } finally {
+      writing.current = false;
+      setSaving(false);
+    }
+  }
+  return <div ref={form} tabIndex={-1} className="obs-form">
+    <p>{old ? `修改规则第 ${old.rule_revision} 版` : '新增观察'} · 绑定已保存的意向第 {item.revision} 版</p>
+    {old && !current(old, item) && <p className="text-warn">旧版规则不会自动生效，请重新选定事件。</p>}
+    <fieldset disabled={saving}>
+      <label>绑定事件
+        <Select label="绑定事件" value={draft.condition_id} onChange={condition_id => change({ condition_id })}
+          options={[{ value: '', label: '请选择已保存的事件' }, ...events(item).map(c =>
+            ({ value: c.condition_id!, label: String(c.spec.key) + ' · ' + c.condition_id }))]} />
+      </label>
+      <label>观察来源
+        <Input label="观察来源" value={draft.source_ref} placeholder="工作区相对路径或已授权的 HTTPS 地址" onChange={source_ref => change({ source_ref })} />
+      </label>
+      <div className="idea-pair">
+        <label>取数方式
+          <Select label="取数方式" value={draft.kind} onChange={kind => change({ kind })}
+            options={[{ value: 'script', label: 'JSON 或脚本' }, { value: 'skill', label: '指定技能版本' }]} />
+        </label>
+        <label>观察模式
+          <Select label="观察模式" value={draft.mode} onChange={mode => change({ mode })}
+            options={[{ value: 'fact', label: '事实 · fact' }, { value: 'semantic', label: '语义 · semantic' }]} />
+        </label>
+      </div>
+      {draft.kind === 'script' ?
+        <label>脚本路径<Input label="脚本路径" placeholder="留空直接读取 JSON" value={draft.path} onChange={path => change({ path })} /></label>
+        : <div className="idea-pair">
+          <label>技能编号<Input label="技能编号" value={draft.skill} onChange={skill => change({ skill })} /></label>
+          <label>技能版本<Input label="技能版本" value={draft.version} onChange={version => change({ version })} /></label>
+        </div>}
+      <div className="idea-pair">
+        <label>检查间隔（毫秒）<Input label="检查间隔（毫秒）" value={draft.interval} onChange={interval => change({ interval })} /></label>
+        <label>下次检查时间（留空{old ? '不改' : '由服务安排'}）
+          <Input type="datetime-local" label="下次检查时间" value={draft.next} onChange={next => change({ next })} />
+        </label>
+        <label>首次通知
+          <Select label="首次通知" value={draft.initial ? 'yes' : 'no'} onChange={v => change({ initial: v === 'yes' })}
+            options={[{ value: 'no', label: '首次只建基线' }, { value: 'yes', label: '首次也通知' }]} />
+        </label>
+        <label>观察状态
+          <Select label="观察状态" value={draft.state} onChange={state => change({ state })}
+            options={[{ value: 'active', label: '启用' }, { value: 'paused', label: '暂停' }]} />
+        </label>
+      </div>
+    </fieldset>
+    {error && <div ref={alert}><Err msg={error} /></div>}
+    <div className="focus-row">
+      <Btn kind="primary" disabled={!canSave} onClick={() => void save()}>{saving ? '正在保存观察…' : '保存观察'}</Btn>
+      <Btn disabled={saving} onClick={() => close(!!old)}>{old ? '放弃观察修改并重读' : '取消新增观察'}</Btn>
+    </div>
+  </div>;
+}
+
+export function ObservationList({ item, compact = false, disabled = false, onEdit, refresh = 0 }: {
+  item: Intention; compact?: boolean; disabled?: boolean; onEdit?: (status: ObservationEdit) => void; refresh?: number;
+}) {
+  const [tick, setTick] = useState(0);
+  const reload = () => setTick(n => n + 1);
+  const { data, err, loading } = useLoad(async () => {
+    const list = await api.get<{ items: Rule[] }>('/observations?id=' + encodeURIComponent(item.id));
+    if (list.items.some(rule => rule.id !== item.id)) throw Error('观察与所选意向的编号不符。');
+    return list.items;
+  }, [item.id, item.revision, tick, refresh]);
+  // 编辑器独立于清单，重查失败或版本冲突不能销毁草稿。
+  const [editor, setEditor] = useState<{ old: Rule | null } | null>(null);
+  const edit = (old: Rule | null) => { setEditor({ old }); onEdit?.('draft'); };
+  const close = (refresh: boolean) => { setEditor(null); onEdit?.('idle'); if (refresh) reload(); };
+  const changed = !err && editor?.old && !data?.some(row => matches(row, editor.old!));
+  const rows = (data ?? []).filter(rule => !compact || current(rule, item));
+  const canBind = events(item).length > 0;
+  return <section className="obs-section">
+    {!compact && <>
+      <div className="idea-header">
+        <h2>观察与证据</h2>
+        <div className="focus-row">
+          <Btn onClick={reload}>刷新观察</Btn>
+          {canBind && <Btn disabled={disabled || !!editor} onClick={() => edit(null)}>新增观察</Btn>}
+        </div>
+      </div>
+      {!canBind && <p className="text-mute">保存「出现事件」条件后可绑定观察。</p>}
+      {item.state !== 'active' && <p className="text-warn">意向不在进行中，观察不会运行。</p>}
+      {changed && <p className="text-warn" role="alert">规则已换版，当前草稿仍基于旧版。请重读后编辑。</p>}
+      {editor && onEdit && <RuleEditor old={editor.old} item={item} onEdit={onEdit} close={close} disabled={disabled || !!changed} />}
+    </>}
+    {loading ? <Loading what="读观察" /> : err ? <><Err msg={err} /><Btn onClick={reload}>重试读取观察</Btn></> :
+      rows.length ? <ul className="obs-rows">{rows.map(rule =>
+        <ObservationRow key={rule.observation_id + ':' + rule.rule_revision} rule={rule} isCurrent={current(rule, item)} refresh={refresh + tick}
+          compact={compact} disabled={disabled || !!editor || !canBind} edit={() => edit(rule)} />
+      )}</ul> : <p className="text-mute">{data?.length ? '仅有旧版观察，当前版本尚未绑定。' : '没有绑定当前意向的观察。'}</p>}
+  </section>;
+}

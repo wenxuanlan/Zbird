@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <!-- 竹枝 -->
+  <path d="M52 8 30 30" stroke="#a8c256" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M45 15c3-2 6-3 9-2-2 3-5 4-8 4z" fill="#c8d96f"/>
+  <path d="M38 22c3-2 6-3 9-2-2 3-5 4-8 4z" fill="#c8d96f" opacity=".8"/>
+  <!-- 鸟：线稿，不填色块 -->
+  <path d="M8 44c0-9 7-16 16-16 8 0 13 5 14 11l9-4-7 8c-1 9-8 15-17 15-8 0-15-6-15-14z"
+        stroke="#e6e8e3" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="21" cy="36" r="1.9" fill="#c8d96f"/>
+  <path d="M33 38l8-2" stroke="#a8c256" stroke-width="1.4" stroke-linecap="round"/>
+  <path d="M18 54l-2 6M28 54l2 6" stroke="#e6e8e3" stroke-width="1.6" stroke-linecap="round"/>
+</svg>

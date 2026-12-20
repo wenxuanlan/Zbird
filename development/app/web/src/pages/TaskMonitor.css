@@ -1,0 +1,166 @@
+/* 任务状态：左列表右详情；窄屏上下排。颜色只用现有主题 token，不另起一套。 */
+.task-monitor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-bottom: 16px;
+  padding: 10px 0 14px;
+  border-bottom: 1px solid var(--gold-soft);
+}
+
+.task-monitor-layout {
+  display: grid;
+  grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+  gap: 32px;
+  align-items: start;
+}
+
+.task-monitor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  min-width: 0;
+  max-height: 70vh;
+  overflow: auto;
+}
+
+.task-monitor-group-title {
+  margin: 0 0 4px;
+  font: 16px/1.6 var(--font-book);
+  color: var(--color-body);
+}
+
+.task-monitor-group-title span {
+  margin-left: 6px;
+  color: var(--color-mute);
+  font: 11px var(--font-mono);
+}
+
+.task-monitor-hint {
+  margin: 2px 0 8px;
+  color: var(--color-mute);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.task-monitor-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  margin-bottom: 4px;
+  padding: 7px 9px;
+  text-align: left;
+  background: var(--color-ink-2);
+  border: 1px solid var(--color-line);
+  border-radius: 0;
+}
+
+.task-monitor-item:hover:not(:disabled) {
+  border-color: var(--gold);
+}
+
+.task-monitor-item.is-on {
+  border-color: var(--color-leaf-2);
+  background: var(--color-ink-3);
+}
+
+.task-monitor-item b {
+  overflow: hidden;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-monitor-meta {
+  color: var(--color-mute);
+  font-size: 10px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.task-monitor-detail {
+  min-width: 0;
+}
+
+.task-monitor-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 8px 0 12px;
+  font-size: 12px;
+}
+
+.task-monitor-facts > :nth-child(odd) {
+  color: var(--color-mute);
+}
+
+.task-monitor-facts > :nth-child(even) {
+  overflow-wrap: anywhere;
+}
+
+.task-monitor-section-title {
+  margin: 14px 0 6px;
+  padding-bottom: 3px;
+  color: var(--color-mute);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  border-bottom: 1px solid var(--gold-soft);
+}
+
+.task-monitor-step {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.task-monitor-step:last-child {
+  border-bottom: 0;
+}
+
+.task-monitor-output {
+  max-height: 220px;
+  overflow: auto;
+  margin-top: 4px;
+  padding: 6px 8px;
+  background: var(--color-ink-2);
+  border: 1px solid var(--color-line);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.task-monitor-output.is-bad {
+  color: var(--color-bad);
+}
+
+.task-monitor-notice {
+  margin: 0 0 14px;
+  padding: 8px 10px;
+  color: var(--color-warn);
+  background: var(--color-ink-2);
+  border: 1px dashed var(--color-warn);
+}
+
+@media (max-width: 1000px) {
+  .task-monitor-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+}
+
+@media (max-width: 700px) {
+  .task-monitor-list {
+    max-height: 38vh;
+  }
+
+  .task-monitor-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+  }
+
+  .task-monitor-facts > :nth-child(odd) {
+    margin-top: 4px;
+  }
+}

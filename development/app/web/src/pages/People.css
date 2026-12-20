@@ -1,0 +1,177 @@
+/* 目录和长文分开滚动，换人不重建目录。 */
+.page-content[data-page='people'] {
+  --return-height: 0px;
+  padding: 0;
+  container-type: size;
+  scroll-padding-top: calc(60px + var(--return-height));
+}
+.people-page {
+  display: grid;
+  grid-template-columns: clamp(220px, 23%, 288px) minmax(0, 1fr);
+  min-height: 100%;
+  overflow-wrap: anywhere;
+}
+.people-index {
+  position: sticky;
+  top: 0;
+  height: 100cqh;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-right: 1px solid var(--color-line);
+  padding: 18px 12px 0 16px;
+  gap: 12px;
+}
+.people-index header, .people-head, .people-meta, .people-row-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.people-index h2 { font: 600 17px/1.55 var(--font-book); letter-spacing: .05em; }
+.people-index header button, .people-head .people-refresh { margin-left: auto; }
+.people-page :is(small, time) { font-size: 12px; color: var(--color-mute); }
+.people-search { display: flex; align-items: center; position: relative; }
+.people-search svg {
+  position: absolute;
+  left: 11px;
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: var(--color-mute);
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.people-search input { width: 100%; padding-left: 36px; border-color: var(--color-line); font-size: 13px; }
+.people-rows { min-height: 0; overflow: auto; padding-right: 3px; overscroll-behavior: contain; }
+.people-rows button {
+  display: block;
+  width: 100%;
+  padding: 10px 12px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--gold-soft);
+  border-radius: 0;
+}
+.people-rows button:focus-visible, .people-reader:focus-visible { outline-offset: -2px; }
+.people-rows button[aria-pressed=true] {
+  color: var(--color-leaf);
+  background: var(--color-ink-3);
+  border-color: transparent;
+  border-radius: 5px;
+  position: relative;
+}
+.people-rows button[aria-pressed=true]::before {
+  content: '';
+  position: absolute;
+  inset: 13px auto 13px 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--color-leaf-2);
+}
+.people-row-name { justify-content: space-between; row-gap: 2px; }
+.people-row-name b { font-size: 15px; font-weight: 500; }
+.people-rows [aria-pressed=true] b { font-weight: 600; }
+.people-rows small { display: block; margin-top: 3px; }
+.people-rows .people-note { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.people-empty { padding: 72px 24px; text-align: center; color: var(--color-mute); }
+.people-reader {
+  min-width: 0;
+  padding: 24px clamp(22px, 4%, 56px) 40px;
+  position: relative;
+  isolation: isolate;
+}
+.people-reader::before {
+  content: '';
+  position: absolute;
+  width: min(120px, 18%);
+  aspect-ratio: 4 / 3;
+  left: 50%;
+  top: 0;
+  background-color: var(--color-leaf-2);
+  opacity: .22;
+  mask: url('/bamboo-study.svg') center / contain no-repeat;
+  transform: scaleY(-1);
+  z-index: -1;
+  pointer-events: none;
+}
+.people-head { gap: 14px; }
+.people-head h2 { color: var(--color-leaf); font: 600 26px/1.5 var(--font-book); letter-spacing: .06em; }
+.people-head small { letter-spacing: .06em; }
+.people-page .people-text-button, .people-reader .people-entry > button {
+  background: transparent;
+  padding: 5px 3px;
+  border: 0;
+  color: var(--color-leaf);
+  font-size: 13px;
+}
+.people-page .people-text-button:hover, .people-reader .people-entry > button:hover { text-decoration: underline; }
+.people-meta { font-size: 13px; gap: 4px 20px; margin-block: 9px; color: var(--color-mute); }
+.people-return { display: none; }
+.people-tabs {
+  display: flex;
+  position: sticky;
+  z-index: 1;
+  top: var(--return-height);
+  background: var(--color-ink);
+  border-bottom: 1px solid var(--color-line);
+  gap: clamp(12px, 4%, 32px);
+  margin-bottom: 20px;
+}
+.people-tabs button {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 12px 0;
+  color: var(--color-mute);
+}
+.people-tabs button[aria-current] { color: var(--color-leaf); border-color: var(--color-leaf-2); font-weight: 600; }
+.people-reader [data-book-section] { display: inline-block; }
+.people-reader [data-book-section]:focus-visible { outline-offset: 3px; }
+.people-reader .botanical-card { padding-bottom: 8px; }
+.people-reader .card-heading { border: 0; padding: 0; }
+.people-reader .card-body { padding-block: 6px; }
+.people-reader .people-entry p.whitespace-pre-wrap { line-height: 1.9; }
+.people-reader .card-body > .people-entry p.whitespace-pre-wrap { font-size: 15px; max-width: 52em; }
+.people-reader table { overflow-wrap: anywhere; }
+.people-reader td { padding-left: 10px; padding-bottom: 12px; }
+.people-reader td > button { border: 0; padding: 3px 0; background: transparent; color: var(--color-leaf); font-size: 13px; }
+.people-reader :is(summary, button, input, textarea):focus-visible { scroll-margin-block: 10px; }
+
+@media (max-width: 960px) {
+  .people-page { grid-template-columns: minmax(0, 1fr); }
+  .people-page[data-open=true] .people-index, .people-empty, .people-head .people-close { display: none; }
+  .people-index { padding: 12px 14px 0; border: 0; }
+  .page-content[data-page='people'] { --return-height: 46px; }
+  .people-reader { padding: 0 16px 22px; }
+  .people-reader::before { top: var(--return-height); }
+  .people-return {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--color-ink);
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    justify-content: space-between;
+    height: var(--return-height);
+    border-bottom: 1px solid var(--gold-soft);
+    margin-bottom: 12px;
+  }
+  .people-return button { flex: none; }
+  .people-return button::before { content: '‹'; margin-right: 6px; }
+  .people-return small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .people-head { gap: 8px; }
+  .people-head h2 { font-size: 22px; }
+}
+
+@media (max-width: 480px) {
+  .people-tabs { gap: 6px; justify-content: space-between; }
+  .people-tabs button { font-size: 13px; }
+  .people-reader .people-entry { flex-wrap: wrap; }
+  .people-reader .people-entry > div { flex-basis: 100%; }
+  .people-reader td { padding-left: 6px; }
+}

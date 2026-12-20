@@ -1,0 +1,42 @@
+@media (min-width: 701px) {
+  .overview-opening:has(.overview-activity-body) { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+}
+.overview-narrative:has(.overview-activity-body) { min-width: 0; container-type: inline-size; }
+.overview-activity-body { --activity-width: clamp(240px, 37cqi, 286px); position: relative; display: flow-root; }
+.overview-activity-copy { width: calc(100% - var(--activity-width) * 1.5 - 24px); }
+.free-activity { position: absolute; inset: 0 calc(var(--activity-width) / 2) 0 auto; width: var(--activity-width); min-width: 0; display: flex; flex-direction: column; justify-content: center; color: var(--color-mute); font-size: 10px; }
+.free-activity-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; border-top: 1px solid var(--gold-soft); padding-top: 6px; }
+.free-activity-heading b { font: 13px var(--font-book); color: var(--color-leaf); white-space: nowrap; }
+.free-activity-heading button { padding: 1px 4px; flex-shrink: 0; font-size: 10px; background: transparent; border-color: var(--gold-soft); }
+.free-activity-state { color: var(--color-body); padding-top: 3px; }
+.free-activity-failure {
+  margin-block: 4px; padding-left: 10px; border-left: 2px solid var(--color-warn);
+  color: var(--color-body); font-size: 13px; overflow-wrap: anywhere;
+}
+.free-activity-failure p + p { margin-top: 4px; }
+.free-activity-failure a { color: var(--color-leaf); text-decoration: underline; text-underline-offset: 3px; }
+.free-activity-chart { position: relative; height: 77px; flex-shrink: 0; margin-left: 13px; }
+.free-activity-bird { position: absolute; left: -12px; top: 0; width: 30px; height: 30px; color: var(--color-leaf); z-index: 1; }
+.free-activity-bird.is-flying { animation: free-activity-flight 16s ease-in-out infinite; }
+.free-activity-bird.is-flying .free-activity-wing { transform-origin: 25px 44px; animation: free-activity-wing 16s ease-in-out infinite; }
+.free-activity-axis { position: absolute; inset: 30px 0 0; overflow: hidden; border-top: 1px solid var(--gold); background: linear-gradient(var(--color-ink-3), var(--color-ink-3)) top / 100% 10px no-repeat; }
+.free-activity-axis[data-known='false'] { opacity: .55; background: repeating-linear-gradient(135deg, transparent 0 3px, var(--color-line) 3px 4px) top / 100% 10px no-repeat; }
+.free-activity-window { position: absolute; top: 0; height: 10px; background: repeating-linear-gradient(135deg, transparent 0 3px, color-mix(in srgb, var(--color-leaf) 40%, transparent) 3px 4px), color-mix(in srgb, var(--color-leaf) 18%, var(--color-ink)); }
+.free-activity-tick { position: absolute; top: 0; height: 5px; border-left: 1px solid var(--color-line-2); }
+.free-activity-tick small { position: absolute; top: 13px; font: 9px/1.4 var(--font-mono); white-space: nowrap; transform: translateX(-50%); }
+.free-activity-tick small.date { top: 25px; }
+.free-activity-tick.is-midnight { height: 11px; border-color: var(--gold); color: var(--color-body); }
+.free-activity-key { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; padding-left: 13px; font-size: 9px; }
+.free-activity-key i { display: inline-block; width: 9px; height: 6px; margin-inline: 4px 2px; border: 1px solid var(--color-line-2); background: repeating-linear-gradient(135deg, transparent 0 2px, var(--color-leaf) 2px 3px); }
+.free-activity-key i + i { background: var(--color-ink-3); }
+.free-activity[data-paused='true'] .free-activity-bird, .free-activity[data-paused='true'] .free-activity-wing { animation-play-state: paused; }
+@keyframes free-activity-flight { 0%, 30%, 75%, 100% { transform: translateY(0); } 40%, 60% { transform: translateY(-7px); } 50%, 68% { transform: translateY(-4px); } }
+@keyframes free-activity-wing { 0%, 30%, 75%, 100% { transform: scaleY(1); } 40%, 50%, 60%, 68% { transform: scaleY(.35); } 45%, 55%, 65% { transform: scaleY(1); } }
+/* Below this width both columns would crowd the existing narrative: let the note flow below it. */
+@container (max-width: 560px) {
+  .overview-activity-copy { width: auto; }
+  .free-activity { position: static; width: 100%; margin-top: 20px; max-width: 480px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .free-activity-bird, .free-activity-wing { animation: none !important; }
+}

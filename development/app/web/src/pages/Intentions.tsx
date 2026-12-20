@@ -1,0 +1,406 @@
+/** 意向是单独的记录。关联委托仅引用编号，修订时只交更改过的字段。 */
+import { useEffect, useRef, useState } from 'react';
+import { Area, Btn, Err, Input, Loading, Select } from '../components/ui';
+import { api, errText } from '../lib/api';
+import { cut, ts } from '../lib/format';
+import { ObservationList, type ObservationEdit } from './Observations';
+import './Intentions.css';
+
+const states = { active: '进行中', paused: '已暂停', closed: '已结束' };
+const linkKinds = { person: '人物', task: '委托', memory: '记忆', source: '出处', space: '作品' };
+const kinds = { time: '约定时间', person: '遇见某人', context: '聊起某事', event: '出现事件', absence: '到时仍未发生' };
+const options = (names: Record<string, string>) => Object.entries(names).map(([value, label]) => ({ value, label }));
+type Link = { kind: keyof typeof linkKinds; ref: string };
+type Condition = {
+  condition_id?: string;
+  kind: keyof typeof kinds;
+  spec: Record<string, unknown>;
+  next_due_ms: number | null;
+};
+type Draft = {
+  state: keyof typeof states;
+  title: string;
+  body: string;
+  reason: string;
+  next_thought: string;
+  links: Link[];
+  conditions: Condition[];
+};
+export type Intention = Draft & { id: string; revision: number; source: string; created_ms: number; updated_ms: number };
+type Detail = Intention & { history: Intention[] };
+export type Page = { items: Intention[]; next_cursor: string | null; total: number };
+
+function editable(row?: Intention): Draft {
+  const { state = 'active', title = '', body = '', reason = '', next_thought = '', links = [], conditions = [] } = row ?? {};
+  return { state, title, body, reason, next_thought, links, conditions };
+}
+function changed(base: Draft, draft: Draft) {
+  return Object.fromEntries(Object.entries(draft).filter(([k, v]) => {
+    const old = base[k as keyof Draft];
+    return old !== v && JSON.stringify(old) !== JSON.stringify(v);
+  }));
+}
+function replace<T>(list: T[], index: number, item: T) {
+  return list.map((v, i) => i === index ? item : v);
+}
+
+const keyFields = {
+  time: null,
+  person: { key: 'uid', label: '人物 UID' },
+  context: { key: 'query', label: '话题或线索' },
+  event: { key: 'key', label: '事件标识' },
+  absence: { key: 'key', label: '事件标识' },
+};
+const timed = (c: Condition) => c.kind === 'time' || c.kind === 'absence';
+const dateText = (ms: number) => new Date(ms).toLocaleString('zh-CN', { hour12: false });
+const sourceText = (source: string) => source === 'management' ? '管理端' : source === 'model' ? '竹鸟' : source;
+
+// 表单显示原约定时间，不把周期的下一次、或已经消费的空值当成改期。
+function localTime(c: Condition) {
+  const ms = c.spec.at ? Date.parse(String(c.spec.at)) : c.next_due_ms;
+  if (ms === null) return '';
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return '';
+  return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+function reschedule(c: Condition, local: string): Condition {
+  const d = new Date(local);
+  if (!Number.isFinite(d.getTime())) {
+    const spec = { ...c.spec };
+    delete spec.at;
+    return { ...c, spec, next_due_ms: null };
+  }
+  const offset = -d.getTimezoneOffset();
+  const pad = (x: number) => String(x).padStart(2, '0');
+  const zone = (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
+  return { ...c, spec: { ...c.spec, at: local + zone }, next_due_ms: d.getTime() };
+}
+function describe(c: Condition) {
+  const field = keyFields[c.kind];
+  const when = c.spec.at || (c.next_due_ms === null ? '' : dateText(c.next_due_ms));
+  return [kinds[c.kind], field && c.spec[field.key], when, c.spec.interval_ms && `每 ${c.spec.interval_ms} 毫秒`].filter(Boolean).join(' · ');
+}
+
+function interval(c: Condition, value: string) {
+  const spec = { ...c.spec };
+  if (!value.trim()) delete spec.interval_ms;
+  else spec.interval_ms = Number.isSafeInteger(Number(value)) ? Number(value) : value;
+  return { ...c, spec };
+}
+
+async function readDetail(id: string, minimum = 1) {
+  const row = await api.get<Detail>('/intentions/' + encodeURIComponent(id) + '?history=true');
+  if (row.id !== id || !Number.isSafeInteger(row.revision) || row.revision < minimum) throw Error('返回的意向编号或版本不符。');
+  if (!Array.isArray(row.history)) throw Error('未读到版本历史。');
+  return row;
+}
+
+export function Intentions({ target }: { target?: string } = {}) {
+  const [filter, setFilter] = useState('');
+  const [cursors, setCursors] = useState(['']);
+  const [page, setPage] = useState<Page | null>(null);
+  const [listError, setListError] = useState('');
+  const [selected, setSelected] = useState<Detail | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [reading, setReading] = useState(false);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [detail, setDetail] = useState(false);
+  const [pending, setPending] = useState('');
+  const [stale, setStale] = useState('');
+  const [failedId, setFailedId] = useState('');
+  const [observation, setObservation] = useState<ObservationEdit>('idle');
+  const request = useRef(0);
+  const writing = useRef(false);
+  const listQuery = useRef('');
+  const initial = useRef(true);
+  const reader = useRef<HTMLDivElement>(null);
+  const index = useRef<HTMLDivElement>(null);
+  const alert = useRef<HTMLDivElement>(null);
+  const moveFocus = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    const query = new URLSearchParams({ state: filter, cursor: cursors.at(-1)!, limit: '20' });
+    if (query.toString() !== listQuery.current) setPage(null);
+    listQuery.current = query.toString();
+    setListError('');
+    api.get<Page>('/intentions?' + query)
+      .then(result => { if (active) setPage(result); })
+      .catch(e => { if (active) setListError(errText(e)); });
+    return () => { active = false; };
+  }, [filter, cursors]);
+
+  const changes = draft ? changed(editable(selected ?? undefined), draft) : {};
+  const dirty = Object.keys(changes).length > 0;
+  const observing = observation !== 'idle';
+  const locked = dirty || saving || observing;
+  const history = selected?.history.filter(h => h.revision !== selected.revision).sort((a, b) => b.revision - a.revision) ?? [];
+
+  function show(showDetail: boolean) {
+    moveFocus.current = true;
+    setDetail(showDetail);
+  }
+
+  useEffect(() => {
+    if (!moveFocus.current) return;
+    moveFocus.current = false;
+    const panel = detail ? reader.current : index.current;
+    panel?.focus({ preventScroll: true });
+    panel?.scrollIntoView({ block: 'start' });
+  }, [detail, pending, reading]);
+
+  useEffect(() => { if (error) alert.current?.scrollIntoView({ block: 'nearest' }); }, [error]);
+
+  async function open(id?: string, auto = false) {
+    if (writing.current || observation === 'saving') return;
+    const ticket = ++request.current;
+    initial.current = false;
+    setObservation('idle');
+    if (!auto) show(true);
+    setPending('');
+    setFailedId('');
+    setStale('');
+    setError('');
+    setSelected(null);
+    setDraft(id ? null : editable());
+    setReading(!!id);
+    if (!id) return;
+    try {
+      const result = await readDetail(id, page?.items.find(i => i.id === id)?.revision);
+      if (request.current !== ticket) return;
+      setSelected(result);
+      setDraft(editable(result));
+    } catch (e) {
+      if (request.current === ticket) { setError(errText(e)); setFailedId(id); }
+    } finally {
+      if (request.current === ticket) setReading(false);
+    }
+  }
+
+  useEffect(() => {
+    // 首次打开显示最近一条；窄窗仍从列表进入，不在刷新或翻页时重置选择。
+    if (initial.current && !target && page?.items[0]) void open(page.items[0].id, true);
+  }, [page]);
+
+  function follow(id: string) {
+    void open(id === 'new' ? undefined : id);
+  }
+
+  useEffect(() => {
+    if (target && target !== selected?.id) {
+      if (locked) { show(true); setPending(target); }
+      else follow(target);
+      return;
+    }
+    if (target) show(true);
+    if (!selected || writing.current) return;
+    // Activity 再连接时核对同一条、同一版。保留未保存表单，不自动将草稿套到新版本。
+    const ticket = ++request.current;
+    readDetail(selected.id, selected.revision).then(row => {
+      if (request.current !== ticket) return;
+      if (row.revision !== selected.revision) {
+        setStale(`版本已变化（现为第 ${row.revision} 版），此处仍是旧版。请重读后编辑。`);
+        return;
+      }
+      setStale('');
+      if (!locked) { setSelected(row); setDraft(editable(row)); }
+    }).catch(e => {
+      if (request.current === ticket) setStale('核对失败，显示上次读取的版本：' + errText(e));
+    });
+    return () => { if (ticket === request.current) request.current++; };
+  }, [target]);
+
+  async function save() {
+    if (!draft || !dirty || writing.current || observing || !draft.body.trim()) return;
+    if (draft.links.some(link => !link.ref.trim())) return setError('请补上关联编号或出处，或移除空行。');
+    for (const c of draft.conditions) {
+      const field = keyFields[c.kind];
+      if (field && !String(c.spec[field.key] ?? '').trim()) return setError('请填写' + field.label + '。');
+      if (timed(c) && !localTime(c) && !selected?.conditions.includes(c)) return setError('请填写约定的本地时间。');
+      const period = c.spec.interval_ms;
+      if (timed(c) && period !== undefined && (!Number.isSafeInteger(period) || Number(period) < 1)) return setError('周期须为正整数毫秒，或留空。');
+    }
+    request.current++;
+    writing.current = true;
+    setSaving(true);
+    setError('');
+    try {
+      const result = await api.post<Intention>('/intentions', {
+        expected_revision: selected?.revision ?? 0,
+        record: selected ? { id: selected.id, ...changes } : draft,
+      });
+      if (!result.id || (selected && result.id !== selected.id) || result.revision !== (selected?.revision ?? 0) + 1)
+        throw Error('保存回执的意向编号或版本不符，请重读确认。');
+      setSelected({ ...result, history: [...(selected?.history ?? []), result] });
+      setStale('');
+      setDraft(editable(result));
+      setCursors(current => selected ? [...current] : ['']);
+    } catch (e) {
+      setError(errText(e) + '。草稿仍在此处。');
+    } finally {
+      writing.current = false;
+      setSaving(false);
+    }
+  }
+
+  const edit = (patch: Partial<Draft>) => {
+    if (draft && !writing.current) {
+      request.current++;
+      setDraft({ ...draft, ...patch });
+      setError('');
+    }
+  };
+
+  return (
+    <div className="idea-page">
+      <div className="idea-layout" data-detail={detail}>
+        <div ref={index} tabIndex={-1} className="idea-index">
+          <div className="idea-header">
+            <h2>意向</h2>
+            <Btn kind="primary" disabled={locked} onClick={() => void open()}>新增意向</Btn>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select label="按状态筛选" value={filter} options={[{ value: '', label: '全部状态' }, ...options(states)]}
+              onChange={v => { setFilter(v); setCursors(['']); }} />
+            <Btn onClick={() => setCursors([''])}>刷新列表</Btn>
+          </div>
+          {draft && <Btn className="idea-back" onClick={() => show(true)}>{locked ? '继续编辑' : '返回详情'}</Btn>}
+          {listError ? <Err msg={listError} /> : !page ? <Loading what="读意向" /> : <>
+            <div className="idea-list overflow-auto">
+              {!page.items.length && <p className="py-3 text-mute">没有符合条件的意向。</p>}
+              {page.items.map(item => (
+                <button key={item.id} type="button"
+                  disabled={locked} aria-current={item.id === selected?.id} onClick={() => void open(item.id)}>
+                  <strong>{cut(item.title || item.body, 40)}</strong>
+                  <span>{states[item.state]} · {ts(item.updated_ms)}</span>
+                </button>
+              ))}
+            </div>
+            <div className="idea-pager">
+              <Btn disabled={cursors.length < 2} onClick={() => setCursors(cursors.slice(0, -1))}>上一页</Btn>
+              <span className="text-mute">第 {cursors.length} 页 · 共 {page.total} 条</span>
+              <Btn disabled={!page.next_cursor} onClick={() => page.next_cursor && setCursors([...cursors, page.next_cursor])}>下一页</Btn>
+            </div>
+          </>}
+        </div>
+
+        <div ref={reader} tabIndex={-1} className="idea-editor">
+          <Btn className="idea-back" onClick={() => show(false)}>返回列表</Btn>
+          {pending && <div className="idea-prompt" role="alert">
+            <p>当前还有未保存的编辑。要{pending === 'new' ? '新增意向' : '打开意向 ' + pending} 吗？</p>
+            <Btn onClick={() => setPending('')}>继续当前编辑</Btn>
+            <Btn disabled={saving || observation === 'saving'} onClick={() => follow(pending)}>{dirty || observing ? '放弃草稿并打开' : '打开目标'}</Btn>
+          </div>}
+          {stale && <p className="text-warn" role="alert">{stale}</p>}
+          {reading ? <Loading what="读意向与历史" /> : !draft ? (
+            error ? <><Err msg={error} /><Btn onClick={() => void open(failedId)}>重试读取意向</Btn></> :
+              <p className="text-mute">选一条查看详情与历史，或新增意向。</p>
+          ) : <>
+            <div className="idea-header">
+              <h2>{selected ? cut(selected.title || selected.body, 56) : '新意向'}</h2>
+              {selected && <span className="text-mute">{states[selected.state]} · 第 {selected.revision} 版</span>}
+            </div>
+            <fieldset disabled={saving} className="min-w-0 space-y-3">
+              {selected && <legend className="mb-3 text-mute">
+                {sourceText(selected.source)} · {dateText(selected.updated_ms)} · {selected.id}
+              </legend>}
+              <div className="idea-title">
+                <label className="flex min-w-0 items-center gap-2">标题
+                  <Input label="标题" placeholder="可留空" value={draft.title} onChange={title => edit({ title })} />
+                </label>
+                <label>状态 <Select label="意向状态" value={draft.state}
+                  options={options({ active: selected && selected.state !== 'active' ? '重新开始' : '进行中', paused: '暂停', closed: '结束' })}
+                  onChange={state => edit({ state: state as Draft['state'] })} /></label>
+              </div>
+              <label className="block">正文（必填）
+                <Area label="正文" rows={3} value={draft.body} onChange={body => edit({ body })} />
+              </label>
+              <div className="idea-pair">
+                <label>来由或修订说明
+                  <Area label="来由或修订说明" rows={2} value={draft.reason} onChange={reason => edit({ reason })} />
+                </label>
+                <label>下一步想法
+                  <Area label="下一步想法" rows={2} value={draft.next_thought} onChange={next_thought => edit({ next_thought })} />
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+                <span>关联（可选）</span>
+                <Btn onClick={() => edit({ links: [...draft.links, { kind: 'person', ref: '' }] })}>添加关联</Btn>
+              </div>
+              {draft.links.map((link, i) => (
+                <div key={i} className="flex flex-wrap items-center gap-2">
+                  <Select label="关联类型" value={link.kind} options={options(linkKinds)}
+                    onChange={kind => edit({ links: replace(draft.links, i, { ...link, kind: kind as Link['kind'] }) })} />
+                  <Input label="关联编号或出处" placeholder="关联编号或出处" value={link.ref} className="basis-32"
+                    onChange={ref => edit({ links: replace(draft.links, i, { ...link, ref }) })} />
+                  {link.kind === 'space' && link.ref.trim() && <a href={'#spaces?id=' + encodeURIComponent(link.ref.trim())}>查看作品 →</a>}
+                  <Btn onClick={() => edit({ links: draft.links.filter((_, n) => n !== i) })}>移除关联</Btn>
+                </div>
+              ))}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+                <span>想起的条件（可选）</span>
+                <Btn onClick={() => edit({ conditions: [...draft.conditions, { kind: 'time', spec: {}, next_due_ms: null }] })}>添加条件</Btn>
+              </div>
+              {draft.conditions.map((c, i) => {
+                const field = keyFields[c.kind];
+                const update = (item: Condition) => edit({ conditions: replace(draft.conditions, i, item) });
+                return (
+                  <div key={c.condition_id ?? i} className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Select label="条件类型" value={c.kind} options={options(kinds)}
+                        onChange={kind => update({ ...c, kind: kind as Condition['kind'], spec: {}, next_due_ms: null })} />
+                      {field && <Input label={field.label} placeholder={field.label} className="basis-32"
+                        value={String(c.spec[field.key] ?? '')}
+                        onChange={v => update({ ...c, spec: { ...c.spec, [field.key]: v } })} />}
+                      {timed(c) && <>
+                        <label>本地时间 <Input label="本地时间" type="datetime-local" value={localTime(c)} onChange={v => update(reschedule(c, v))} /></label>
+                        <label>周期（毫秒） <Input label="周期（毫秒）" className="w-32" placeholder="留空不重复"
+                          value={String(c.spec.interval_ms ?? '')} onChange={v => update(interval(c, v))} /></label>
+                      </>}
+                      <Btn onClick={() => edit({ conditions: draft.conditions.filter((_, n) => n !== i) })}>移除条件</Btn>
+                    </div>
+                    {timed(c) && <p className="text-mute">
+                      {c.spec.at ? '约定：' + String(c.spec.at) + ' · ' : ''}
+                      {c.next_due_ms === null ? '未安排下一次' : '下一次：' + dateText(c.next_due_ms)}
+                    </p>}
+                  </div>
+                );
+              })}
+            </fieldset>
+            {error && <div ref={alert}><Err msg={error} /></div>}
+            <div className="my-3 flex flex-wrap items-center gap-2">
+              <Btn kind="primary" disabled={!dirty || !draft.body.trim() || saving || observing} onClick={() => void save()}>
+                {saving ? '正在保存…' : '保存意向'}
+              </Btn>
+              {selected ? (
+                <Btn disabled={saving || observing} onClick={() => void open(selected.id)}>{dirty ? '放弃修改并重读' : '重读此条'}</Btn>
+              ) : (
+                <Btn disabled={saving} onClick={() => { setDraft(null); setError(''); show(false); }}>放弃新增</Btn>
+              )}
+              {observing ? <span className="text-warn">请先保存或取消观察编辑，再修订意向。</span>
+                : dirty && <span className="text-warn">改动尚未保存</span>}
+            </div>
+            {selected && <details key={selected.id} className="border-t border-line py-3">
+              <summary className="cursor-pointer">历史版本（{history.length}）</summary>
+              {history.map(h => (
+                <section key={h.revision} className="space-y-1 border-b border-line py-3 whitespace-pre-wrap">
+                  <p className="text-mute">第 {h.revision} 版 · {sourceText(h.source)} · {dateText(h.updated_ms)} · {states[h.state]}</p>
+                  {h.title && <strong>{h.title}</strong>}
+                  <p>{h.body}</p>
+                  {h.reason && <p>来由：{h.reason}</p>}
+                  {h.next_thought && <p>下一步：{h.next_thought}</p>}
+                  {h.links.map((l, i) => <p key={i}>{linkKinds[l.kind]}：{l.kind === 'space'
+                    ? <a href={'#spaces?id=' + encodeURIComponent(l.ref)}>{l.ref}</a> : l.ref}</p>)}
+                  {h.conditions.map((c, i) => <p key={i}>条件：{describe(c)}</p>)}
+                </section>
+              ))}
+            </details>}
+            {selected && <ObservationList key={selected.id + ':' + selected.revision} item={selected}
+              onEdit={setObservation} disabled={saving || !!stale} />}
+          </>}
+        </div>
+      </div>
+    </div>
+  );
+}

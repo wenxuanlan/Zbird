@@ -1,0 +1,15 @@
+.overview-activity-body:has(.overview-initial-setup) { display: grid; grid-template-columns: minmax(0, 1fr) var(--activity-width) calc(var(--activity-width) / 2); gap: 12px; }
+.overview-activity-body:has(.overview-initial-setup) > .overview-activity-copy { width: auto; }
+.overview-initial-setup { min-width: 0; }
+.overview-initial-setup > .free-activity { position: static; width: 100%; margin-top: 12px; }
+.initial-setup-entry { display: grid; gap: 5px; }
+.initial-setup-entry > button { width: 100%; font-size: 14px; padding: 8px 12px; }
+.initial-setup-entry > span { color: var(--color-mute); font-size: 10px; }
+.initial-setup-content { display: grid; gap: 20px; min-width: 0; }
+.initial-setup-content > section { min-width: 0; }
+.initial-setup-content h3 { color: var(--color-leaf); margin-bottom: 10px; }
+.initial-setup-content p { margin-block: 8px; }
+@container (max-width: 560px) {
+  .overview-activity-body:has(.overview-initial-setup) { display: block; }
+  .overview-initial-setup { width: 100%; max-width: 480px; margin-top: 20px; }
+}

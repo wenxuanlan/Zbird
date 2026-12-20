@@ -1,0 +1,34 @@
+{
+  "name": "zbird-web",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "description": "竹鸟 2.0 软件界面（翠竹植物学 · 纸本与竹墨双主题）",
+  "author": "竹鸟",
+  "scripts": {
+    "check": "tsc -b",
+    "build": "tsc -b && node scripts/check-source-layout.cjs && vite build --config vite.config.ts --emptyOutDir false && node scripts/check-built-ui.cjs"
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "electron",
+      "electron-winstaller"
+    ]
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "electron": "44.7.2",
+    "electron-builder": "^26.15.3",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.0.0"
+  }
+}

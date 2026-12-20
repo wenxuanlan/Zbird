@@ -1,0 +1,26 @@
+/* 任务现场看板：只读；窄屏单列。颜色只走主题 token，不另起一套。 */
+.task-board { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+.task-board-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; }
+.task-board-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .5rem; }
+.task-board dl { display: grid; grid-template-columns: minmax(6rem, auto) minmax(0, 1fr); gap: .35rem 1rem; margin: .5rem 0; }
+.task-board dt { color: var(--color-mute); }
+.task-board dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-board pre { margin: .35rem 0; max-height: 22rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85em; }
+.task-board details { margin-top: .5rem; }
+.task-board summary { cursor: pointer; overflow-wrap: anywhere; }
+.task-plan-title { margin: 1rem 0 .5rem; font: 16px/1.6 var(--font-book); color: var(--color-body); }
+.task-plan-item, .task-attention-item { padding: .6rem 0; border-bottom: 1px solid var(--color-line); }
+.task-plan-item:last-child, .task-attention-item:last-child { border-bottom: 0; }
+.task-subagents { margin-top: .5rem; }
+.task-subagents > summary { font: 15px/1.6 var(--font-book); }
+.task-subagent-item { padding: .5rem 0; border-bottom: 1px solid var(--color-line); }
+.task-subagent-item:last-child { border-bottom: 0; }
+.task-subagent-item summary { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; }
+.task-subagent-task { overflow-wrap: anywhere; }
+.task-plan-head, .task-attention-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; }
+.task-plan-goal { margin: .5rem 0; font: 600 16px/1.6 var(--font-book); overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .task-board-stats { grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); }
+  .task-board dl { grid-template-columns: minmax(0, 1fr); gap: .15rem; }
+  .task-board dd { margin-bottom: .4rem; }
+}
