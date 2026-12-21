@@ -76,7 +76,7 @@ def verify_asar(path):
             result[key] = value
         return result
     header = json.loads(data[16:16 + json_size], object_pairs_hook=unique)
-    expected = {'electron/main.cjs', 'electron/preload.cjs', 'electron/smoke.cjs', 'package.json'}
+    expected = {'electron/main.cjs', 'electron/preload.cjs', 'electron/smoke.cjs', 'package.json', 'LICENSE'}
     found, ranges = set(), []
     base = 8 + header_size
     def visit(entries, prefix=''):
@@ -133,8 +133,14 @@ def collect():
         if not path.is_file() or not safe_name(Path(target)) or target in files:
             raise ValueError('invalid or duplicate package entry: ' + target)
         files[target] = path
-    for name in ('README.md', '初始化环境.ps1', 'THIRD_PARTY_NOTICES.md'):
+    for name in ('README.md', '初始化环境.ps1', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
+                 'docs/licenses/dsh-free-search.txt', 'app/zhuniao2/LICENSE'):
         add(ROOT / name, name)
+    project_license = files['LICENSE'].read_bytes()
+    if (b'SPDX-License-Identifier: LicenseRef-MITNC-1.0' not in project_license
+            or any(regular(ROOT / folder / 'LICENSE').read_bytes() != project_license
+                   for folder in ('app/web', 'app/zhuniao2'))):
+        raise ValueError('missing or inconsistent MITNC-1.0 license')
     backend = ROOT / 'app/zhuniao2'
     add(backend / 'pyproject.toml', 'app/zhuniao2/pyproject.toml')
     for path in walk(backend / 'zhuniao'):

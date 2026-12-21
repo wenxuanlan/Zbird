@@ -1,6 +1,8 @@
 # Third-party notices
 
-These licenses apply only to the named third-party components, not to Zbird's own code. No project-wide open-source license is granted by this notice.
+Zbird's own work is subject to [MITNC-1.0](LICENSE). This does not relicense third-party materials. The licenses below apply only to their respective components.
+
+The search implementation references the approach of dsh-free-search 0.9.11. Its [original MIT notice](docs/licenses/dsh-free-search.txt) is preserved separately.
 
 The Windows desktop includes Electron 44.7.2 and Chromium components. Preserve the complete `desktop/LICENSE.electron.txt` and `desktop/LICENSES.chromium.html` distributed with the desktop runtime, together with all other runtime resources. Their upstream notices govern those components.
 

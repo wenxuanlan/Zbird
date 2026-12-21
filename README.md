@@ -12,12 +12,16 @@
 
 本公开副本不包含原使用者的记忆、聊天记录、竹鸟人格正文、个人规则、账户配置、令牌、签名凭据、本地 Python 环境或模型。首次运行生成本目录自己的配置与数据，请勿把运行后的 `data/`、`config/`、`logs/`、`.venv/` 再上传。
 
-本次未授予开源许可证；公开源码不等于 MIT 或其他开源授权。第三方软件仍受其各自许可证约束。发行包应保留 Electron 与 Chromium 等第三方许可文件。QQ 网关、GPT-SoVITS、模型与其他外部软件不随包提供，应自行取得合法副本并遵守上游使用条件。
+竹鸟自有代码、文档及相关文件采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，标识为 `LicenseRef-MITNC-1.0`。这是**源码可用许可**，不是标准 MIT，也不符合 OSI 的开源定义。除协议指定的排除方外，允许使用、修改、再分发和商用。复制或分发时须保留许可所要求的声明；再分发、再许可及衍生作品仍须遵守第 2 节对 Anthropic 等排除方的限制。独立用户选择工具的规则见第 2(c) 节。完整条款以本仓库的 [LICENSE](LICENSE) 为准，文本来自 [the-shop/mitnc](https://github.com/the-shop/mitnc/blob/c60939f0d38bcd3368c16680de33d2cf96adb87a/LICENSE)。
+
+第三方组件仍适用其各自的许可证，见 [第三方声明](THIRD_PARTY_NOTICES.md)。发行包应保留本项目许可及 Electron 与 Chromium 等第三方许可文件。QQ 网关、GPT-SoVITS、模型与其他外部软件不随包提供，应自行取得合法副本并遵守上游使用条件。
 
 ## Windows x64 ZIP 布局
 
 ```text
 发行根/
+  LICENSE                  # 竹鸟自有部分的 MITNC-1.0 许可
+  THIRD_PARTY_NOTICES.md   # 第三方组件另遵循原许可
   desktop/                 # 完整 Electron 目录，不是单个 exe
   app/zhuniao2/            # 后端代码与依赖声明
   app/web/dist/            # 净源码构建的前端
