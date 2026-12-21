@@ -312,3 +312,23 @@ def test_management_tool_rejects_non_object_arguments_before_dispatch(zb_db, mon
         assert result == {"ok": False, "text": "合成业务回执"}
         assert calls.pop() == ("current_time", fields.get("参数", {}), {"current_time"})
     assert not calls
+
+
+def test_library_index_and_each_chapter_are_on_demand(wire):
+    from zhuniao import method_guides
+    row = method_guides.read_guide("library")
+    assert len(row["sections"]) == 7 and "目录" in row["sections"]
+    for section in row["sections"]:
+        page = method_guides.get_guide("library", section)
+        assert page["next_offset"] is None and len(page["text"]) > 160
+    assert "command_status" in method_guides.get_guide("library", "脚本与批处理")["text"]
+    index = ("read_method", {"name": "library"})
+    article = ("read_method", {"name": "library", "section": "脚本与批处理"})
+    before, contents, opened = wire.run("activity", reply(calls=[index]),
+                                         reply(calls=[article]), reply("done"))
+    assert "按眼下的问题选一章" not in str(before)
+    assert "按眼下的问题选一章" in str(contents) and "ConvertTo-Json -InputObject" not in str(contents)
+    assert "ConvertTo-Json -InputObject" in str(opened) and "课程索引核对" not in str(opened)
+    chat, = wire.run("chat", reply("done"))
+    for data in [chat, work_context.load_shared()["messages"]]:
+        assert "按眼下的问题选一章" not in str(data) and "ConvertTo-Json -InputObject" not in str(data)

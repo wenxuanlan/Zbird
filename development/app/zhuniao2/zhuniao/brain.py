@@ -1194,6 +1194,15 @@ class _MainEngine:
                     out.text = ""
                     return out
             stage = "llm"
+            if activity_brief is not None and round_no > 1 and all(b.done for b in self.visuals):
+                # 刚取回的临时正文不在共享历史中；让调用者先读到它，再做软交接。
+                for tail in reversed(self.convo):
+                    if tail.get("role") != "tool":
+                        _cp("activity_boundary")
+                        break
+                    if tail.get("name") in _MEMORY_READS or tail.get("name") in {
+                            "read_method", "desktop_view", "desktop_action", "learn_experience"}:
+                        break
             _cp("model")
             if self.session is not None or next_step_messages is not None:
                 incoming = self.session.collect_messages() if self.session is not None else (next_step_messages() or [])
@@ -1838,6 +1847,13 @@ class _MainEngine:
                             _event.source.window_view += str(res.get('text') or '') + '\n'
                             res = {**res, 'text': '聊天记录已临时展示。', 'payload': None}
                     ok = res.get("ok") is True
+                    if executed and self.video_history:
+                        from . import video_context
+                        video_context.after_tool(self.video_history, context, name, ok)
+                    if executed and activity_brief is not None:
+                        observe = getattr(activity_brief, "observe", None)
+                        if observe is not None:
+                            observe(name, ok)
                     emitted = res.get("emitted") is True
                     spoke = spoke or emitted
                     out.spoke = out.spoke or spoke

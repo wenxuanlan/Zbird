@@ -452,3 +452,54 @@ def test_partial_transcript_episode_on_chat_wire(zb_db, monkeypatch, where):
         assert len(_receipts()) == 1 and "离线台词" not in str(work_context.load_shared())
     finally:
         main.close()
+
+
+def test_search_parks_video_and_segment_restores_all_parts(session, monkeypatch):
+    from zhuniao.tools import net
+    monkeypatch.setattr(net, "_web_search", lambda *a, **kw: dict(ok=True, text="search", payload=None))
+    ctx = _actor()
+    ctx = replace(ctx, grants={**ctx.grants, "web_search": TOOLS["web_search"]})
+    _, full, search, later = _event(session, ctx, _tool("open_video", url="BV1111111111"),
+                                    _tool("web_search", q="synthetic"), _tool("current_time"), reply("done"))
+    assert _images(full) and COARSE in str(full)
+    for page in (search, later):
+        assert not _images(page) and COARSE not in str(page)
+        assert "收起" in _plain(page) and "watch_video_segment" in _plain(page)
+    elsewhere, = _event(session, _actor(where="elsewhere"), reply("other"))
+    assert "已收起" not in _plain(elsewhere) and COARSE not in str(elsewhere)
+    pending, restored = _event(session, _actor(), _tool("watch_video_segment", video_id=VIDEO,
+                                                       start=40, end=50, detail=True), reply("back"))
+    assert not _images(pending) and COARSE not in str(pending)
+    assert _images(restored)[:len(_images(full))] == _images(full)
+    assert str(restored).count(COARSE) == str(restored).count(DETAIL) == 1
+    assert len(_receipts()) == 2
+
+
+def test_activity_yields_after_receipt_not_between_sampling_and_request(session):
+    requests = []
+    answers = iter([_tool("open_video", url="BV1111111111"), _tool("current_time")])
+
+    def model(messages, **kw):
+        requests.append(deepcopy(messages))
+        return next(answers)
+
+    def handoff(stage):
+        if stage == "activity_boundary":
+            raise brain.ThinkStopped()
+
+    gate = OutboundGate("service")
+    token = gate.new_operation()
+    try:
+        with bind_operation(token):
+            submit(session, "合成活动", _actor(), model, call_spec, purpose="自由活动",
+                   activity_brief=lambda: "合成简报", memory_block="", checkpoint=handoff)
+            for _ in range(4):
+                step = session.advance()
+                if step.idle:
+                    break
+        assert step.idle and step.settled[0].thought.stopped
+        assert len(requests) == 2 and _images(requests[1]) and COARSE in str(requests[1])
+        assert len(_receipts()) == 1
+    finally:
+        gate.revoke(token)
+        gate.close()

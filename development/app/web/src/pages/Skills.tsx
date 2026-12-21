@@ -4,7 +4,7 @@ import { Area, Blank, Btn, Field, Input, Loading, Select, Tabs, Tag } from '../c
 import { api, errText } from '../lib/api';
 import './Skills.css';
 
-const methods = { attention: '长期关注', phone: '手机操作' };
+const methods = { attention: '长期关注', phone: '手机操作', library: '内部技术文库' };
 const verification = { passed: '合成试跑通过', failed: '合成试跑未通过', unknown: '验证未知', notes: '未试跑' };
 const disableNote = '停用会暂停引用它的观察，恢复不会自动重启。';
 const textFields = { title: '标题', purpose: '用途', scene: '适用场景', inputs: '输入', outputs: '输出',
@@ -775,7 +775,7 @@ export default function Skills() {
     <details className="mb-4 text-sm leading-6">
       <summary className="text-leaf">什么时候把经验做成技能？</summary>
       <p>经验记这一次的经过，技能留给下次用。例如经常按月份筛花期，先搜已有方法，没有再新建技能。写清适用场景和步骤即可，也可关联来源经验编号。</p>
-      <p>要连用多个工具，再编排流程、用样本合成试跑。试跑不保存也不外发，实际运行可能产生费用或发出消息。到「规范方法」可查长期关注等指南。</p>
+      <p>要连用多个工具，再编排流程、用样本合成试跑。试跑不保存也不外发，实际运行可能产生费用或发出消息。到「规范方法」可查阅和修订内部技术文库、长期关注和手机指南。</p>
       <p className="flex flex-wrap gap-x-4">工具说明：
         <a href="#tools?name=skills">查找、试跑与执行技能</a>
         <a href="#tools?name=learn_experience">记录经验</a>

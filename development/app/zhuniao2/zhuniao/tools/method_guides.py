@@ -1,14 +1,15 @@
 """按章节读当前规范方法。运行记录只留动作，正文由本轮来源临时持有。"""
 from .. import execution, work_grants
+from ..method_guides import NAMES
 from ..textutil import truncate
 from . import Param, TOOLS, register
 
 
 @register(
-    "read_method", "按章节查技术手册：意向与长期关注、手机操作。",
+    "read_method", "按需查内部技术文库、长期关注和手机操作。",
     [
-        Param("name", "string", "attention 意向与长期关注，phone 手机。", required=True, enum=("attention", "phone")),
-        Param("section", "string", "章节名；留空从全篇读。attention 可选 起步、网页清单、来源与时效、登记与展开、故障定位、复用个人技能。"),
+        Param("name", "string", "library 内部技术文库，attention 意向与长期关注，phone 手机。", required=True, enum=NAMES),
+        Param("section", "string", "章节名。library 留空读目录，可选 知识维护、视频与片源、脚本与批处理、失败与续接、经验与技能、探索与意向。其他册留空从全篇读。"),
         Param("offset", "int", "续读位置，沿用原章节。"),
         Param("version", "string", "续读填上次返回的版本。"),
     ],
@@ -25,7 +26,9 @@ def read_method(name: str, section: str = "", offset: int = 0, version: str = ""
         return {"ok": False, "text": "请核对方法、章节和位置；续读需带原版本。"}
     try:
         work_grants.require(ctx.file_policy)
-        page = method_guides.get_guide(name, section, offset, version=version)
+        page = method_guides.get_guide(name, section, offset, version=version,
+                                      index_only=name == "library" and not section)
+        section = page["section"]
     except (ValueError, work_grants.PolicyDenied) as exc:
         return {"ok": False, "text": str(exc)}
     meta = {key: page[key] for key in ("name", "section", "version", "next_offset")}

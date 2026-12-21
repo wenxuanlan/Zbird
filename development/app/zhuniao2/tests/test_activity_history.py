@@ -431,3 +431,131 @@ def test_legacy_projection_preserves_real_words_pairing_and_source(clock):
         assert work_context.load_shared()['messages'][:len(before)] == before
     finally:
         session.close()
+
+
+
+def test_handoff_is_between_turns_and_excludes_video_wait(choice_host, clock, monkeypatch):
+    rt, _ = choice_host
+    now = [0.0]
+    rt._monotonic = lambda: now[0]
+    state, _ = begin(rt, clock[0])
+    deadline = state["deadline_ms"]
+    observed = []
+
+    async def drive(*, context, checkpoint, **kwargs):
+        budget = context.budget
+        checkpoint("model")
+        now[0] += 894
+        with budget.suspend_deadline():
+            now[0] += 25
+        checkpoint("activity_boundary")
+        observed.append(budget.check())
+        assert observed[-1] > 120
+        now[0] += 20
+        checkpoint("model_done")
+        checkpoint("tool:current_time")
+        checkpoint("tool_done:current_time")
+        with pytest.raises(brain.ThinkStopped):
+            checkpoint("activity_boundary")
+        assert budget.check() > 120
+        now[0] = (deadline - state["started_ms"]) / 1000
+        with pytest.raises(execution.BudgetExceeded):
+            budget.check()
+        return brain.Thought(rounds=1, stopped=True)
+
+    monkeypatch.setattr(rt, "_run_thought", drive)
+    asyncio.run(rt._step(state))
+    assert observed and activity.load()["failures"] == 0
+
+
+def test_review_offers_facts_once_per_trigger_without_writing(choice_host, clock, monkeypatch):
+    rt, _ = choice_host
+    state, _ = begin(rt, clock[0])
+    before = [db.scalar("SELECT count(*) FROM " + name) for name in
+              ("activity_notes", "experiences", "skill_versions", "intentions")]
+
+    async def drive(*, activity_brief, **kwargs):
+        hint = "【自由活动回看"
+        assert hint not in activity_brief()
+        for _ in range(2):
+            activity_brief.observe("open_video", False)
+        first = activity_brief()
+        assert hint in first and "open_video" in first and "失败2次" in first
+        assert hint in activity_brief()  # request rebuilt, not consumed
+        activity_brief.submitted()
+        assert hint not in activity_brief()
+        for _ in range(10):
+            activity_brief.observe("command_status", True)
+        assert "command_status" in activity_brief()
+        activity_brief.submitted()
+        clock[0] = state["deadline_ms"] - 90000
+        assert "未完成" in activity_brief() and hint in activity_brief()
+        activity_brief.submitted()
+        assert hint not in activity_brief()
+        return brain.Thought(rounds=1)
+
+    monkeypatch.setattr(rt, "_run_thought", drive)
+    asyncio.run(rt._step(state))
+    assert before == [db.scalar("SELECT count(*) FROM " + name) for name in
+                      ("activity_notes", "experiences", "skill_versions", "intentions")]
+
+
+def test_real_activity_reads_transient_page_before_soft_handoff(clock, choice_host, monkeypatch):
+    rt, main = choice_host
+    elapsed = [0.0]
+    rt._monotonic = lambda: elapsed[0]
+    seen = []
+
+    def model(messages, **kwargs):
+        seen.append(str(messages))
+        if len(seen) == 1:
+            elapsed[0] = 901
+            return reply(calls=[("read_method", {"name": "library", "section": "脚本与批处理"})])
+        if len(seen) == 2:
+            return reply(calls=[("current_time", {})])
+        return reply("结束")
+
+    monkeypatch.setattr(brain, "chat", model)
+
+    async def scenario():
+        main.start(rt._gate)
+        try:
+            state, _ = begin(rt, clock[0])
+            await rt._step(state)
+            assert len(seen) == 2 and "ConvertTo-Json -InputObject" in seen[1]
+            assert not activity.load()["failures"] and rt._review.calls["current_time"] == 1
+            await rt._step(activity.load())
+            assert len(seen) == 3 and "ConvertTo-Json -InputObject" not in seen[-1]
+        finally:
+            assert (await main.stop(2))["clean"]
+
+    asyncio.run(scenario())
+
+
+def test_real_activity_review_stays_out_of_shared_history(clock, choice_host, monkeypatch):
+    rt, main = choice_host
+    seen = []
+
+    def model(messages, **kwargs):
+        seen.append(str(messages))
+        if len(seen) <= 2:
+            return reply(calls=[(GOAL, {"goal": "合成目标" + str(len(seen))})])
+        if len(seen) == 3:
+            return reply(calls=[("current_time", {})])
+        return reply("结束")
+
+    monkeypatch.setattr(brain, "chat", model)
+
+    async def scenario():
+        main.start(rt._gate)
+        try:
+            state, _ = begin(rt, clock[0])
+            await rt._step(state)
+            assert ["【自由活动回看" in page for page in seen] == [False, False, True, False]
+            assert "成功登记目标2次" in seen[2]
+            assert "【自由活动回看" not in str(work_context.load_shared())
+            assert not db.scalar("SELECT count(*) FROM experiences")
+        finally:
+            assert (await main.stop(2))["clean"]
+
+    asyncio.run(scenario())

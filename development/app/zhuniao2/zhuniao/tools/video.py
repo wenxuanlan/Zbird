@@ -54,6 +54,9 @@ def _call(fn, *args):
         raise
     except video_watch.VideoError as exc:
         code = str(exc)
+        if code == "invalid_video_url":
+            return {"ok": False, "text": "首P可用纯BV号，分P请用完整链接 https://www.bilibili.com/video/你的BV号?p=2。详见 read_method 的 library「视频与片源」。",
+                    "error_code": code}
         if code == _CACHE_MISSING:
             return {'ok': False, 'text': '视频缓存不存在，请用原来源重新调用 open_video，并使用新返回的 video_id 续看。',
                     'error_code': code}
@@ -66,7 +69,7 @@ def _call(fn, *args):
 
 
 @register('open_video', '先打开视频，url/attachment_id/path恰好填一个；自动粗看0-min(2100,总时长)秒并返回video_id（64位小写十六进制缓存标识）和next_start，粗看已到末尾时next_start为None。复看时把video_id原样传给watch_video_segment。BV号只放url。粗看是带编号和绝对秒时间戳的稀疏分镜，不是连续视频；动作或小字请按时间区间detail=true细看。',
-          [Param('url', 'string', 'B站https视频URL或BV号（BV只填这里，含分P）', default=''),
+          [Param('url', 'string', 'B站完整https视频URL（分P用完整链接加?p=2）或纯BV号（首P）', default=''),
            Param('attachment_id', 'string', '本轮或已验证引用给出的QQ视频标识；失效请重发/重引', default=''),
            Param('path', 'string', '本地MP4/FLV路径，可用任意可读文件的绝对路径；相对路径按当前工作区解析，须有read_file权限', default='')], scope='视频', danger=True)
 def open_video(url='', attachment_id='', path=''):

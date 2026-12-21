@@ -11,7 +11,7 @@ from . import execution, work_grants
 from .paths import get_paths
 
 _BUILTINS = Path(__file__).with_name("guides")
-_NAMES = ("attention", "phone")
+NAMES = ("attention", "phone", "library")
 _VERSION = re.compile(r"[0-9a-f]{64}")
 _PAGE = 2400
 
@@ -31,7 +31,7 @@ def _workspace(*, write=False):
 
 
 def _check(name, version=""):
-    if name not in _NAMES:
+    if name not in NAMES:
         raise ValueError("没有这份规范方法。")
     if not isinstance(version, str) or (version and not _VERSION.fullmatch(version)):
         raise ValueError("请用规范方法返回的版本号。")
@@ -125,10 +125,10 @@ def history(name) -> list[str]:
 
 def catalog() -> list[dict]:
     with _workspace() as root:
-        return [{k: v for k, v in _read(root, name).items() if k != "text"} for name in _NAMES]
+        return [{k: v for k, v in _read(root, name).items() if k != "text"} for name in NAMES]
 
 
-def get_guide(name, section="", offset=0, *, version="") -> dict:
+def get_guide(name, section="", offset=0, *, version="", index_only=False) -> dict:
     _check(name, version)
     if not isinstance(section, str) or type(offset) is not int or offset < 0:
         raise ValueError("请用章节名和非负的续读位置。")
@@ -136,6 +136,12 @@ def get_guide(name, section="", offset=0, *, version="") -> dict:
     if (version or offset) and version != row["version"]:
         raise ValueError("续读需要当前版本号，方法变更后请重新读取。")
     text = row["text"]
+    if index_only and not section:
+        if "目录" in row["sections"]:
+            section = "目录"
+        elif row["sections"]:
+            text = "可按当前章节名查阅：" + "、".join(row["sections"])
+        # 没有任何章节时仍能分页读用户自定义的纯文本。
     if section:
         starts = _sections(text)
         if section not in starts:
@@ -184,7 +190,7 @@ def save_guide(name, text, *, expected_version, reset=False) -> dict:
 def backup_files():
     """只导出已知副本和命名规范的历史文件，不递归采集工作区。"""
     with _workspace() as root:
-        for name in _NAMES:
+        for name in NAMES:
             path = root / f"{name}.md"
             if _info(path) is not None:
                 yield path, f"workspace/{root.name}/{path.name}", ""

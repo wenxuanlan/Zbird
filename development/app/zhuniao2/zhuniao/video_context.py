@@ -57,6 +57,7 @@ class Recording:
     comparison: str
     label: str
     parts: list[dict]
+    parked: bool = False
 
     def permitted(self, context):
         spec = self.original.grants[self.tool]
@@ -99,6 +100,20 @@ def remember(history, source, context, material, parts):
                              material.get('comparison', ''), label, same.parts if same else deepcopy(body)))
 
 
+# 收起只影响后续请求，不删材料。一次新的成功交模会成为当前片。
+_SWITCH = frozenset({"web_search", "web_read", "browser_open", "run_command", "command_status"})
+
+
+def after_tool(history, context, name, ok):
+    if name not in _SWITCH and not (name == "free_activity_goal" and ok):
+        return
+    records = history.get((context.actor, context.where_key))
+    if records and not records[-1].parked:
+        # 最新回执被归档时，旧记录也不能因此自动展开。
+        for record in records:
+            record.parked = True
+
+
 def messages(history, context, current, visible, conversation, fits, *, pending=()):
     """Replay the active film or comparison. Archiving its receipt releases the batch."""
     live = {s['video_ref'] for m in conversation if (s := m.get('source') or {})
@@ -136,6 +151,14 @@ def messages(history, context, current, visible, conversation, fits, *, pending=
         seen.add(id(v.parts))
     if not selected:
         return []
+    if not active and records[-1].parked:
+        spec = context.grants.get("watch_video_segment")
+        if spec is None or not context.permits(spec):
+            return []
+        note = [{"role": "user", "content":
+                 f"【视频材料已收起】本次未附旧画面和字幕。可用 watch_video_segment 回看并恢复同片材料，"
+                 f"video_id={selected[0].video_id}。"}]
+        return note if fits(note) else []
     selected.reverse()
     full = [{'role': 'user', 'content': [{'type': 'text', 'text': v.label}, *v.parts]} for v in selected]
     if fits(full):

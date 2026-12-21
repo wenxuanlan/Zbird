@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from collections import Counter
 from contextlib import nullcontext
 from dataclasses import replace
 import json
@@ -59,7 +60,7 @@ _SYSTEM = """【自由活动】现在是主人给的自由活动时间，没有�
    只有决定提前结束本段并等待时，才给 free_activity_goal 传空字符串。
    跨时段的想法可用 intentions 留下或回看；想做可反复使用的离线应用可查 spaces 的 guide。
 7. 你输出的正文只是你自己的进度想法，不会自动发到 QQ。
-手机操作方法可按需用 read_method(name="phone") 查阅。
+手机操作方法可按需用 read_method(name="phone") 查阅。其他方法可用 read_method(name="library", section="目录") 查找。
 """
 
 
@@ -187,6 +188,47 @@ def _claim_notice(state: dict[str, Any]) -> None:
         state["notify"] = "claimed"
 
 
+class _ActivityReview:
+    """本时段的工具计数，只在自然发生的请求中展示，不保存参数或工具内容。"""
+
+    def __init__(self, session_id):
+        self.session_id = session_id
+        self.calls = Counter()
+        self.failures = Counter()
+        self.registrations = 0
+        self.shown = set()
+
+    def observe(self, name, ok):
+        self.calls[name] += 1
+        if not ok:
+            self.failures[name] += 1
+        elif name == "free_activity_goal":
+            self.registrations += 1
+
+    def preview(self, remaining_ms):
+        reasons = set()
+        if any(n >= 2 for n in self.failures.values()):
+            reasons.add("failures")
+        if any(n >= 10 for n in self.calls.values()):
+            reasons.add("repeat")
+        if self.registrations >= 2:
+            reasons.add("change")
+        if 0 < remaining_ms <= 300_000 and self.calls:
+            reasons.add("ending")
+        reasons -= self.shown
+        if not reasons:
+            return "", reasons
+        top = "、".join(f"{name} {n}次" for name, n in self.calls.most_common(3))
+        if "change" in reasons:
+            top += f"；成功登记目标{self.registrations}次"
+        failed = "、".join(f"{name} 失败{n}次" for name, n in self.failures.most_common(2))
+        facts = "；".join(filter(None, (top, failed)))
+        hint = ("\n【自由活动回看·可略过】本段工具统计：" + facts
+                + "。哪些尝试有新结果？未完成的事还差什么？值得留下时，可记进度、经验或技能，由你决定。"
+                + "方法见 read_method(name=\"library\", section=\"失败与续接\")。")
+        return hint, reasons
+
+
 class Runtime:
     """自由活动的时钟 + 线程 + 状态机。显式依赖，不在 import 时做任何 I/O。"""
 
@@ -215,6 +257,7 @@ class Runtime:
         # 启动日错开起点；本段页码固定，只记实际展示的编号和版号。
         self._choice_turn = now() // free_activity.DAY_MS
         self._shown_ideas: set[tuple[str, int]] = set()
+        self._review = _ActivityReview("")
         self._first_sample = True          # 本代第一拍只接续采样基准，不把离线间隔算成活动
         self._wrapping = False            # 真在收尾（_exposed 靠它区分「正在收尾」和「重启残留」）
         self._wrap_pending = False        # 收尾线程超时未退出：等它真退出再通知
@@ -889,26 +932,43 @@ class Runtime:
         session_id = state.get("session_id")
         shown = self._shown_ideas
         pending: set[tuple[str, int]] = set()
+        if self._review.session_id != session_id:
+            self._review = _ActivityReview(session_id)
+        review = self._review
+        pending_review = set()
 
         def activity_brief() -> str:
-            nonlocal pending
+            nonlocal pending, pending_review
             fresh = self._activity_state()
             if fresh.get("session_id") != session_id or _expired(fresh, self._now()):
                 raise brain.ThinkStopped("自由活动已经结束或换段")
             # 请求重建会再次组装简报；只以最后一次真正交模的版本为准。
             pending = shown.copy()
+            hint, pending_review = review.preview((fresh.get("deadline_ms") or 0) - self._now())
             return self._prompt(fresh, can_set="free_activity_goal" in context.grants, context=context,
-                                shown_ideas=pending)
+                                shown_ideas=pending) + hint
 
         def submitted() -> None:
             shown.update(pending)
+            review.shown.update(pending_review)
 
         activity_brief.submitted = submitted
+        activity_brief.observe = review.observe
 
         convo = [{"role": "system", "content": self._system_text(state, context)},
                  {"role": "user", "content": prompt}]
-        checkpoint = self._checkpoint(stop_at_ms=state.get("deadline_ms"),
-                                      session_key=str(state.get("session_key") or ""))
+        check = self._checkpoint(stop_at_ms=state.get("deadline_ms"),
+                                 session_key=str(state.get("session_key") or ""))
+        yield_at = self._monotonic() + _WORK_BUDGET_S
+
+        def checkpoint(stage):
+            if stage != "activity_boundary":
+                return check(stage)
+            # 只在完整工具组之后交回调度。视频等待仍不占用这段时间。
+            if self._monotonic() >= yield_at + context.budget.suspended_seconds:
+                raise brain.ThinkStopped("自由活动分段交接")
+            return True
+
         try:
             thought = await self._run_thought(
                 context=context, prompt=prompt, messages=convo, purpose="自由活动",
@@ -964,12 +1024,12 @@ class Runtime:
                 log.debug("自由活动进度笔记失败", exc_info=True)
 
     def _activity_left_s(self, state: dict[str, Any]) -> float:
-        """本来授权多久就跑到多久，单段最多 _WORK_BUDGET_S 再回来重看一次。"""
+        """仅让真实活动时限参与请求超时；分段由轮间 checkpoint 处理。"""
 
         deadline = state.get("deadline_ms")
         if not type(deadline) is int:
             return _WORK_BUDGET_S
-        return max(1.0, min((deadline - self._now()) / 1000.0, _WORK_BUDGET_S))
+        return max(0.001, (deadline - self._now()) / 1000.0)
 
     # ------------------------------------------------------------ 自约与观察事件
     def _host_idle(self) -> bool:
