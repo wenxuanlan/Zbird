@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api/zb/observations", tags=["竹鸟观察"], route_c
 
 @router.get("")
 def list_observations(id: str = ""):
-    return {"items": observations.listing(id=id)}
+    return observations.summary(id=id)
 
 
 @router.get("/{observation_id}")

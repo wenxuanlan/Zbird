@@ -12,6 +12,7 @@ import uuid
 from typing import Any, Sequence
 
 from . import db
+from .context_budget import Reclaim
 
 ROLES = frozenset({"system", "user", "assistant", "tool"})
 MAX_IDENTITY = 128
@@ -335,6 +336,7 @@ def _public(state: dict[str, Any]) -> dict[str, Any]:
                 "created_ms": a.get("created_ms", 0),
                 "count": a.get("count", 0),
                 "reason": a.get("reason", ""),
+                **({"budget": dict(a["budget"])} if a.get("budget") else {}),
             }
             for a in state["archives"]
         ],
@@ -402,10 +404,11 @@ def compress(
     keep_last: int = 12,
     expected_revision: int,
     operation_id: str = "",
+    reclaim: Reclaim | None = None,
 ) -> dict[str, Any]:
     """把旧的非 system 前缀归档，插入一条明确标注的历史摘要消息。
 
-    保留最近 keep_last 条（边界向前回退，不切开 assistant/tool 组）；
+    手动操作按条数切前缀；模型回收按当前投影的预算选择完整组，keep_last 只是保底；
     system 消息不归档、不被摘要替代。返回当前状态 + 新 archive_id。
     """
 
@@ -425,23 +428,34 @@ def compress(
         _check(state, expected_revision)
         messages = state["messages"]
 
-        head = 0
-        while head < len(messages) and messages[head]["role"] == "system":
-            head += 1
-        # Summaries remain intact; compress only fresh original messages after them.
-        if summary:
-            while head < len(messages) and (messages[head].get("archive_ref") or
-                    str(messages[head].get("content") or "").startswith(SUMMARY_HEADER)):
+        summary_msg = {"role": "user", "content": f"{SUMMARY_HEADER}\n\n{summary}"} if summary else None
+        if reclaim is None:
+            head = 0
+            while head < len(messages) and messages[head]["role"] == "system":
                 head += 1
-        cutoff = max(head, len(messages) - keep_last)
-        system_at = next((k for k in range(head, cutoff) if messages[k]["role"] == "system" or
-                          (summary and (messages[k].get("archive_ref") or str(messages[k].get("content") or "").startswith(SUMMARY_HEADER)))), None)
-        if system_at is not None:
-            cutoff = system_at
-        while cutoff > head and cutoff < len(messages) and messages[cutoff]["role"] == "tool":
-            cutoff -= 1
-        if cutoff <= head:
-            raise ValueError("没有可归档的完整非 system 旧消息")
+            # Summaries remain intact; compress only fresh original messages after them.
+            if summary:
+                while head < len(messages) and (messages[head].get("archive_ref") or
+                        str(messages[head].get("content") or "").startswith(SUMMARY_HEADER)):
+                    head += 1
+            cutoff = max(head, len(messages) - keep_last)
+            system_at = next((k for k in range(head, cutoff) if messages[k]["role"] == "system" or
+                              (summary and (messages[k].get("archive_ref") or str(messages[k].get("content") or "").startswith(SUMMARY_HEADER)))), None)
+            if system_at is not None:
+                cutoff = system_at
+            while cutoff > head and cutoff < len(messages) and messages[cutoff]["role"] == "tool":
+                cutoff -= 1
+            if cutoff <= head:
+                raise ValueError("没有可归档的完整非 system 旧消息")
+            picked = list(range(head, cutoff))
+            budget = {"trigger": "manual"}
+        else:
+            if summary_msg:
+                summary_msg["source"] = {"where_key": reclaim.where}
+            picked, budget = reclaim.select(messages, keep_last, summary_msg)
+            if not picked:
+                return {**_public(state), "archive_id": None, "budget": budget}
+            head = picked[0]
 
         now = int(time.time() * 1000)
         archive = {
@@ -449,19 +463,37 @@ def compress(
             "operation_id": operation_id,
             "created_ms": now,
             "reason": "compress" if summary else "archive",
-            "count": cutoff - head,
-            "messages": messages[head:cutoff],
+            "count": len(picked),
+            "messages": [messages[i] for i in picked],
+            "budget": budget,
             # 原文快照随归档文件保存；meta 仅保留归档索引。
             "snapshot": [m for m in messages if m["role"] != "system"],
             "summary_before": state["summary"],
         }
-        summary_msg = {"role": "user", "content": f"{SUMMARY_HEADER}\n\n{summary}", "archive_ref": archive["id"]}
         state["archives"].append(_store_archive(key, archive))
-        state["messages"] = messages[:head] + ([summary_msg] if summary else []) + messages[cutoff:]
+        removed = set(picked)
+        state["messages"] = [m for i, m in enumerate(messages) if i not in removed]
+        if summary_msg:
+            state["messages"].insert(head, {**summary_msg, "archive_ref": archive["id"]})
         state["summary"] = summary
         state["revision"] += 1
         _write_state(conn, key, state)
         return {**_public(state), "archive_id": archive["id"]}
+
+
+def record_followup(archive_id: str, metrics: dict) -> None:
+    """Attach only the next request's counters to the index, never rewrite archived originals."""
+    with db.tx() as conn:
+        head = _read_head(conn, _SHARED_KEY)
+        for item in reversed(head["archives"]):
+            if item["id"] != archive_id:
+                continue
+            budget = item.get("budget", {})
+            if budget.get("trigger") in ("model", "after_hint") and "next_total_estimate" not in budget:
+                for key in ("total_estimate", "input_actual", "cached_actual", "window"):
+                    budget["next_" + key] = metrics.get(key)
+                _write_head(conn, _SHARED_KEY, head)
+            break
 
 
 def restore(

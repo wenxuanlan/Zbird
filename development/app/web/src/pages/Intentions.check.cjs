@@ -1,0 +1,428 @@
+/** node src/pages/Intentions.check.cjs — 真实 TSX + 合成接口，不连接服务。 */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require('typescript');
+
+const instances = new Map(), effects = [], requests = [], writes = [];
+let slots = [], cursor, tree, failList = false, failDetail = false, failSave = false, holdA, holdSave;
+const react = {
+  useState(initial) {
+    const i = cursor++, local = slots;
+    if (!(i in local)) local[i] = typeof initial === 'function' ? initial() : initial;
+    return [local[i], v => { local[i] = typeof v === 'function' ? v(local[i]) : v; }];
+  },
+  useRef(initial) { return slots[cursor++] ||= { current: initial }; },
+  useEffect(fn, deps) {
+    const i = cursor++, last = slots[i];
+    if (!last || deps.some((d, n) => d !== last.deps[n])) {
+      const effect = slots[i] = { deps };
+      effects.push(() => { last?.cleanup?.(); effect.cleanup = fn(); });
+    }
+  },
+  createContext: () => ({}), Component: class {},
+};
+const at = '2028-09-10T13:14:15-04:00';
+const originalTime = { condition_id: 'c1', kind: 'time', spec: { at, note: '原时区' }, next_due_ms: Date.parse(at) };
+const a = { id: 'i-a', title: '春游', state: 'active', revision: 2, source: 'model', body: '看看花期', reason: '想踏青', next_thought: '', created_ms: 1, updated_ms: 2, links: [{ kind: 'task', ref: 'T-8' }], conditions: [originalTime] };
+const b = { ...a, id: 'i-b', title: '画画', body: '试试水彩', revision: 1, links: [], conditions: [] };
+const rows = { 'i-a': a, 'i-b': b };
+const due = Date.parse('2032-05-03T04:32:00Z');
+const event = { kind: 'event', condition_id: 'e1', spec: { key: '开花' }, next_due_ms: null };
+const focus = { ...a, id: 'a+b', links: [{ kind: 'space', ref: '作品引用' }], conditions: [
+  { ...originalTime, next_due_ms: null }, { ...originalTime, next_due_ms: due }, event,
+] };
+let recent = [focus];
+const rule = { id: focus.id, revision: 2, condition_id: 'e1', observation_id: 'o+1', rule_revision: 4,
+  state: 'active', source_ref: '观测.json', script_path: '树.json', script_version: 'v1',
+  mode: 'fact', interval_ms: 3600000, initial: true, next_due_ms: due };
+const run = { ...rule, run_id: 'r+1', status: 'unchanged', finished_ms: due };
+const obsWrites = [];
+let mismatch = false, failRules = false, failRulePost = false, currentRule = rule, wrongRule = false;
+let trial = null, otherRules = [];
+const api = {
+  async get(url) {
+    requests.push(url);
+    const { pathname, searchParams } = new URL(url, 'http://test.invalid');
+    if (pathname === '/overview') return { 今天: { msgs_in: 19, replies: 3 }, 最近: [{ text: '实际活动记录' }] };
+    if (['/memory/quality', '/embedding/status'].includes(pathname)) return {};
+    if (pathname === '/observations') {
+      if (failRules) throw Error('规则离线');
+      return searchParams.get('id') === focus.id
+        ? { items: [currentRule, ...otherRules].filter(Boolean), trial } : { items: [] };
+    }
+    if (pathname === '/observations/o%2B1') return { ...currentRule, id: wrongRule ? 'i-b' : currentRule.id, runs: [
+      { ...run, run_id: 'old-rule', rule_revision: 3 }, { ...run, run_id: 'old-idea', revision: 1 }, run,
+    ] };
+    if (pathname === '/observations/o%2B1/runs/r%2B1') {
+      return { ...run, revision: mismatch ? 1 : 2, value: '原样的值', diff: null };
+    }
+    if (pathname === '/intentions') {
+      if (failList) throw Error('列表离线');
+      if (searchParams.get('limit') === '3') return { items: recent, total: recent.length };
+      assert.equal(searchParams.get('limit'), '20');
+      const second = searchParams.get('cursor') === 'b & c';
+      return { items: second ? [b] : Object.values(rows), total: 3, next_cursor: second ? null : 'b & c' };
+    }
+    assert.equal(searchParams.get('history'), 'true');
+    const row = rows[decodeURIComponent(pathname.split('/').pop())];
+    if (failDetail) throw Error('详情离线');
+    if (row === a && holdA) await holdA;
+    const previous = { ...a, revision: 1, source: 'first-source', body: '旧想法' };
+    return { ...row, history: row === a ? [previous, row] : [row] };
+  },
+  async post(url, data) {
+    if (url === '/observations') {
+      obsWrites.push(structuredClone(data));
+      if (failRulePost) throw Error('观察版本冲突');
+      currentRule = { ...currentRule, ...data.rule, rule_revision: data.expected_revision + 1 };
+      return currentRule;
+    }
+    assert.equal(url, '/intentions');
+    writes.push(structuredClone(data));
+    if (holdSave) await holdSave;
+    if (failSave) throw Error('意向版本冲突');
+    const id = data.record.id || 'new';
+    assert.equal(data.expected_revision, rows[id]?.revision || 0);
+    const row = { ...(rows[id] || b), ...data.record, id, revision: data.expected_revision + 1, source: 'admin' };
+    return rows[id] = row;
+  },
+};
+const jsx = (type, props, key) => ({ type, props, key });
+function load(name) {
+  const code = ts.transpileModule(fs.readFileSync(path.join(__dirname, name + (name === '../lib/format' ? '.ts' : '.tsx')), 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+    reportDiagnostics: true,
+  });
+  assert.deepEqual(code.diagnostics.map(d => d.messageText), [], name);
+  const out = {};
+  new Function('exports', 'require', code.outputText)(out, id => {
+    if (id === 'react') return react;
+    if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
+    if (id === '../components/ui') return new Proxy({ useToast: () => () => {}, useLoad }, { get: (obj, key) => obj[key] || key });
+    if (id === '../lib/format') return format;
+    if (id.startsWith('../components/')) return { default: id };
+    if (id.endsWith('.css')) return {};
+    if (id === './Focus' || id === './Observations') return load(id.slice(2));
+    if (id === '../lib/api') return { api, errText: e => e.message };
+    if (id === './Intentions') return { Intentions };
+    throw Error(id);
+  });
+  return out;
+}
+const { useLoad } = load('../components/ui'), format = load('../lib/format');
+const { default: Overview } = load('Overview');
+const { Intentions } = load('Intentions');
+const { ActivityNotes } = load('ActivityNotes');
+function nodes(n = tree) { return Array.isArray(n) ? n.flatMap(child => nodes(child ?? null)) : n && typeof n === 'object' ? [n, ...nodes(n.props?.children ?? null), ...nodes(n.props?.extra ?? null)] : []; }
+function text(n) { return Array.isArray(n) ? n.map(text).join('') : n?.props ? text(n.props.children) : String(n ?? ''); }
+let root = Overview, target;
+function render() {
+  const mounted = new Set();
+  function visit(node, path) {
+    if (Array.isArray(node)) return node.map((n, i) => visit(n, path + '/' + (n?.key ?? i)));
+    if (!node?.props) return node;
+    if (typeof node.type === 'function') {
+      const key = path + ':' + node.type.name + ':' + (node.key ?? '');
+      mounted.add(key);
+      if (!instances.has(key)) instances.set(key, []);
+      slots = instances.get(key); cursor = 0;
+      return visit(node.type(node.props), key);
+    }
+    const p = node.props;
+    return { ...node, props: { ...p, children: visit(p.children, path + '/c'), extra: visit(p.extra, path + '/x') } };
+  }
+  tree = visit(jsx(root, { target }), 'root');
+  for (const [path, hooks] of instances) {
+    if (mounted.has(path)) continue;
+    hooks.forEach(h => h?.cleanup?.());
+    instances.delete(path);
+  }
+}
+async function settle() {
+  for (let i = 0; i < 8; ++i) { render(); effects.splice(0).forEach(fn => fn()); await Promise.resolve(); }
+}
+async function resume() {
+  // Activity 断开并重连副作用，不丢组件 state/ref。
+  for (const hooks of instances.values()) hooks.forEach((hook, i) => {
+    if (hook?.deps) { hook.cleanup?.(); delete hooks[i]; }
+  });
+  await settle();
+}
+function button(name) {
+  const btn = nodes().find(n => ['Btn', 'button'].includes(n.type) && (name instanceof RegExp ? name.test(text(n)) : name === text(n)));
+  assert(btn, '找不到按钮 ' + name);
+  return btn.props;
+}
+async function click(name) { const btn = button(name); assert(!btn.disabled, name + ' 不应禁用'); btn.onClick(); await settle(); }
+function field(label, index = 0) {
+  const el = nodes().filter(n => n.props?.label === label)[index];
+  assert(el, '找不到字段 ' + label);
+  return el.props;
+}
+function edit(label, value, index) { field(label, index).onChange(value); render(); }
+function shows(re) { assert.match(JSON.stringify(tree), re); }
+
+(async () => {
+  await settle();
+  assert(requests.includes('/intentions?state=active&limit=3'), '近况应只取最近三条进行中的意向');
+  shows(/她在关心什么/); shows(/春游/); shows(/看看花期/); shows(/作品引用/);
+  assert.match(text(tree), /收到 19 条消息，回应 3 句/); shows(/实际活动记录/);
+  assert.doesNotMatch(text(tree), /没跑|探测：上次未通过|手头还有 —|表情 —|占位名.*— 个/, '缺字段不能视为停机、探测失败或拼出缺数字的句子');
+  assert(text(tree).includes(new Date(due).toLocaleString('zh-CN', { hour12: false })));
+  assert(!text(tree).includes('2028'), '已消费的时间不能回退到 spec.at');
+  assert(nodes().some(n => n.props.href === '#intentions?id=a%2Bb'));
+  const work = '#spaces?id=' + encodeURIComponent('作品引用');
+  assert(nodes().some(n => n.type === 'a' && n.props.href === work), '近况应可直达作品空间');
+  assert(!requests.some(url => url.startsWith('/observations/')), '未展开时不读取作业与材料');
+  await click('近期观察');
+  assert(requests.includes('/observations?id=a%2Bb'));
+  await click(/查看记录/);
+  assert.equal(nodes().filter(n => n.type === 'Btn' && text(n) === '查看材料').length, 1, '近况只显示意向和规则两版均吻合的记录');
+  assert(!requests.some(url => url.includes('/runs/')));
+  mismatch = true;
+  await click('查看材料'); shows(/不符/);
+  assert(!text(tree).includes('原样的值'));
+  mismatch = false; await click('重试读取材料');
+  assert(requests.includes('/observations/o%2B1/runs/r%2B1'));
+  shows(/未变化/); shows(/原样的值/);
+  wrongRule = true; await click('刷新近况');
+  shows(/观察已换版/);
+  assert(!text(tree).includes('原样的值'), '刷新后不再保留换版前的证据');
+  wrongRule = false;
+  failList = true; await click('刷新近况'); shows(/列表离线/);
+  failList = false; recent = []; await click('刷新近况'); shows(/没有进行中/);
+  console.log('Focus: 活动记录、自约时间、原文链接、观察两版核对、按需材料与失败空态通过');
+
+  root = Intentions;
+  for (const kind of ['self', 'surf']) {
+    slots = [];
+    cursor = 0;
+    const view = nodes(ActivityNotes({ kind }));
+    assert(!view.some(n => n.type === Intentions), '独立页以外不挂第二个编辑器');
+    const links = view.filter(n => n.type === 'a').map(n => n.props.href);
+    assert.equal(links.includes('#intentions'), kind === 'self');
+    assert.equal(links.includes('#intentions?id=new'), kind === 'self');
+    effects.length = 0;
+  }
+  failList = true;
+  await settle(); shows(/列表离线/);
+  failList = false;
+  await click('刷新列表'); await click('下一页');
+  assert.equal(new URL(requests.at(-1), 'http://test.invalid').searchParams.get('cursor'), 'b & c');
+  assert(button('下一页').disabled);
+  await click('上一页');
+  edit('按状态筛选', 'paused'); await settle();
+  assert.match(requests.at(-1), /state=paused/);
+  edit('按状态筛选', ''); await settle();
+
+  let release;
+  holdA = new Promise(resolve => { release = resolve; });
+  await click(/春游/); await click(/画画/);
+  release(); await settle(); holdA = null;
+  assert.equal(field('正文').value, '试试水彩', '慢响应不得覆盖新选择');
+  failDetail = true; await click(/春游/); shows(/详情离线/);
+  failDetail = false; await click(/春游/);
+  shows(/旧想法/); shows(/first-source/); shows(/原时区|2028-09-10T13:14:15-04:00/);
+  assert.equal(writes.length, 0);
+  edit('标题', '花期'); failSave = true;
+  await click('保存意向'); shows(/意向版本冲突/);
+  assert.equal(field('标题').value, '花期');
+  assert(button(/画画/).disabled);
+  assert.deepEqual(writes.at(-1), { expected_revision: 2, record: { id: a.id, title: '花期' } });
+  failSave = false; await click('放弃修改并重读');
+  assert.equal(field('标题').value, '春游');
+  edit('意向状态', 'paused');
+  holdSave = new Promise(resolve => { release = resolve; });
+  const save = button('保存意向').onClick;
+  save(); save(); await settle();
+  assert.equal(writes.length, 2, '重复提交必须合并');
+  assert(button('新增意向').disabled);
+  release(); await settle(); holdSave = null;
+  assert.equal(rows[a.id].state, 'paused');
+  edit('意向状态', 'closed'); await click('保存意向');
+  assert.deepEqual(writes.at(-1), { expected_revision: 3, record: { id: a.id, state: 'closed' } });
+  edit('意向状态', 'active');
+  await click('添加条件'); edit('条件类型', 'person', 1); edit('人物 UID', '42');
+  await click('保存意向');
+  assert.equal(rows[a.id].state, 'active');
+  assert.deepEqual(rows[a.id].conditions[0], originalTime);
+  assert.equal(rows[a.id].conditions[1].spec.uid, '42');
+  assert.equal(rows[a.id].conditions[1].condition_id, undefined);
+  edit('本地时间', '2029-10-11T13:45');
+  await click('移除关联'); await click('保存意向');
+  const time = rows[a.id].conditions[0];
+  assert.equal(time.condition_id, 'c1');
+  assert.equal(time.spec.note, '原时区');
+  assert.equal(time.next_due_ms, new Date('2029-10-11T13:45').getTime());
+  assert.equal(Date.parse(time.spec.at), time.next_due_ms);
+  assert.match(time.spec.at, /[+-]\d\d:\d\d$/);
+  assert.deepEqual(rows[a.id].links, []);
+
+  await click('新增意向');
+  assert(button('保存意向').disabled);
+  edit('正文', '无期限的点子'); await click('保存意向');
+  assert.equal(writes.at(-1).expected_revision, 0);
+  assert.equal(writes.at(-1).record.id, undefined);
+  assert.equal(rows.new.body, '无期限的点子');
+  assert.deepEqual(rows.new.conditions, []);
+  await click('添加关联'); edit('关联类型', 'task'); edit('关联编号或出处', 'T-7');
+  await click('添加条件'); edit('条件类型', 'absence');
+  edit('事件标识', 'test-event'); edit('本地时间', '2029-10-11T11:24');
+  await click('保存意向');
+  assert.deepEqual(rows.new.links, [{ kind: 'task', ref: 'T-7' }]);
+  assert.equal(rows.new.conditions[0].spec.key, 'test-event');
+  await click('移除条件'); await click('保存意向');
+  assert.deepEqual(rows.new.conditions, []);
+  await click('添加条件'); edit('条件类型', 'context'); edit('话题或线索', '水彩');
+  await click('添加条件'); edit('条件类型', 'event', 1); edit('事件标识', 'new-frame');
+  await click('保存意向');
+  assert.deepEqual(rows.new.conditions.map(c => c.spec), [{ query: '水彩' }, { key: 'new-frame' }]);
+  const count = writes.length;
+  await click('新增意向');
+  edit('正文', '保留这一条'); await click('添加条件'); await click('保存意向');
+  shows(/请填写约定的本地时间/);
+  assert.equal(writes.length, count, '不应提交空条件');
+  await click('放弃新增');
+  assert(!nodes().some(n => n.type === 'Err'), '放弃新增后不能残留错误');
+  assert(writes.every(({ record }) => !('source' in record) && !('history' in record)));
+  console.log('Intentions: 编辑、历史、翻页、加载失败、读写竞争及状态修订通过');
+
+  rows[focus.id] = focus;
+  target = 'a+b'; await settle();
+  assert(requests.includes('/intentions/a%2Bb?history=true'));
+  assert.equal(field('正文').value, focus.body);
+  assert(nodes().some(n => n.type === 'a' && n.props.href === work), '意向编辑器应可直达作品空间');
+  edit('正文', '手头的草稿');
+  await click('返回列表'); await click('继续编辑');
+  target = b.id; await settle();
+  assert.equal(field('正文').value, '手头的草稿');
+  await click('继续当前编辑');
+  target = undefined; await resume();
+  assert.equal(field('正文').value, '手头的草稿');
+  assert(button('保存意向').disabled === false);
+  rows[focus.id] = { ...focus, revision: 3 };
+  await resume(); shows(/版本已变化/);
+  assert.equal(field('正文').value, '手头的草稿');
+  target = 'new'; await settle(); await click('放弃草稿并打开');
+  assert.equal(field('正文').value, '');
+  target = a.id; await settle();
+  edit('周期（毫秒）', '0'); await click('保存意向'); shows(/正整数/);
+  edit('周期（毫秒）', '7200000'); await click('保存意向');
+  assert.equal(rows[a.id].conditions[0].spec.interval_ms, 7200000);
+  assert.equal(rows[a.id].conditions[0].next_due_ms, time.next_due_ms);
+  edit('周期（毫秒）', ''); await click('保存意向');
+  assert.deepEqual(rows[a.id].conditions[0], time);
+  rows['bad-id'] = b;
+  target = 'bad-id'; await settle(); shows(/编号或版本不符/);
+  assert(!nodes().some(n => n.props.label === '正文'));
+  console.log('Intentions: 回忆页实链、目标转入、丢弃确认、窄窗返回、切页版本核对与周期增删通过');
+
+  rows[focus.id] = focus;
+  target = focus.id; await settle();
+  shows(/编号或版本不符/); // 清单仍为第 3 版，不能接受第 2 版旧响应。
+  await click('刷新列表'); await click('重试读取意向');
+  assert.equal(field('正文').value, focus.body);
+  const written = writes.length;
+  await click('查看记录');
+  assert.equal(nodes().filter(n => n.type === 'span' && text(n).includes('历史 · 规则')).length, 2);
+  wrongRule = true; await click('刷新观察'); shows(/观察已换版/);
+  wrongRule = false; await click('重试读取记录'); shows(/未变化/);
+  await click('编辑观察');
+  assert(button('保存观察').disabled, '只打开观察不能产生新版本');
+  edit('正文', '意向独立草稿'); edit('观察状态', 'paused');
+  assert(button('保存意向').disabled, '不能换掉观察草稿的绑定版本');
+  failRules = true; await resume(); shows(/规则离线/);
+  assert.equal(field('观察状态').value, 'paused');
+  failRules = false; await click('重试读取观察');
+  failRulePost = true; await click('保存观察'); shows(/观察版本冲突/);
+  const pinned = { observation_id: 'o+1', id: 'a+b', revision: 2, condition_id: 'e1' };
+  assert.deepEqual(obsWrites.at(-1), { expected_revision: 4, rule: { ...pinned, state: 'paused' } });
+  assert.equal(field('观察状态').value, 'paused');
+  assert.equal(field('正文').value, '意向独立草稿');
+  target = b.id; await settle();
+  await click('继续当前编辑');
+  assert.equal(field('观察状态').value, 'paused');
+  await click('放弃观察修改并重读');
+  failRulePost = false; await click('编辑观察');
+  edit('观察模式', 'semantic'); edit('首次通知', 'no'); edit('检查间隔（毫秒）', '60000');
+  const submit = button('保存观察').onClick;
+  submit(); submit(); await settle();
+  assert.equal(obsWrites.length, 2, '观察双击只能保存一次');
+  assert.deepEqual(obsWrites.at(-1), { expected_revision: 4,
+    rule: { ...pinned, mode: 'semantic', initial: false, interval_ms: 60000 } });
+  assert.equal(field('正文').value, '意向独立草稿');
+  currentRule = { ...rule, revision: 1, rule_revision: 6 };
+  await click('刷新观察'); shows(/未绑定当前意向/);
+  await click('重新绑定');
+  assert.equal(field('绑定事件').value, '', '同名条件也不能让旧观察自行换版');
+  assert(button('保存观察').disabled);
+  edit('绑定事件', 'e1'); await click('保存观察');
+  assert.deepEqual(obsWrites.at(-1), { expected_revision: 6, rule: {
+    observation_id: 'o+1', id: 'a+b', revision: 2, condition_id: 'e1',
+  } });
+  await click('新增观察');
+  edit('绑定事件', 'e1'); edit('观察来源', '花期资料.json');
+  edit('取数方式', 'skill'); edit('技能编号', 's1'); edit('技能版本', '3');
+  edit('检查间隔（毫秒）', '45000'); edit('首次通知', 'yes');
+  await click('保存观察');
+  assert.deepEqual(obsWrites.at(-1), { expected_revision: 0, rule: {
+    id: 'a+b', revision: 2, condition_id: 'e1', source_ref: '花期资料.json', mode: 'fact', state: 'active',
+    initial: true, skill_id: 's1', skill_revision: 3, interval_ms: 45000,
+  } });
+  await click('编辑观察');
+  edit('取数方式', 'script'); edit('脚本路径', '新脚本.json');
+  edit('下次检查时间', '2029-03-03T11:20'); await click('保存观察');
+  assert.deepEqual(obsWrites.at(-1), { expected_revision: 1, rule: {
+    ...pinned, script_path: '新脚本.json', next_due_ms: new Date('2029-03-03T11:20').getTime(),
+  } });
+  assert.equal(field('正文').value, '意向独立草稿');
+  assert.equal(writes.length, written, '观察保存不能偷偷保存意向草稿');
+  console.log('Observations: 新增、独立草稿、读取失败与冲突、只提交变更、旧版重绑、技能及脚本切换通过');
+
+  const start = requests.length;
+  currentRule = null;
+  trial = { id: focus.id, revision: 2, status: 'failed', updated_ms: due,
+    diagnostic: { step: 3, op: 'between', expected: '文本', actual: '列表', reason: '输入类型不符' } };
+  await click('刷新观察');
+  assert.match(text(tree), /尚未登记/);
+  assert.match(text(tree), /试跑失败.*第 3 步.*between.*期望文本.*实际列表.*输入类型不符/);
+  trial = { id: focus.id, revision: 2, status: 'ok', updated_ms: due };
+  await click('刷新观察');
+  assert.match(text(tree), /试跑通过/);
+  assert.match(text(tree), /尚未登记/);
+  assert.doesNotMatch(text(tree), /待基线|试跑失败/);
+  trial = { ...trial, revision: 1 };
+  currentRule = { ...rule, last_success_ms: null, last_run_status: null };
+  await click('刷新观察');
+  assert.match(text(tree), /待基线/);
+  assert.doesNotMatch(text(tree), /试跑通过|尚未登记/);
+  currentRule = { ...currentRule, state: 'paused' };
+  await click('刷新观察');
+  assert.match(text(tree), /已暂停/);
+  assert.doesNotMatch(text(tree), /待基线|预定检查/);
+  currentRule = { ...rule, last_success_ms: null, last_run_status: 'failed', last_run_ms: due, last_error: 'timeout',
+    last_event_status: 'pending', last_event_kind: 'failed', last_event_ms: due };
+  await click('刷新观察');
+  assert.match(text(tree), /最近运行.*失败/);
+  assert.match(text(tree), /最近错误.*timeout/);
+  assert.doesNotMatch(text(tree), /有变化/);
+  currentRule = { ...rule, last_success_ms: due, last_run_status: 'unchanged', last_run_ms: due,
+    last_event_status: 'seen', last_event_kind: 'changed', last_event_ms: due - 1000 };
+  await click('刷新观察');
+  assert.match(text(tree), /最近运行.*未变化/);
+  assert.match(text(tree), /变化线索.*已看过/);
+  currentRule = { ...currentRule, last_run_status: 'changed', last_event_status: 'pending' };
+  await click('刷新观察');
+  assert.match(text(tree), /最近运行.*有变化/);
+  assert.match(text(tree), /变化线索.*待看/);
+  assert.doesNotMatch(text(tree), /已看过/);
+  await click('放弃修改并重读');
+  const secondEvent = { ...event, condition_id: 'e2', spec: { key: '结果' } };
+  rows[focus.id] = { ...focus, conditions: [...focus.conditions, secondEvent] };
+  otherRules = [{ ...rule, observation_id: 'o+2' }, { ...rule, observation_id: 'o+3', condition_id: 'e2', revision: 1 }];
+  target = focus.id; await resume();
+  assert.match(text(tree), /部分事件未绑定：结果 尚未登记/);
+  assert(!requests.slice(start).some(url => url.startsWith('/observations/')), '刷新摘要不应逐条读记录或正文');
+  console.log('Observations: 按版显示最近试跑；区分未登记、部分绑定、待基线、暂停、失败及线索回执，无逐条取数');
+})().catch(error => { console.error(error); process.exitCode = 1; });

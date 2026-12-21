@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from . import db
-from .textutil import now_ms
+from .textutil import now_ms, truncate
 
 
 STATES = ("active", "paused", "closed")
@@ -214,6 +214,36 @@ def listing(*, state: str = "", cursor: str = "", limit: int = 20) -> dict:
         items = _hydrate(conn, rows[:limit])
         next_cursor = f"{items[-1]['created_ms']}:{items[-1]['id']}" if len(rows) > limit else None
         return {"items": items, "next_cursor": next_cursor, "total": total}
+
+
+def unbound_events() -> set[tuple[str, int]]:
+    """配置缺口不是待办或触发事件。暂停中的规则仍已登记。"""
+    return {(r["id"], r["revision"]) for r in db.rows("""
+        SELECT DISTINCT i.id, i.revision FROM intentions i
+        JOIN intention_conditions c ON c.id=i.id AND c.revision=i.revision
+        WHERE i.state='active' AND c.kind='event' AND NOT EXISTS (
+            SELECT 1 FROM observations o WHERE o.id=c.id AND o.revision=c.revision
+            AND o.condition_id=c.condition_id)""")}
+
+
+def activity_choices(turn: int) -> list[dict]:
+    """在同一读快照里按活动时段轮换，每条普通意向每圈出现一次。"""
+    eligible = """
+        FROM intentions i WHERE i.state='active' AND NOT EXISTS (
+            SELECT 1 FROM intention_conditions c WHERE c.id=i.id AND c.revision=i.revision
+        )"""
+    with db.ro() as conn:
+        conn.execute("BEGIN")
+        total = conn.execute("SELECT count(*) " + eligible).fetchone()[0]
+        if not total:
+            return []
+        offset = 2 * (turn % ((total + 1) // 2))
+        rows = conn.execute("""
+            SELECT id, revision, substr(title,1,160) AS title, substr(body,1,160) AS body
+            """ + eligible + " ORDER BY created_ms,id LIMIT 2 OFFSET ?", (offset,))
+        return [dict(id=row["id"], revision=row["revision"],
+                     summary=truncate(" ".join((row["title"].strip() or row["body"]).split()), 72))
+                for row in rows]
 
 
 def _write_version(conn, previous, record):

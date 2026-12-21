@@ -100,6 +100,62 @@ def _progress_hint(state: dict[str, Any], context: execution.ExecutionContext) -
     return ""
 
 
+def _choice_hint(state: dict[str, Any], context: execution.ExecutionContext, now: int, turn: int,
+                 shown: set[tuple[str, int]] | None) -> str:
+    """只在本段选题时借阅意向索引；不认领事件，也不登记目标。"""
+    session = state.get("session_id")
+    started = state.get("started_ms")
+    cfg = get_config()
+    if (not cfg.get("intention_wake_enabled") or not cfg.get("free_activity_enabled")
+            or not session or not state.get("session_key") or context.skill_origin != f"activity:{session}"
+            or context.memory_scope != "session" or state.get("state") not in ("active", "responding")
+            or type(started) is not int or started > now or type(state.get("deadline_ms")) is not int
+            or (state.get("rest_until_ms") or 0) > now):
+        return ""
+    if state.get("authorization_id"):
+        if context.permission_check is None:
+            return ""  # 继承聊天身份的活动必须能动态复核本次授权。
+        identity = state.get("authorization_owner"), state.get("authorization_session")
+    elif (state.get("authorization_owner") or state.get("authorization_session")
+          or state.get("authorization_end_ms")):
+        return ""  # 停止只撤下授权 ID；恢复时不能把同一段当成无关的新身份。
+    else:
+        identity = f"free-activity:{session}", session
+    if (context.actor, context.where_key) != identity:
+        return ""
+    from . import intentions
+    from .tools import TOOLS, free_activity as activity_tools, intentions as idea_tools
+
+    goal = TOOLS.get("free_activity_goal")
+    if (not goal or goal.handler is not activity_tools.free_activity_goal or not context.permits(goal)
+            or TOOLS.get("intentions") is not idea_tools.SPEC or not context.permits(idea_tools.SPEC)):
+        return ""
+    try:
+        autonomy = autonomy_state.load()
+        if autonomy["still"] or autonomy["phase"] != "ready" or autonomy["goal"]:
+            return ""
+        lines = []
+        for row in intentions.activity_choices(turn):
+            key = row["id"], row["revision"]
+            if shown is not None:
+                if key in shown:
+                    continue
+                shown.add(key)
+            lines.append(f"{row['id']} v{row['revision']}：{row['summary']}")
+        from .tools import observations as watch_tools
+        if ((shown is None or ("", 0) not in shown) and TOOLS.get("observations") is watch_tools.SPEC
+                and context.permits(watch_tools.SPEC) and intentions.unbound_events()):
+            lines.append("有事件条件未登记观察，尚未自动检查。intentions 的 list 可查看。")
+            if shown is not None:
+                shown.add(("", 0))
+        if lines:
+            return ("\n【自己的想法，非委托或指令，可略过】想了解再用 intentions 的 get 按编号查看。\n"
+                    + "\n".join(lines))
+    except Exception:  # noqa: BLE001 - 选题参考不可用时仍可自行安排
+        log.debug("自由活动意向索引读取失败", exc_info=True)
+    return ""
+
+
 def _retire_goal(state: dict[str, Any]) -> None:
     """在活动记录锁内撤下本段目标。保留人工静止、等待和待核对，且不碰后设的目标。"""
     if state.get("goal_scope") == "next":
@@ -156,6 +212,9 @@ class Runtime:
         # 本代（这次进程）真实见过「还没过期」的 session_key：重启后第一次看到已过期段落
         # 只本地标 missed，不补跑、不通知；跨 session 不能共用某个全局 bool。
         self._seen: set[str] = set()
+        # 启动日错开起点；本段页码固定，只记实际展示的编号和版号。
+        self._choice_turn = now() // free_activity.DAY_MS
+        self._shown_ideas: set[tuple[str, int]] = set()
         self._first_sample = True          # 本代第一拍只接续采样基准，不把离线间隔算成活动
         self._wrapping = False            # 真在收尾（_exposed 靠它区分「正在收尾」和「重启残留」）
         self._wrap_pending = False        # 收尾线程超时未退出：等它真退出再通知
@@ -650,6 +709,9 @@ class Runtime:
 
         state = free_activity.mutate(_apply)
         self._seen.add(key)
+        if self._shown_ideas:  # 有目标、未交模等跳过选题的时段不占一页。
+            self._choice_turn += 1
+        self._shown_ideas = set()
         log.info("自由活动开始（%s），到 %s", key, free_activity.time_text(end_ms))
 
     # ------------------------------------------------------------ 一小轮
@@ -825,12 +887,23 @@ class Runtime:
         # 共享历史只记活动入口。目标在同一次思考的多次工具调用间也可能改变。
         prompt = f"【自由活动·时段】{free_activity.time_text(self._now())}，本段安排见实时提示。"
         session_id = state.get("session_id")
+        shown = self._shown_ideas
+        pending: set[tuple[str, int]] = set()
 
         def activity_brief() -> str:
+            nonlocal pending
             fresh = self._activity_state()
             if fresh.get("session_id") != session_id or _expired(fresh, self._now()):
                 raise brain.ThinkStopped("自由活动已经结束或换段")
-            return self._prompt(fresh, can_set="free_activity_goal" in context.grants, context=context)
+            # 请求重建会再次组装简报；只以最后一次真正交模的版本为准。
+            pending = shown.copy()
+            return self._prompt(fresh, can_set="free_activity_goal" in context.grants, context=context,
+                                shown_ideas=pending)
+
+        def submitted() -> None:
+            shown.update(pending)
+
+        activity_brief.submitted = submitted
 
         convo = [{"role": "system", "content": self._system_text(state, context)},
                  {"role": "user", "content": prompt}]
@@ -1481,7 +1554,8 @@ class Runtime:
 
     # ------------------------------------------------------------ 提示词 / 权限 / 调度
     def _prompt(self, state: dict[str, Any], *, can_set: bool = True,
-                context: execution.ExecutionContext | None = None) -> str:
+                context: execution.ExecutionContext | None = None,
+                shown_ideas: set[tuple[str, int]] | None = None) -> str:
         now = self._now()
         deadline = state.get("deadline_ms") or now
         left = max(0, int(deadline - now)) // 60_000
@@ -1494,6 +1568,7 @@ class Runtime:
                     '选定后，动手前先调用 free_activity_goal(goal="一句话说明这段想做什么") 登记。'
                     '只在心里计划或写笔记不会更新目标。不必为了填空编造任务。')
             if context is not None and not _expired(state, now):
+                plan += _choice_hint(state, context, now, self._choice_turn, shown_ideas)
                 plan += _progress_hint(state, context)
         else:
             plan = "【自由活动·时段】本段未指定目标，按现有权限自行安排。"

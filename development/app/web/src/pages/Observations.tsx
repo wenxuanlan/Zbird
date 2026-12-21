@@ -12,6 +12,12 @@ type Rule = Identity & {
   skill_id?: string; skill_revision?: number; skill_available?: boolean;
   mode: 'fact' | 'semantic'; state: 'active' | 'paused'; initial: boolean;
   next_due_ms: number | null; interval_ms: number; last_error: string;
+  last_success_ms: number | null; last_run_status: string | null; last_run_ms: number | null;
+  last_event_kind: string | null; last_event_status: string | null; last_event_ms: number | null;
+};
+type Trial = {
+  id: string; revision: number; status: 'ok' | 'failed'; updated_ms: number;
+  diagnostic?: { step: number; op: string; expected: string; actual: string; reason: string };
 };
 type Run = Identity & {
   run_id: string; status: string; error: string;
@@ -21,6 +27,10 @@ type Material = Run & { source_ref: string; value: unknown; diff: unknown };
 const statuses: Record<string, string> = {
   baseline: '建立基线', initial: '首次结果', unchanged: '未变化', changed: '有变化',
   failed: '失败', running: '检查中', unknown: '结果未知', cancelled: '已取消', stale: '已过期',
+};
+const clues: Record<string, string> = { changed: '变化线索', initial: '首次线索', failed: '故障线索' };
+const receipts: Record<string, string> = {
+  pending: '待看', claimed: '已领取', seen: '已看过', unknown: '是否看过未知', invalid: '已撤回',
 };
 const path = (row: Identity) => '/observations/' + encodeURIComponent(row.observation_id);
 const events = (item: Intention) => item.conditions.filter(c => c.kind === 'event' && c.condition_id);
@@ -75,25 +85,44 @@ function Records({ rule, isCurrent, compact }: { rule: Rule; isCurrent: boolean;
   </>;
 }
 
-function ObservationRow({ rule, isCurrent, compact, edit, disabled, refresh }: {
-  rule: Rule; isCurrent: boolean; compact: boolean; edit: () => void; disabled: boolean; refresh: number;
+function TrialSummary({ trial }: { trial: Trial }) {
+  const d = trial.diagnostic;
+  return <p className={trial.status === 'failed' ? 'text-warn' : 'text-mute'}>
+    {ts(trial.updated_ms)} · 最近试跑{trial.status === 'ok' ? '通过' : '失败'}（仅测样本，不登记规则）
+    {d && <> · 第 {d.step} 步 {d.op}：期望{d.expected}，实际{d.actual}；{d.reason}</>}
+  </p>;
+}
+
+function ObservationRow({ rule, item, compact, edit, disabled, refresh }: {
+  rule: Rule; item: Intention; compact: boolean; edit: () => void; disabled: boolean; refresh: number;
 }) {
   const [open, setOpen] = useState(false);
+  const isCurrent = current(rule, item);
+  const enabled = isCurrent && item.state === 'active' && rule.state === 'active';
   return <li>
     <div className="focus-row">
       <span>{rule.source_ref}</span>
-      <span>{isCurrent ? rule.state === 'active' ? '已启用' : '已暂停' : '旧版 · 未绑定当前意向'}</span>
+      <span>{isCurrent ? rule.state === 'active' ? '规则已启用' : '已暂停' : '旧版 · 未绑定当前意向'}</span>
+      {enabled && rule.last_success_ms === null && <span>待基线</span>}
       <Btn onClick={() => setOpen(!open)}>{open ? '收起记录' : '查看记录'}</Btn>
       {!compact && <Btn disabled={disabled} onClick={edit}>{isCurrent ? '编辑观察' : '重新绑定'}</Btn>}
+    </div>
+    <div className="focus-meta">
+      {rule.last_run_status && <p>最近运行 {ts(rule.last_run_ms)} · {statuses[rule.last_run_status] ?? rule.last_run_status}</p>}
+      {!compact && rule.last_success_ms != null && rule.last_success_ms !== rule.last_run_ms
+        && <p>最近成功 {ts(rule.last_success_ms)}</p>}
+      {rule.last_error && <p className="text-bad">最近错误：{rule.last_error}</p>}
+      {rule.last_event_status && rule.last_event_kind && <p>
+        最近{clues[rule.last_event_kind] ?? '线索'} {ts(rule.last_event_ms)} · {receipts[rule.last_event_status] ?? '状态未知'}
+      </p>}
     </div>
     {!compact && <div className="focus-meta">
       <p>规则第 {rule.rule_revision} 版 · 意向第 {rule.revision} 版 · 事件 {rule.condition_id}</p>
       <p>{rule.mode === 'fact' ? '事实' : '语义'} · 间隔 {rule.interval_ms} 毫秒 · 首次{rule.initial ? '通知' : '只建基线'}
-        {isCurrent && rule.state === 'active' && rule.next_due_ms != null && ' · 预定检查 ' + new Date(rule.next_due_ms).toLocaleString('zh-CN', { hour12: false })}</p>
+        {enabled && rule.next_due_ms != null && ' · 预定检查 ' + new Date(rule.next_due_ms).toLocaleString('zh-CN', { hour12: false })}</p>
       {rule.skill_id ? <p>技能 {rule.skill_id} 第 {rule.skill_revision} 版 · {rule.skill_available ? '可用' : '不可用'}</p>
         : <p>脚本：{rule.script_path || '直接读取 JSON'}</p>}
       <p>脚本版本：{rule.script_version}</p>
-      {rule.last_error && <p className="text-bad">最近错误：{rule.last_error}</p>}
     </div>}
     {open && <Records key={refresh} rule={rule} isCurrent={isCurrent} compact={compact} />}
   </li>;
@@ -241,17 +270,21 @@ export function ObservationList({ item, compact = false, disabled = false, onEdi
   const [tick, setTick] = useState(0);
   const reload = () => setTick(n => n + 1);
   const { data, err, loading } = useLoad(async () => {
-    const list = await api.get<{ items: Rule[] }>('/observations?id=' + encodeURIComponent(item.id));
+    const list = await api.get<{ items: Rule[]; trial?: Trial }>('/observations?id=' + encodeURIComponent(item.id));
     if (list.items.some(rule => rule.id !== item.id)) throw Error('观察与所选意向的编号不符。');
-    return list.items;
+    return list;
   }, [item.id, item.revision, tick, refresh]);
   // 编辑器独立于清单，重查失败或版本冲突不能销毁草稿。
   const [editor, setEditor] = useState<{ old: Rule | null } | null>(null);
   const edit = (old: Rule | null) => { setEditor({ old }); onEdit?.('draft'); };
   const close = (refresh: boolean) => { setEditor(null); onEdit?.('idle'); if (refresh) reload(); };
-  const changed = !err && editor?.old && !data?.some(row => matches(row, editor.old!));
-  const rows = (data ?? []).filter(rule => !compact || current(rule, item));
-  const canBind = events(item).length > 0;
+  const changed = !err && editor?.old && !data?.items.some(row => matches(row, editor.old!));
+  const rows = (data?.items ?? []).filter(rule => !compact || current(rule, item));
+  const trial = data?.trial;
+  const conditions = events(item);
+  const canBind = conditions.length > 0;
+  const bound = new Set(rows.filter(rule => current(rule, item)).map(rule => rule.condition_id));
+  const missing = conditions.filter(c => !bound.has(c.condition_id!));
   return <section className="obs-section">
     {!compact && <>
       <div className="idea-header">
@@ -266,10 +299,15 @@ export function ObservationList({ item, compact = false, disabled = false, onEdi
       {changed && <p className="text-warn" role="alert">规则已换版，当前草稿仍基于旧版。请重读后编辑。</p>}
       {editor && onEdit && <RuleEditor old={editor.old} item={item} onEdit={onEdit} close={close} disabled={disabled || !!changed} />}
     </>}
-    {loading ? <Loading what="读观察" /> : err ? <><Err msg={err} /><Btn onClick={reload}>重试读取观察</Btn></> :
-      rows.length ? <ul className="obs-rows">{rows.map(rule =>
-        <ObservationRow key={rule.observation_id + ':' + rule.rule_revision} rule={rule} isCurrent={current(rule, item)} refresh={refresh + tick}
+    {loading ? <Loading what="读观察" /> : err ? <><Err msg={err} /><Btn onClick={reload}>重试读取观察</Btn></> : <>
+      {trial && trial.id === item.id && trial.revision === item.revision && <TrialSummary trial={trial} />}
+      {missing.length > 0 && <p className="text-warn">
+        {bound.size ? '部分事件未绑定：' : ''}{missing.map(c => String(c.spec.key)).join('、')} 尚未登记观察。
+      </p>}
+      {rows.length ? <ul className="obs-rows">{rows.map(rule =>
+        <ObservationRow key={rule.observation_id + ':' + rule.rule_revision} rule={rule} item={item} refresh={refresh + tick}
           compact={compact} disabled={disabled || !!editor || !canBind} edit={() => edit(rule)} />
-      )}</ul> : <p className="text-mute">{data?.length ? '仅有旧版观察，当前版本尚未绑定。' : '没有绑定当前意向的观察。'}</p>}
+      )}</ul> : !canBind && compact && <p className="text-mute">没有绑定当前意向的观察。</p>}
+    </>}
   </section>;
 }

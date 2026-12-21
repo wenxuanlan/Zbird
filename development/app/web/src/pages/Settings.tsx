@@ -602,6 +602,10 @@ export function RuntimeSettings() {
   };
   const activity = live?.activity ?? {}, capacity = live?.capacity ?? {}, metrics = live?.metrics ?? {};
   const metric = (value: unknown, digits = 0) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '未知';
+  const recentArchives = arr<设置>(context?.archives).slice(-5).reverse();
+  const policy = typeof capacity.hint_percent === 'number' && typeof capacity.target_percent === 'number'
+    ? `估算占用达到 ${capacity.hint_percent}% 时提示，不强制整理。按需回收以约 ${capacity.target_percent}% 为目标，按完整消息组取整。`
+    : '当前后端未返回整理阈值。';
   const states: Record<string, string> = { stopping: '停止中', still: '自主已静止', running: '自主运行中', waiting: '等待' };
   return <>
     <p className="text-mute">全局共享设置，不代表某个工作或会话。进入时读取一次；可手动刷新，写成功后重读。{updated ? `最近读取 ${ts(updated)}` : '尚未读到状态'}</p>
@@ -636,7 +640,26 @@ export function RuntimeSettings() {
       </>}
       <Btn disabled={busy || !request('window', windowInput)} onClick={() => void write('window', windowInput)}>应用窗口预算</Btn>
       {windowError && <Err msg={windowError} />}
-      <p>自动整理提示在上下文估算占用达到 75% 时触发，硬容量保护仍生效；手动归档不受该阈值限制。共享上下文 revision：{context?.revision ?? '未知'}。归档不会删除原文，不会自动恢复自主活动。</p>
+      <p>{policy} 模型可以主动指定需要腾出的量。估算含工具、图片、余量和输出预留，超过有效窗口仍会拦截。</p>
+      <p className="text-mute">当前路由输出上限：{capacity.output_limit ? metric(capacity.output_limit) : '上游未确认'}。最近请求：输入实报 {metric(metrics.input_actual)}，其中缓存 {metric(metrics.cached_actual)}，预算提示 {metrics.hint_in_request == null ? '未知' : metrics.hint_in_request ? '已加入' : '未加入'}。</p>
+      {!!recentArchives.length && <details className="text-sm">
+        <summary>近期归档 · 最近 {recentArchives.length} 笔</summary>
+        {recentArchives.map(entry => {
+          const b = entry.budget;
+          const label = entry.reason === 'before_restore' ? '恢复前留存'
+            : b?.trigger === 'manual' ? '手动归档' : b?.trigger === 'after_hint' ? '提示后整理'
+              : b?.trigger === 'model' ? '模型主动整理' : '旧记录';
+          return <div key={entry.id} className="mt-2 border-t border-line pt-2">
+            <p>{entry.created_ms ? ts(entry.created_ms) : ''} · {label} · 移出 {metric(entry.count)} 条</p>
+            {b?.window != null || b?.trigger === 'after_hint' || b?.trigger === 'model' ? <>
+              <p>总量估算 {metric(b.total_estimate)} → {metric(b.remaining_estimate)} / {metric(b.window)} · 输出预留 {metric(b.output_reserve)}</p>
+              <p>输入实报 {metric(b.input_actual)} → {metric(b.next_input_actual)} · 其中缓存 {metric(b.cached_actual)} → {metric(b.next_cached_actual)}</p>
+            </> : null}
+          </div>;
+        })}
+        <p className="text-mute">实报对比同一来源的前后两次请求。新材料、切换工具也会改变用量；未知不等于零。</p>
+      </details>}
+      <p>手动归档按条数整理共享历史，不受上述阈值限制，可能移出其他窗口和视频的记录。原文可查回，不会自动恢复自主活动。共享上下文 revision：{context?.revision ?? '未知'}。</p>
       <Field label="本次归档保留最近消息" hint="2–200 条。点击保存偏好后服务重启仍保留；归档按钮使用当前草稿。不是自动整理策略，也不改变模型容量。system 消息和完整工具组保留，实际条数可能更多。"><Input value={keepLast} onChange={v => { keepLastDirty.current = true; setKeepLast(v); }} disabled={busy} /></Field>
       <Btn disabled={busy || !request('archive-preference', keepLast)} onClick={() => void write('archive-preference', keepLast)}>保存归档偏好</Btn>
       <Btn disabled={busy || !request('archive', keepLast)} onClick={() => void write('archive', keepLast)}>归档旧内容（原文保留可恢复）</Btn>
@@ -845,7 +868,7 @@ export function Row({ k, v, serverVersion, 改过, onSave }: { k: string; v: unk
       )}
       <span className="w-24 shrink-0 text-right text-[11px] text-mute">{类型}</span>
       {k === 'llm_max_tokens' && <p id="output-budget-hint" className="w-full text-[13px] text-mute">
-        输出预算会占用模型窗口，请为输入、工具和安全余量留出空间。可在<a href="#settings?section=runtime">运行设置</a>核对有效窗口。
+        输出预算会占用模型窗口，也用于单次请求的输出上限，不会每次都生成这么多。主会话通常至少按 2400 预留，已知上游上限更小时按上限。长工具参数和推理也需要空间。可在<a href="#settings?section=runtime">运行设置</a>核对有效窗口。
       </p>}
       {draft.error ? <span role="alert" className="w-full text-bad wrap-anywhere">{draft.error}</span> : null}
       {draft.conflict ? <span className="text-warn">服务端已更新，草稿保留</span> : null}

@@ -4,9 +4,22 @@ import json
 import math
 import os
 import time
+from dataclasses import dataclass
 
 _METADATA = {}
 MIN_MARGIN = 512
+HINT_PERCENT = 75
+TARGET_PERCENT = 60
+
+
+def needs_hint(metrics):
+    return metrics["occupancy"] >= HINT_PERCENT / 100
+
+
+def request_usage(prompt, cached):
+    actual = prompt if type(prompt) is int and prompt >= 0 else None
+    hit = cached if type(cached) is int and actual is not None and 0 <= cached <= actual else None
+    return {"input_actual": actual, "cached_actual": hit}
 
 
 class BudgetConflict(ValueError):
@@ -94,7 +107,8 @@ def capacity(cfg):
     manual = int(cfg.get('llm_context_window') or 0) if (cfg.get('llm_context_manual_model') == model and str(cfg.get('llm_context_manual_endpoint') or '').rstrip('/') == endpoint) else 0
     fallback = max(1024, int(cfg.get('llm_context_fallback') or 500000))
     window = min(manual, verified) if manual and verified else manual or verified or fallback
-    return dict(window=window, manual_window=manual, model=model, source=('manual-capped' if manual and verified else
+    return dict(window=window, manual_window=manual, model=model, hint_percent=HINT_PERCENT,
+                target_percent=TARGET_PERCENT, source=('manual-capped' if manual and verified else
                 'manual-unverified' if manual else str(cfg.get('llm_context_source') or 'verified') if verified
                 else 'unknown-bounded-fallback'), updated_ms=int(cfg.get('llm_context_updated_ms') or 0),
                 output_limit=int(cfg.get('llm_output_verified') or 0) if verified else 0)
@@ -167,3 +181,60 @@ def estimate_request(messages, tools, output_tokens, cfg):
                 image_tokens=images, active_tokens=active, safety_tokens=margin,
                 input_estimate=total-reserve, total_estimate=total, occupancy=total/cap['window'],
                 estimated=True, estimator='utf8-equivalent/3 + framing + 10% margin; image=4096')
+
+
+def wire_size(messages):
+    """Same units as the final preflight; no safety margin or output counted twice."""
+    cost = estimate_request(messages, [], 1, {})
+    return cost["active_tokens"] + cost["image_tokens"]
+
+
+@dataclass(frozen=True)
+class Reclaim:
+    """Host-only plan: projected positions, not the entire cross-window store."""
+    costs: dict[int, int]
+    metrics: dict
+    where: str
+    release_tokens: int = 0
+
+    def select(self, messages, keep, summary_message):
+        from .work_context import SUMMARY_HEADER
+        m = self.metrics
+        total, window = m["total_estimate"], m["window"]
+        # Hysteresis: after a cleanup, ordinary conversation can grow again until the next hint.
+        goal = self.release_tokens
+        if not goal and total * 100 >= window * HINT_PERCENT:
+            goal = total - window * TARGET_PERCENT // 100
+        prior = total - m["output_reserve"] - m["safety_tokens"]
+        visible = sorted(self.costs)
+        limit = visible[-keep] if len(visible) >= keep else 0
+        added = wire_size([summary_message]) if summary_message else 0
+        freed = 0
+        selected = []
+        index = 0
+        remaining = total
+        while index < limit and total - remaining < goal:
+            start = index
+            first = messages[start]
+            index += 1
+            while index < len(messages) and messages[index]["role"] == "tool":
+                index += 1
+            group = range(start, index)
+            if (index > limit or first["role"] in ("system", "tool") or first.get("archive_ref")
+                    or str(first.get("content") or "").startswith(SUMMARY_HEADER)
+                    or (first.get("source") or {}).get("kind") == "video_submission_receipt"
+                    or not all(i in self.costs for i in group)):
+                continue
+            freed += sum(self.costs[i] for i in group)
+            selected.extend(group)
+            raw = max(0, prior - freed + added)
+            remaining = raw + max(MIN_MARGIN, math.ceil(raw * .1)) + m["output_reserve"]
+        if remaining >= total:
+            selected = []
+            remaining = total
+        stats = {k: m.get(k) for k in (
+            "window", "input_estimate", "image_tokens", "system_tokens", "active_tokens", "tools_tokens",
+            "output_reserve", "safety_tokens", "total_estimate", "input_actual", "cached_actual")}
+        stats.update(trigger="after_hint" if m.get("hint_in_request") else "model",
+                     target_percent=TARGET_PERCENT, requested_tokens=goal, remaining_estimate=remaining)
+        return selected, stats

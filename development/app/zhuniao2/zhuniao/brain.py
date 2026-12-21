@@ -23,6 +23,7 @@ from threading import Lock
 import inspect
 import hashlib
 import json
+import logging
 from itertools import count
 import random
 import re
@@ -641,6 +642,7 @@ class _LegacyInput:
     scene_ids: Any = None
     seen_notifications: set = field(default_factory=set)
     metrics: dict = field(default_factory=dict)
+    followup_archive: str | None = None
     started: float = field(default_factory=lambda: time.monotonic())
     started_ms: int = field(default_factory=now_ms)
     generation: int = 0
@@ -678,6 +680,7 @@ class Source:
     method_pages: _MethodPages = field(default_factory=_MethodPages)
     space_reads: set[str] = field(default_factory=set)
     pending_activity: list[dict] = field(default_factory=list)
+    followup_archive: str | None = None
 
 
 @dataclass
@@ -910,7 +913,7 @@ class _MainEngine:
             from .tools import call_spec  # 延迟导入，避免循环依赖
             from .tools import work_context as work_tools
             from . import work_context as work_store
-            from .context_budget import estimate_request, discover
+            from .context_budget import estimate_request, discover, needs_hint, request_usage
             stage = "prepare"
             cfg = get_config() if dependencies is None else dependencies.config
             budget_cfg = cfg
@@ -1164,6 +1167,8 @@ class _MainEngine:
                 stage = "checkpoint"
                 pending = work_tools.take_compressed()
                 if pending:
+                    if shared_context:
+                        origin.followup_archive = pending["archive_id"]
                     stored = work_store.load(str(pending.get("owner") or ""),
                                               str(pending.get("session_id") or ""))
                     if shared_context:
@@ -1215,6 +1220,9 @@ class _MainEngine:
             attached_visual_ids = set()
             historical_images = set()
             visible_videos = []
+            # Keep references only. Calculate per-group cost lazily if this request actually reclaims.
+            budget_history = self.shared_baseline
+            projected_history = {}
             view = self.convo
             origin = _event.source if self.session is not None else _event
             if self.session is not None and origin.pending_activity:
@@ -1226,6 +1234,7 @@ class _MainEngine:
                 from .chat_windows import project
                 view = project(view, where_key, run_id, user_text)
             for raw in activity_context.project(view, run_id):
+                wire_start = len(request)
                 wire = {k: v for k, v in raw.items() if k not in
                         ("_transient", "_next_step", "_unsubmitted", "_window_owner", "source", "archive_ref", "_scene_projection")}
                 if raw.get('_transient') and '_scene_projection' in raw:
@@ -1287,6 +1296,9 @@ class _MainEngine:
                             request.append({'role': 'user', 'content': deepcopy(history['parts'])})
                             # System headers and the tool catalogue can still move this pair.
                             historical_images.update((id(request[-2]), id(request[-1])))
+                if shared_context and not raw.get("_transient") and raw.get("role") != "system":
+                    if not (raw.get("role") == "user" and source.get("input_event_id") == run_id):
+                        projected_history[id(raw)] = request[wire_start:]
             if "read_method" in allowed_tools:
                 method_pages.project(request, granted.get("read_method"), context)
             if not self.legacy:
@@ -1392,7 +1404,9 @@ class _MainEngine:
                 if impression_page:
                     impression_material = {'role': 'user', 'content': impression_page}
                     request.append(impression_material)
-            budget_hint = {"role": "user", "content": "【上下文预算提示】请用 compress_context 整理：无用旧内容传空summary直接归档；仍有用才轻摘要，不反复摘要。"}
+            can_fold = "compress_context" in allowed_tools or bool(catalog and "compress_context" in catalog.deferred)
+            budget_hint = {"role": "user", "content": "【上下文预算提示】估算占用偏高，仍在使用的材料可以保留。"
+                           + ("需要腾空间时可用 compress_context 按需整理，保留未完成的依据。" if can_fold else "")}
             def fits(extra):
                 reserve = ([budget_hint] if conversation_checkpoint is not None
                            and not (request and request[-1] is budget_hint) else [])
@@ -1471,7 +1485,9 @@ class _MainEngine:
                                        deferred_tools=len(catalog.deferred) if catalog else 0,
                                        catalog_tokens_estimate=(directory_cost.get('system_tokens', 0)
                                                                 + directory_cost.get('active_tokens', 0)))
-            out.context_metrics.update(run_id=run_id, running=True, started_ms=started_ms, updated_ms=now_ms(), sample_scope="latest-started-turn")
+            out.context_metrics.update(run_id=run_id, running=True, started_ms=started_ms, updated_ms=now_ms(),
+                                       hint_in_request=False, input_actual=None, cached_actual=None,
+                                       sample_scope="latest-started-turn")
             if _LATEST_METRICS.get("run_id") == run_id:
                 _LATEST_METRICS.update(out.context_metrics)
             if metrics_callback is not None:
@@ -1482,7 +1498,7 @@ class _MainEngine:
                     video_end_stage = 'context_budget'
                     out.error += '；本次请求尚未尝试提交模型，请压缩上下文后缩短区间续看。'
                 return out
-            if out.context_metrics["occupancy"] >= .50 and conversation_checkpoint is not None:
+            if needs_hint(out.context_metrics) and conversation_checkpoint is not None:
                 request.append(budget_hint)
                 revised = estimate_request(request, specs, out.context_metrics["output_reserve"], budget_cfg)
                 out.context_metrics.update(revised)
@@ -1552,6 +1568,7 @@ class _MainEngine:
                 payload_scope = intention_payload(expected) if expected else nullcontext()
                 video_scope = video_request() if has_video else nullcontext()
                 with payload_scope, video_scope, model_usage.request_scope(submitted_page.request_id if submitted_page else ""):
+                    out.context_metrics["hint_in_request"] = any(item is budget_hint for item in request)
                     resp = model(
                         request,
                         tools=specs or None,
@@ -1595,6 +1612,10 @@ class _MainEngine:
                 for material, _ in video_submissions:
                     video_progress(material, 'model_callable_return', 'failed', stage='llm', type='callable_failed')
                 raise
+            if work_material is not None and brief is activity_brief:
+                submitted = getattr(activity_brief, "submitted", None)
+                if submitted is not None:
+                    submitted()
             if timeout_hint is not None:
                 self.video_timeout = None
             origin.activity_action = None
@@ -1668,6 +1689,14 @@ class _MainEngine:
             details = usage.get("prompt_tokens_details") or {}
             cached = details.get("cached_tokens", usage.get("prompt_cache_hit_tokens")) if isinstance(details, dict) else None
             prompt = usage.get("prompt_tokens")
+            out.context_metrics.update(request_usage(prompt, cached))
+            followup_archive = origin.followup_archive
+            if followup_archive:
+                origin.followup_archive = None
+                try:
+                    work_store.record_followup(followup_archive, out.context_metrics)
+                except Exception:
+                    logging.getLogger(__name__).warning("归档后续用量未能记录，不影响当前请求。")
             if type(cached) is int and type(prompt) is int and 0 <= cached <= prompt:
                 cached_input += cached
             else:
@@ -1796,6 +1825,12 @@ class _MainEngine:
 
                             with skill_tool.bind_host(dispatch, before_skill_step):
                                 res = dispatch(granted[name], args, context=context)
+                        elif name == "compress_context" and shared_context:
+                            submitted_ids = {id(item) for item in request}
+                            visible_history = {key: [m for m in group if id(m) in submitted_ids]
+                                               for key, group in projected_history.items()}
+                            with work_tools.request_budget(budget_history, visible_history, out.context_metrics):
+                                res = dispatch(granted[name], args, context=context)
                         else:
                             res = dispatch(granted[name], args, context=context)
                         executed = True
@@ -1880,6 +1915,16 @@ class _MainEngine:
                             else:
                                 origin.space_reads.discard(result_id)
                             tool_text = '本轮查阅已完成。需要当前内容请重新查阅。'
+                            if name == 'observations' and args.get('action') == 'test':
+                                from .observation_program import diagnostic_text
+                                payload = res.get('payload')
+                                trial = payload.get('trial_status') if isinstance(payload, dict) else None
+                                if ok and trial == 'passed':
+                                    tool_text = '观察试跑通过。试跑不会登记规则。'
+                                elif not ok and trial == 'failed':
+                                    tool_text = '观察试跑失败。' + diagnostic_text(payload.get('diagnostic')) + '这次没有登记规则。'
+                                else:
+                                    tool_text = '已续读试跑结果。' if ok else '未取得试跑结果。'
                             if name == 'skills' and args.get('action') in ('run', 'resume', 'cancel'):
                                 # 不把输入或中间材料写入共享历史，但保留最小状态和已发送事实。
                                 payload = res.get('payload')

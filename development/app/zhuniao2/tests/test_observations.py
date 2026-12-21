@@ -67,6 +67,40 @@ def test_first_success_then_24_equal_checks_cost_no_inference(store, monkeypatch
     assert "program" not in store.listing(id=r["id"])[0]
 
 
+def test_listing_separates_latest_run_latest_event_and_baseline_without_material(store):
+    rule = register(store)
+
+    def summary():
+        row, = store.listing(id=rule["id"])
+        assert not {"program", "baseline", "value", "diff", "evidence_ref"} & row.keys()
+        assert "合成秘密" not in str(row)
+        return row
+
+    assert summary()["last_run_status"] is None and summary()["last_success_ms"] is None
+    job = store.claim_due(100)
+    assert summary()["last_run_status"] == "running" and summary()["last_run_ms"] == 100
+    settle(store, job, None, "timeout")
+    failed = summary()
+    assert failed["last_run_status"] == "failed" and failed["last_error"] == "timeout"
+    assert failed["last_success_ms"] is None and failed["last_event_kind"] == "failed"
+    first = tick(store, rule, "合成秘密 A")
+    assert summary()["last_run_status"] == "baseline" and summary()["last_success_ms"] == first["finished_ms"]
+    change = tick(store, rule, "合成秘密 B")
+    assert summary()["last_run_status"] == "changed" and summary()["last_event_status"] == "pending"
+    same = tick(store, rule, "合成秘密 B")
+    row = summary()
+    assert row["last_run_status"] == "unchanged" and row["last_run_ms"] == same["finished_ms"]
+    assert row["last_event_kind"] == "changed" and row["last_event_ms"] == change["finished_ms"]
+    batch = events.claim_batch(500)
+    assert summary()["last_event_status"] == "claimed"
+    assert events.begin(batch, [item["event_id"] for item in events.items(batch)], "fixture")
+    events.finish(batch, "seen")
+    assert summary()["last_event_status"] == "seen"
+    amend(store, rule, mode="semantic")
+    fresh = summary()
+    assert fresh["last_run_status"] is fresh["last_event_status"] is fresh["last_success_ms"] is None
+
+
 def test_loss_failure_backoff_recovery_and_a_b_a(store):
     rule = register(store)
     a, b = {"version": "A"}, {"version": "B"}
@@ -88,6 +122,21 @@ def test_loss_failure_backoff_recovery_and_a_b_a(store):
     assert store.get(key)["baseline"] == a
     assert store.get_run(second["run_id"]) == second
     assert store.get(key)["failure_count"] == 0
+
+
+def test_summary_carries_pending_event_but_not_prior_revision_run_or_withdrawn_evidence(store):
+    rule = register(store, initial=True)
+    tick(store, rule, "首个结果")
+    intentions.save({"id": rule["id"], "body": "只改意向正文"}, expected_revision=1, source="operator")
+    carried, = store.listing(id=rule["id"])
+    assert carried["revision"] == 2 and carried["last_run_status"] is None
+    assert carried["last_event_kind"] == "initial" and carried["last_event_status"] == "pending"
+    slower = amend(store, carried, interval_ms=200)
+    assert store.listing()[0]["last_event_status"] == "pending"
+    paused = amend(store, slower, state="paused")
+    amend(store, paused, state="active")
+    fresh, = store.listing()
+    assert fresh["last_success_ms"] == 105 and fresh["last_event_status"] is None
 
 
 def test_requested_initial_and_semantic_diff_are_retrievable_not_whole_text(store):

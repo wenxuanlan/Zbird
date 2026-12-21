@@ -35,6 +35,18 @@
 
 steps 依次接收上一步结果。json 解析，get.path 是键名或从 0 起的下标数组。对象列表可用 {"op":"where","key":"product","equals":"demo"} 筛选、{"op":"pluck","key":"version"} 摘列。文本可用 {"op":"between","start":"更新：","end":"关于"} 取段，trim 去边空白，lines 分行，{"op":"contains","text":"新版"} 筛行。列表有 unique 去重和 sort 排序。每步都写成带 op 的对象。输入最多 1 MiB，脚本 32 KiB、32 步，输出 64 KiB。空值或空列表不作可靠结果。
 
+## 筛行后截取
+
+用合成文本「其他行\n版本：A；日期」试跑。lines 把文本拆成列表，contains 筛完仍是列表，即使只剩一行。直接接 between 会报「第 3 步 between：期望文本，实际列表」。先想清楚要哪一行：若只看第一条匹配行，用 get 取出下标 0 的文本，再截取：
+
+```json
+{"steps":[{"op":"lines"},{"op":"contains","text":"版本："},{"op":"get","path":[0]},{"op":"between","start":"版本：","end":"；"}]}
+```
+
+这次应得到 A。再试没有匹配行和两行都匹配的输入。若要比较所有匹配行，在 contains 后停下，不要默默丢掉其他行。若要截取跨行段落，把 between 放在 lines 前。
+
+带 id 试跑后，observations(action="list",id="意向编号") 可回看当前意向版本的最近一次试跑状态和出错步骤。试跑通过不等于已登记，更不表示来源可读。用 save 登记后，正式检查首次成功才有基线；最近运行未变化也可能还有之前的线索待看。
+
 ## 登记与展开
 
 假设来源是工作区已有的 catalog.json。把编号与版本换成实际值：

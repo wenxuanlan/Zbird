@@ -1,16 +1,30 @@
-"""Chat-only presentation of already granted tools. This is not a grant registry."""
+"""Tool summaries and a chat menu of already granted tools. Not a grant registry."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 
 LOAD = 'load_tools'
+HINT_LIMIT = 22
 CORE = frozenset({
     'no_reply', 'recent_chat', 'send_message', 'send_sticker', 'send_image', 'send_file',
     'start_task', 'advance_task', 'finish_task', 'recall_memory', 'current_time',
     'select_execution_source', 'chat_window', 'read_method',
 })
+
+
+def short_description(description: str) -> str:
+    """管理端和聊天目录只取注册说明的首句，不把后面的步骤拼到短标题里。"""
+    text = str(description or '').strip()
+    if not text:
+        return '暂无说明。'
+    first = ' '.join(text.splitlines()[0].split())
+    hint = re.split(r'(?<=[。！？])|(?<=[.!?])\s', first, maxsplit=1)[0]
+    if len(hint) <= HINT_LIMIT:
+        return hint
+    return hint[:HINT_LIMIT - 1].rstrip() + '…'
 
 
 @dataclass
@@ -56,14 +70,11 @@ def menu(schemas: list[dict], opened: set[str]) -> Menu:
     if deferred:
         # The index is request-only data. Keep the prefix unchanged as schemas expand.
         for name in optional:
-            description = str(by_name[name]['function'].get('description') or '').strip()
-            # A complete short first line doubles as the menu entry.
-            first = description.partition('\n')[0].strip()
-            hint = ' '.join((first if first.endswith('。') else description).split())[:22]
+            hint = short_description(by_name[name]['function'].get('description', ''))
             lines.append(f'{name} {hint}')
         visible.append({'type': 'function', 'function': {
             'name': LOAD,
-            'description': '按目录中的英文工具名展开一个或多个工具的完整参数。只查看，不执行。',
+            'description': '按目录名称展开一个或多个工具的完整说明和参数（类型、必填、可选值）。只查看，不执行。',
             'parameters': {'type': 'object', 'properties': {
                 'names': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1}},
                 'required': ['names'], 'additionalProperties': False},

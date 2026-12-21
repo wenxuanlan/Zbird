@@ -269,6 +269,15 @@ export default function Spaces({ active = true, target }: { active?: boolean; ta
   const running = opening || !!session;
   const blocked = reading || busy || !!stale;
   return <div className="space-page">
+    {!running && <details className="mb-4 text-sm leading-6">
+      <summary className="text-leaf">怎样把项目做成可反复使用的作品？</summary>
+      <p>例如做一本离线花历：先在工作区子目录准备含 index.html 的项目，再新建作品、保存草稿并只读预览。本地发布后可「打开作品」，页面保存的数据与代码版本分开。</p>
+      <p>发布不会外发或自动更新。想等花期资料变化时再改版，可到<a href="#intentions">想法与关注</a>关联作品编号并登记观察，之后按需从项目保存新版。</p>
+      <p className="flex flex-wrap gap-x-4">工具说明：
+        <a href="#tools?name=spaces">保存、发布与回退作品</a>
+        <a href="#tools?name=observations">关注资料变化</a>
+      </p>
+    </details>}
     <div className="space-layout" data-detail={showDetail} data-running={running}>
       {!running && <div className="space-index" tabIndex={-1} ref={index}>
         <div className="space-row">

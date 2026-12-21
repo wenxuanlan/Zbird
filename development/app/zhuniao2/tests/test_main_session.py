@@ -206,7 +206,7 @@ def test_shared_load_once_and_real_compression(monkeypatch):
         count[0] += 1
         if count[0] == 2:
             return {'choices': [{'message': {'content': '', 'tool_calls': [{'id': 'compress', 'type': 'function',
-                'function': {'name': 'compress_context', 'arguments': '{"summary":"kept decision","keep_last":2}'}}]}}]}
+                'function': {'name': 'compress_context', 'arguments': '{"summary":"kept decision","keep_last":2,"release_tokens":500}'}}]}}]}
         return reply('done')
     submit(s, 'first shared', c, model, shared_context=True)
     assert s.advance().idle
@@ -604,7 +604,7 @@ def test_shared_advance_refreshes_external_delivery_without_reviving_archive():
         seen.append(messages); rounds[0] += 1
         if rounds[0] == 7:
             return {'choices': [{'message': {'content': '', 'tool_calls': [{'id': 'archive', 'type': 'function',
-                'function': {'name': 'compress_context', 'arguments': '{"summary":"DECISION_ONLY","keep_last":2}'}}]}}]}
+                'function': {'name': 'compress_context', 'arguments': '{"summary":"DECISION_ONLY","keep_last":2,"release_tokens":500}'}}]}}]}
         return reply('done')
     for i in range(6):
         submit(s, 'OLD_TO_ARCHIVE' if i == 0 else f'group {i}', c, model, shared_context=True)

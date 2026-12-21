@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from zhuniao import config, db, execution, intention_events, method_guides, observations, tools
+from zhuniao import config, db, execution, intention_events, method_guides, observation_program, observations, tools
 from test_daily_impressions_runtime import reply, runtime
 from test_observations import amend, register, tick
 
@@ -25,6 +25,7 @@ def test_guide_sample_is_usable(runtime):
     saved = call("intentions", action="save", expected_revision=0, record={
         "body": "关注版本", "conditions": [{"kind": "event", "spec": {"key": "release"}}]})
     row = json.loads(call("intentions", action="get", id=saved["payload"]["id"])["text"])
+    assert "未登记观察" in call("intentions", action="list")["text"]
     call("write_file", path="pick.json", content=program)
     args = dict(action="test", id=row["id"], script_path="pick.json")
     for sample in ['{"version":"A","t":1}', '{"t":2,"version":"A"}']:
@@ -36,7 +37,37 @@ def test_guide_sample_is_usable(runtime):
                 source_ref="catalog.json", script_path="pick.json", interval_ms=3600000)
     oid = call("observations", action="save", expected_revision=0, rule=rule)["payload"]["observation_id"]
     assert observations.get(oid)["program"] == json.loads(program)
+    assert "未登记观察" not in call("intentions", action="list")["text"]
     assert not observations.runs(oid)
+
+
+def test_lines_then_contains_is_still_a_list_and_guide_repairs_it(runtime):
+    lines = [{"op": "lines"}, {"op": "contains", "text": "版本："}]
+    broken = {"steps": [*lines, {"op": "between", "start": "版本：", "end": "；"}]}
+    sample = "其他行\n版本：合成秘密；日期"
+    with pytest.raises(ValueError) as exc:
+        observation_program.evaluate(broken, sample)
+    message = str(exc.value)
+    assert all(part in message for part in ("第 3 步", "between", "期望文本", "实际列表", "输入类型不符"))
+    assert "版本" not in message and "合成秘密" not in message
+    guide = method_guides.get_guide("attention", "筛行后截取")["text"]
+    repaired, = re.findall(r'```json\n([^\n]+)\n```', guide)
+    assert observation_program.evaluate(json.loads(repaired), sample) == "合成秘密"
+
+
+@pytest.mark.parametrize("steps,text,step,expected,actual,reason", [
+    ([{"op": "json"}], "合成秘密", 1, "文本", "文本", "无法解析 JSON"),
+    ([{"op": "json"}, {"op": "get", "path": ["合成秘密"]}], '{"x":1}', 2, "对象", "对象", "缺少键或下标"),
+    ([{"op": "json"}, {"op": "get", "path": ["x", 0]}], '{"x":false}', 2, "列表", "布尔", "输入类型不符"),
+    ([{"op": "lines"}, {"op": "contains", "text": "合成秘密"}], "无匹配行", 2, "非空结果", "列表", "结果为空"),
+    ([{"op": "合成秘密"}], "任意", 1, "指令对象", "对象", "未知指令或参数"),
+])
+def test_program_failures_describe_types_not_values(steps, text, step, expected, actual, reason):
+    with pytest.raises(ValueError) as exc:
+        observation_program.evaluate({"steps": steps}, text)
+    message = str(exc.value)
+    assert "合成秘密" not in message
+    assert all(part in message for part in (f"第 {step} 步", "期望" + expected, "实际" + actual, reason))
 
 
 def test_stable_runs_reference_their_value_not_todays_baseline(runtime, tmp_path):
@@ -141,3 +172,27 @@ def test_source_revoked_before_delivery_invalidates_only_its_event(runtime, tmp_
         assert not intention_events.claim_batch(600)
         assert db.scalar("SELECT status FROM intention_events") == "invalid"
     assert observations.get_run(run["run_id"])["status"] == "initial"
+
+def test_trial_receipt_keeps_only_the_actionable_step(runtime):
+    from zhuniao import paths, work_context
+    script = paths.get_paths().workspace_dir / "trial.json"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(json.dumps({"steps": [{"op": "lines"}, {"op": "contains", "text": "x"},
+                                          {"op": "between", "start": "x", "end": ";"}]}), encoding="utf8")
+    ctx = execution.service_context("fixture", "local:task", names={"observations", "read_file"})
+    runtime.model = lambda *a, **kw: reply("ok") if runtime.results else reply(calls=[
+        ("observations", dict(action="test", script_path="trial.json", text="x-private-sample;"))])
+    assert not runtime.submit_wait_sync("test", context=ctx).error
+    history = work_context.load_shared()["messages"]
+    receipt, = [m["content"] for m in history if m.get("role") == "tool"]
+    assert "试跑失败" in receipt and "第 3 步" in receipt and "between" in receipt
+    assert "x-private-sample" not in str(history) and "trial.json" not in str(history)
+
+def test_invalid_trial_target_is_not_a_script_failure(runtime):
+    ctx = execution.service_context("fixture", "local:task", names={"observations", "read_file"})
+    runtime.model = lambda *a, **kw: reply("ok") if runtime.results else reply(calls=[
+        ("observations", dict(action="test", id="missing", script_path="missing.json", text="synthetic"))])
+    assert not runtime.submit_wait_sync("test", context=ctx).error
+    from zhuniao import work_context
+    receipt, = [m["content"] for m in work_context.load_shared()["messages"] if m.get("role") == "tool"]
+    assert "试跑失败" not in receipt and "试跑通过" not in receipt and "未取得试跑结果" in receipt

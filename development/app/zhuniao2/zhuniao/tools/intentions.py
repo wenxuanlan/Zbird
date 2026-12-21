@@ -34,7 +34,13 @@ def _list(state: str, cursor: str, limit: int) -> dict:
         raise ValueError("limit 请填 1–10 的整数。")
     page = store.listing(state=state, cursor=cursor, limit=limit)
     lines = [f"共 {page['total']} 条意向。以下为摘要，get 可读全文。"]
-    lines.extend(_summary(row) for row in page["items"])
+    from .observations import SPEC as watch_spec
+    ctx = execution.current()
+    unbound = (store.unbound_events() if ctx and TOOLS.get("observations") is watch_spec
+               and ctx.permits(watch_spec) else set())
+    for row in page["items"]:
+        missing = (row["id"], row["revision"]) in unbound
+        lines.append(_summary(row) + ("（有事件未登记观察）" if missing else ""))
     if page["next_cursor"]:
         lines.append(f"还有更多；保持筛选条件，list 续读 cursor={page['next_cursor']}")
     meta = {**page, "items": [_receipt(row) for row in page["items"]]}
@@ -63,9 +69,10 @@ def _read(key: str, history: bool, offset: int, expected_revision: int | None) -
 
 
 @register(
-    "intentions", "保留自己的想法和长期关注，按条件再想起。\n"
-    "点子可无期限，和委托任务独立。开启意向唤醒后，条件命中提供线索，是否行动由你决定。"
-    "用 read_method 查看 attention。",
+    "intentions", "意向：记下想法和关注，按条件再想起。\n"
+    "无条件可主动回看，不会自动到期；保存想法不等于接下委托任务。开启意向唤醒后，"
+    "命中条件只提供线索。想定期查变化，还须给 event 登记观察。"
+    '查方法：read_method {"name":"attention"}。',
     [
         Param("action", "string", "list 列摘要，get 读详情或历史，save 新建或修订，decide 可选记录本批决定。",
               required=True, enum=("list", "get", "save", "decide")),
@@ -126,6 +133,8 @@ def intentions(action: str, state: str = "", cursor: str = "", limit: int = 6, i
                     "text": f"意向已被修改，请用 get 重读后再编辑。当前摘要：{_summary(current)}",
                     "payload": {"current": _receipt(current)}}
         status = _status(saved, wake_enabled)
+        if any(c["kind"] == "event" for c in saved["conditions"]):
+            status += "。事件名本身不会取数，观察登记情况可用 observations 的 list 加 id 核对"
         return {"ok": True, "text": f"意向已保存：{saved['id']} v{saved['revision']} {saved['state']}。{status}。",
                 "payload": _receipt(saved)}
     except ValueError as exc:

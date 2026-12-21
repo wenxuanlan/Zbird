@@ -1,6 +1,7 @@
 """Look at the actual model wire, including escaped function arguments, not just the scheduler."""
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 import json
 
 import pytest
@@ -9,8 +10,8 @@ from test_activity_goal_end import clock, cleared
 from test_free_activity import _FakeLoop, _at
 from test_main_session import context, submit
 from test_method_guides import reply
-from zhuniao import (autonomy_state, brain, config, free_activity as activity,
-                     free_activity_runtime as fa, work_context)
+from zhuniao import (activity_notes, autonomy_state, brain, config, db, execution, free_activity as activity,
+                     free_activity_runtime as fa, intentions, work_context)
 from zhuniao.chat_windows import ChatWindows
 from zhuniao.main_runtime import MainRuntime
 from zhuniao.outbound_gate import OutboundGate
@@ -19,6 +20,222 @@ from zhuniao.tools import TOOLS, call_spec
 OLD = '合成的旧目标OLD731'
 NEW = '合成的新目标NEW731'
 GOAL, STATUS, START = 'free_activity_goal', 'free_activity_status', 'free_activity_start'
+
+
+def begin(rt, now):
+    state = activity.load()
+    rt._begin(state, now, activity.active_window(state, now=now), activity.session_key(state, now=now))
+    state = activity.load()
+    return state, rt._context(state, None, execution.ContinuousBudget(seconds=None))
+
+
+def idea(body, **fields):
+    return intentions.save(dict(body=body, **fields), expected_revision=0, source='fixture')
+
+
+@pytest.fixture
+def choice_host(clock):
+    config.patch_config(dict(intention_wake_enabled=True, llm_model='fixture',
+                             llm_base_url='https://example.invalid', llm_context_window=850000,
+                             llm_max_tokens=4096), persist=False)
+    loop = _FakeLoop()
+    main = loop.main_runtime = MainRuntime(windows=ChatWindows())
+    rt = fa.Runtime(turn_loop=loop, now=lambda: clock[0])
+    rt._gate = OutboundGate('standalone')
+    return rt, main
+
+
+def test_choice_rotates_only_across_windows_that_showed_an_idea(clock, choice_host, monkeypatch):
+    rt, main = choice_host
+    ideas = [idea('仅展开后才读正文', title=f'想法{i}\n短标题') for i in range(4)]
+    ideas.append(idea('无标题摘要' + '甲' * 160 + '过长尾部', reason='不展示原因'))
+    for state in ('paused', 'closed'):
+        idea('不入选' + state, state=state)
+    idea('不入选有条件的意向', conditions=[dict(kind='event', spec=dict(key='launch'))])
+    requests = []
+
+    def model(messages, **kwargs):
+        requests.append([m.get('content') for m in messages if m['role'] == 'user'])
+        return reply('本次另选方向')
+
+    monkeypatch.setattr(brain, 'chat', model)
+
+    async def scenario():
+        main.start(rt._gate)
+        try:
+            # 五个候选共三页。每次选题中间隔一个已有目标段和一个没有交模的段。
+            for i, (day, hour) in enumerate(((2, 22), (3, 9), (3, 22), (4, 9), (4, 22), (5, 9), (5, 22))):
+                clock[0] = _at(2026, 1, day, hour)
+                state, ctx = begin(rt, clock[0])
+                if i % 3 == 1:
+                    fa.set_goal(NEW)
+                    await rt._step(activity.load())
+                elif i % 3 == 0:
+                    activity_notes.write('self', '', '上次已完成底稿', session_id=state['session_id'])
+                    prompt = rt._prompt(state, context=ctx)
+                    assert prompt == rt._prompt(state, context=ctx)
+                    await rt._step(state)
+                    assert prompt in requests[-1]
+                    cleared()
+            await rt._step(activity.load())  # 同段再选仍是原页，不能继续推送下一页。
+        finally:
+            assert (await main.stop(2))['clean']
+
+    asyncio.run(scenario())
+    assert len(requests) == 6
+    assert not any(row['id'] in str(requests[1::2]) for row in ideas)
+    shown = []
+    for messages in requests[::2]:
+        prompt, = [text for text in messages if text.startswith('【自由活动·选目标】')]
+        current = [row for row in ideas if row['id'] in prompt]
+        assert 1 <= len(current) <= 2
+        for row in current:
+            assert prompt.count(row['id']) == 1
+            assert (row['title'].replace('\n', ' ') or '无标题摘要') in prompt
+            shown.append(row['id'])
+        assert '上次已完成底稿' in prompt and '非委托' in prompt and '可略过' in prompt
+        assert all(text not in prompt for text in ('不入选', '仅展开后才读正文', '过长尾部', '不展示原因'))
+    assert sorted(shown) == sorted(row['id'] for row in ideas)
+    assert not db.scalar('SELECT count(*) FROM intention_events')
+
+
+def test_choice_requires_current_activity_identity_permissions_and_switches(clock):
+    config.patch_config(dict(intention_wake_enabled=True), persist=False)
+    rt = fa.Runtime(turn_loop=_FakeLoop(), now=lambda: clock[0])
+    row = idea('授权内的想法731')
+    state, ctx = begin(rt, clock[0])
+    assert row['body'] in rt._prompt(state, context=ctx)
+    for denied in (None, replace(ctx, actor='other'), replace(ctx, where_key='other'),
+                   replace(ctx, skill_origin='task:other'), replace(ctx, memory_scope='none'),
+                   ctx.narrow({GOAL}), ctx.narrow({'intentions'}),
+                   replace(ctx, permission_check=lambda name: name != GOAL),
+                   replace(ctx, permission_check=lambda name: name != 'intentions')):
+        assert row['body'] not in rt._prompt(state, context=denied)
+    assert row['body'] not in rt._prompt(state, context=ctx, can_set=False)
+    for changed in (dict(goal=NEW), dict(ended_ms=clock[0]), dict(deadline_ms=clock[0]),
+                    dict(deadline_ms=None), dict(state='wrapping'), dict(started_ms=clock[0] + 1)):
+        assert row['body'] not in rt._prompt({**state, **changed}, context=ctx)
+    for switch in ('intention_wake_enabled', 'free_activity_enabled'):
+        config.patch_config({switch: False}, persist=False)
+        assert row['body'] not in rt._prompt(state, context=ctx)
+        config.patch_config({switch: True}, persist=False)
+
+    assert fa.grant_trusted(5, owner='123', session='private:123')['ok']
+    granted = activity.load()
+    current = rt._context(granted, None, execution.Budget())
+    assert row['body'] not in rt._prompt(granted, context=ctx)
+    assert row['body'] in rt._prompt(granted, context=current)
+    assert row['body'] not in rt._prompt(granted, context=replace(current, permission_check=None))
+    assert fa.grant_trusted(5, owner='123', session='private:123')['ok']
+    assert row['body'] not in rt._prompt(activity.load(), context=current)
+    fa.stop_now()
+    assert fa.resume_now()['ok']
+    revoked = activity.load()
+    assert row['body'] not in rt._prompt(revoked, context=rt._context(revoked, None, execution.Budget()))
+
+
+def test_choice_ignores_missing_window_and_tracks_only_current_conditions(clock):
+    config.patch_config(dict(intention_wake_enabled=True), persist=False)
+    rt = fa.Runtime(turn_loop=_FakeLoop(), now=lambda: clock[0])
+    state, ctx = begin(rt, clock[0])
+    condition = dict(kind='person', spec=dict(uid='731'))
+    row = idea('修订条件731', conditions=[condition])
+    assert row['id'] not in rt._prompt(state, context=ctx)
+    intentions.save(dict(id=row['id'], conditions=[]), expected_revision=1, source='fixture')
+    assert row['id'] in rt._prompt(state, context=ctx)
+    assert row['id'] not in rt._prompt(dict(state, session_key=''), context=ctx)
+    intentions.save(dict(id=row['id'], conditions=[condition]), expected_revision=2, source='fixture')
+    assert row['id'] not in rt._prompt(state, context=ctx)
+
+
+@pytest.mark.parametrize('rebuild', [False, True])
+def test_choice_is_temporary_and_only_revised_ideas_can_reappear_in_same_activity(choice_host, monkeypatch, rebuild):
+    rt, main = choice_host
+    row = idea('原始想法731')
+    requests = []
+
+    def model(messages, **kwargs):
+        requests.append(str(messages))
+        if len(requests) == 1:
+            return reply(calls=[('current_time', {})])
+        if len(requests) == 4:
+            intentions.save(dict(id=row['id'], state='paused'), expected_revision=2, source='fixture')
+            return reply(calls=[('current_time', {})])
+        return reply('本次另选方向')
+
+    monkeypatch.setattr(brain, 'chat', model)
+
+    async def scenario():
+        main.start(rt._gate)
+        try:
+            if rebuild:
+                notify = main._session.notify_submitted
+
+                def rebuild_once(request):
+                    monkeypatch.setattr(main._session, 'notify_submitted', notify)
+                    raise brain._RebuildRequest()
+
+                monkeypatch.setattr(main._session, 'notify_submitted', rebuild_once)
+            await rt._tick()
+            await rt._tick()
+            assert len(requests) == 2, fa.status_dict()['last_error']
+            assert requests[0].count(row['body']) == 1 and row['body'] not in requests[1]
+            await rt._tick()
+            assert len(requests) == 3 and row['id'] not in requests[2]
+            intentions.save(dict(id=row['id'], body='新想法731'), expected_revision=1, source='fixture')
+            await rt._tick()
+            assert len(requests) == 5 and row['body'] not in str(requests[3:])
+            assert '新想法731' in requests[3] and '新想法731' not in requests[4]
+            assert row['id'] not in requests[4]
+            cleared()
+            stored = str(work_context.load_shared()['messages'])
+            assert all(text not in stored for text in (row['id'], row['body'], '新想法731'))
+        finally:
+            assert (await main.stop(2))['clean']
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('purpose', ['普通聊天', '干活'])
+def test_switching_away_from_choice_hides_ideas_even_with_same_identity(clock, purpose):
+    config.patch_config(dict(intention_wake_enabled=True), persist=False)
+    assert fa.grant_trusted(5, owner='123', session='private:123')['ok']
+    rt = fa.Runtime(turn_loop=_FakeLoop(), now=lambda: clock[0])
+    state, ctx = begin(rt, clock[0])
+    row = idea('只供自由活动选题731')
+    session = brain.MainSession()
+    requests, callbacks = [], []
+
+    def model(messages, **kw):
+        requests.append(str(messages))
+        if len(requests) == 1:
+            return reply(calls=[('select_execution_source', {'source_id': 'other'})])
+        return reply('已处理')
+
+    try:
+        submit(session, '同窗输入', context(ctx.actor, ctx.where_key, ctx.grants), model,
+               purpose=purpose, event_id='other', memory_block='', on_request_submitted=callbacks.append)
+        submit(session, '本段入口', ctx, model, purpose='自由活动', memory_block='',
+               defer_activity_prompt=True, activity_brief=lambda: rt._prompt(state, context=ctx))
+        assert not session.advance().idle and session.advance().idle
+        assert len(requests) == 2 and row['body'] in requests[0]
+        assert callbacks and row['body'] not in str((requests[1], callbacks, work_context.load_shared()))
+    finally:
+        session.close()
+
+def test_unbound_event_is_a_setup_fact_not_a_goal_or_an_event(clock):
+    config.patch_config(dict(intention_wake_enabled=True), persist=False)
+    rt = fa.Runtime(turn_loop=_FakeLoop(), now=lambda: clock[0])
+    state, ctx = begin(rt, clock[0])
+    row = idea('不能当作已发生', conditions=[dict(kind='event', spec=dict(key='flower'))])
+    shown = set()
+    assert '未登记观察' not in rt._prompt(state, context=ctx.narrow({GOAL, "intentions"}))
+    first = rt._prompt(state, context=ctx, shown_ideas=shown)
+    assert '未登记观察' in first and row['body'] not in first and row['id'] not in first
+    assert '未登记观察' not in rt._prompt(state, context=ctx, shown_ideas=shown)
+    intentions.save(dict(id=row['id'], state='paused'), expected_revision=1, source='fixture')
+    assert '未登记观察' not in rt._prompt(state, context=ctx)
+    assert not db.scalar('SELECT count(*) FROM intention_events')
 
 
 @pytest.mark.parametrize('route', ['expired', 'confirm_resume'])

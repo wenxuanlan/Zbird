@@ -66,7 +66,8 @@ def _receipt(row):
 
 @register(
     "spaces", "作品空间：保存、使用和改进本地离线交互应用。\n"
-    "草稿供预览，发布后可反复打开、保存使用数据。发布不会外发。guide 看示例。",
+    "从工作区保存版本。草稿只读预览，发布后可反复打开、另存使用数据。"
+    '本地发布不外发，关联意向也不会自动改版。用 {"action":"guide"} 看建项目和发布示例。',
     [
         Param("action", "string", "list 目录，read 详情与关联意向，save 修订，guide 方法。",
               required=True, enum=("list", "read", "save", "guide")),

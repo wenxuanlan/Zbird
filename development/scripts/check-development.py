@@ -10,7 +10,7 @@ from urllib.request import url2pathname
 
 REPO = Path(__file__).resolve().parents[1]
 PACKAGE = REPO / "app" / "zhuniao2"
-SUITE = ['test_intentions', 'test_intentions_api', 'test_intention_events', 'test_intention_recall', 'test_intention_choices', 'test_intention_followup', 'test_intention_wake', 'test_intention_wire', 'test_observations', 'test_observation_jobs', 'test_observation_skills', 'test_observation_story', 'test_observation_usage', 'test_observation_api', 'test_method_guides', 'test_context_settings_metrics', 'test_token_ram_context', 'test_token_ram_integration', 'test_activity_history', 'test_skill_wire', 'test_spaces', 'test_space_revisions']
+SUITE = ['test_intentions', 'test_intentions_api', 'test_intention_events', 'test_intention_recall', 'test_intention_choices', 'test_intention_followup', 'test_intention_wake', 'test_intention_wire', 'test_observations', 'test_observation_jobs', 'test_observation_skills', 'test_observation_story', 'test_observation_usage', 'test_observation_api', 'test_method_guides', 'test_context_settings_metrics', 'test_token_ram_context', 'test_token_ram_integration', 'test_activity_history', 'test_skill_wire', 'test_spaces', 'test_space_revisions', 'test_activity_budget', 'test_context_reclaim', 'test_goal_wire', 'test_turn_ownership_anchor', 'test_video_continuity']
 
 
 class MainLoops:

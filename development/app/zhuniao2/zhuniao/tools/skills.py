@@ -119,8 +119,9 @@ def _run(action, ctx, *, offset, page_version, **params):
 
 
 @register(
-    "skills", "积累、复用和执行自己的方法。\n"
-    "经验留经过，技能存下次可复用的方法。guide 看编写、分支、绘画发送示例；test 模拟，run 实际执行。",
+    "skills", "技能：复用文字方法或执行流程。\n"
+    "经验记这次的经过，技能给下次用。先 find 查找、read 读具体版本。"
+    '用 {"action":"guide"} 看编写、分支、绘画发送示例；test 模拟，run 实际执行，可能外发。',
     [
         Param("action", "string", "find 搜索，read 详情，history 历史，guide 教程，save 保存，test 模拟，"
               "run 执行，resume 回答判断点，cancel 结束等待，runs 查列表，status 查一次运行。",

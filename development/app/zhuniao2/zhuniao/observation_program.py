@@ -21,6 +21,38 @@ _FIELDS = {
     "get": {"path"}, "where": {"key", "equals"}, "pluck": {"key"},
     "between": {"start", "end"}, "contains": {"text"},
 }
+_TYPES = {str: "文本", list: "列表", dict: "对象", int: "数字", float: "数字", bool: "布尔", type(None): "空值"}
+_EXPECTED = {"指令对象", "文本", "对象", "列表", "文本列表", "单个值", "非空结果", "有效 JSON", "限额内的结果"}
+_REASONS = {
+    "未知指令或参数", "指令文本参数不能为空", "get.path 须为非空键名或非负下标数组", "where.equals 请用单个值",
+    "输入类型不符", "无法解析 JSON", "缺少键或下标", "行数超过上限", "缺少截取标记", "列表含非文本项",
+    "结果为空", "条目过多", "观察结果须为有效 JSON", "中间值过大", "观察输出超过 64 KiB",
+}
+
+
+def diagnostic_text(diagnostic) -> str:
+    """历史、列表只复述步骤号和固定词表，不接收原始异常、指令参数或中间值。"""
+    if type(diagnostic) is not dict or diagnostic.keys() != {"step", "op", "expected", "actual", "reason"}:
+        return ""
+    step = diagnostic["step"]
+    op, expected, actual, reason = (diagnostic[k] for k in ("op", "expected", "actual", "reason"))
+    if (type(step) is not int or not 1 <= step <= MAX_STEPS
+            or not all(type(x) is str for x in (op, expected, actual, reason))
+            or (op not in _FIELDS and op != "未知") or expected not in _EXPECTED
+            or (actual not in _TYPES.values() and actual != "未知") or reason not in _REASONS):
+        return ""
+    return f"第 {step} 步 {op}：期望{expected}，实际{actual}；{reason}。"
+
+
+class InputError(ValueError):
+    """尚无步骤号时，只向试跑方报告解释器给出的固定格式错误。"""
+
+
+class StepError(ValueError):
+    def __init__(self, step, op, expected, value, reason):
+        self.diagnostic = dict(step=step, op=op if isinstance(op, str) and op in _FIELDS else "未知",
+                               expected=expected, actual=_TYPES.get(type(value), "未知"), reason=reason)
+        super().__init__(diagnostic_text(self.diagnostic))
 
 
 def workspace_key() -> str:
@@ -88,36 +120,43 @@ def _dump(value):
     try:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
     except (TypeError, ValueError, RecursionError) as exc:
-        raise ValueError("观察结果须为有效 JSON。") from exc
+        raise InputError("观察结果须为有效 JSON。") from exc
+
+
+def _size(value):
+    try:
+        return len(_dump(value).encode())
+    except UnicodeError:
+        raise InputError("观察结果须为有效 JSON。") from None
 
 
 def _parse(text):
     try:
         return json.loads(text)
     except (ValueError, RecursionError) as exc:
-        raise ValueError("无法解析 JSON。") from exc
+        raise InputError("无法解析 JSON。") from exc
 
 
 def _check(program):
-    if not isinstance(program, dict) or set(program) != {"steps"} or len(_dump(program).encode()) > MAX_SCRIPT:
-        raise ValueError("观察脚本须为不超过 32 KiB 的 steps 对象。")
+    if not isinstance(program, dict) or set(program) != {"steps"} or _size(program) > MAX_SCRIPT:
+        raise InputError("观察脚本须为不超过 32 KiB 的 steps 对象。")
     steps = program["steps"]
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
-        raise ValueError("观察脚本需要 1–32 步。")
-    for step in steps:
+        raise InputError("观察脚本需要 1–32 步。")
+    for index, step in enumerate(steps, 1):
         op = step.get("op") if isinstance(step, dict) else None
         if not isinstance(op, str) or op not in _FIELDS or set(step) != {"op"} | _FIELDS[op]:
-            raise ValueError("观察脚本有未知指令或参数。")
+            raise StepError(index, op, "指令对象", step, "未知指令或参数")
         for name in _FIELDS[op] - {"path", "equals"}:
             if not isinstance(step[name], str) or not step[name]:
-                raise ValueError("指令文本参数不能为空。")
+                raise StepError(index, op, "文本", step[name], "指令文本参数不能为空")
         if op == "get":
             keys = step["path"]
             if not isinstance(keys, list) or not keys or not all(
                     (isinstance(k, str) and k) or (type(k) is int and k >= 0) for k in keys):
-                raise ValueError("get.path 须为非空键名或非负下标数组。")
+                raise StepError(index, op, "列表", keys, "get.path 须为非空键名或非负下标数组")
         if op == "where" and isinstance(step["equals"], (dict, list)):
-            raise ValueError("where.equals 请用单个值。")
+            raise StepError(index, op, "单个值", step["equals"], "where.equals 请用单个值")
     return steps
 
 
@@ -129,46 +168,51 @@ def load_program(script_path: str) -> tuple[dict, str]:
     return program, sha256(text.encode()).hexdigest()
 
 
-def _take(value, key):
+def _take(value, key, index, op):
     if isinstance(key, str) and isinstance(value, dict) and key in value:
         return value[key]
     if type(key) is int and isinstance(value, list) and 0 <= key < len(value):
         return value[key]
-    raise ValueError("来源中没有指定的键或下标。")
+    container = dict if isinstance(key, str) else list
+    raise StepError(index, op, _TYPES[container], value,
+                    "缺少键或下标" if isinstance(value, container) else "输入类型不符")
 
 
-def _step(value, step):
+def _step(value, step, index):
     op = step["op"]
     if op == "get":
         for key in step["path"]:
-            value = _take(value, key)
+            value = _take(value, key, index, op)
         return value
     if op in ("json", "lines", "trim", "between"):
         if not isinstance(value, str):
-            raise ValueError(f"{op} 需要文本。")
+            raise StepError(index, op, "文本", value, "输入类型不符")
         if op == "json":
-            return _parse(value)
+            try:
+                return _parse(value)
+            except ValueError:
+                raise StepError(index, op, "文本", value, "无法解析 JSON") from None
         if op == "trim":
             return value.strip()
         if op == "lines":
             if value.count("\n") > MAX_ITEMS or value.count("\r") > MAX_ITEMS:
-                raise ValueError("行数超过上限。")
+                raise StepError(index, op, "文本", value, "行数超过上限")
             return value.splitlines()
         _, found, rest = value.partition(step["start"])
         result, end, _ = rest.partition(step["end"])
         if not found or not end:
-            raise ValueError("缺少截取标记。")
+            raise StepError(index, op, "文本", value, "缺少截取标记")
         return result
     if not isinstance(value, list):
-        raise ValueError(f"{op} 需要列表。")
+        raise StepError(index, op, "文本列表" if op == "contains" else "列表", value, "输入类型不符")
     if op == "where":
         expected = step["equals"]
-        return [r for r in value if type(k := _take(r, step["key"])) is type(expected) and k == expected]
+        return [r for r in value if type(k := _take(r, step["key"], index, op)) is type(expected) and k == expected]
     if op == "pluck":
-        return [_take(r, step["key"]) for r in value]
+        return [_take(r, step["key"], index, op) for r in value]
     if op == "contains":
         if not all(isinstance(r, str) for r in value):
-            raise ValueError("contains 需要文本列表。")
+            raise StepError(index, op, "文本列表", value, "列表含非文本项")
         return [r for r in value if step["text"] in r]
     if op == "sort":
         return sorted(value, key=_dump)
@@ -176,18 +220,28 @@ def _step(value, step):
 
 
 def evaluate(program: dict, text: str):
-    if not isinstance(text, str) or len(text.encode()) > MAX_INPUT:
-        raise ValueError("输入须为不超过 1 MiB 的文本。")
+    try:
+        valid = isinstance(text, str) and len(text.encode()) <= MAX_INPUT
+    except UnicodeError:
+        valid = False
+    if not valid:
+        raise InputError("输入须为不超过 1 MiB 的文本。")
     steps = _check(program)
     value = text
-    for step in steps:
-        value = _step(value, step)
+    for index, step in enumerate(steps, 1):
+        op = step["op"]
+        value = _step(value, step, index)
         if value is None or (isinstance(value, str) and not value.strip()) or (
-                isinstance(value, (dict, list)) and not 1 <= len(value) <= MAX_ITEMS):
-            raise ValueError("结果为空或条目过多。")
-        size = len(_dump(value).encode())
+                isinstance(value, (dict, list)) and not value):
+            raise StepError(index, op, "非空结果", value, "结果为空")
+        if isinstance(value, (dict, list)) and len(value) > MAX_ITEMS:
+            raise StepError(index, op, "限额内的结果", value, "条目过多")
+        try:
+            size = _size(value)
+        except ValueError:
+            raise StepError(index, op, "有效 JSON", value, "观察结果须为有效 JSON") from None
         if size > MAX_INPUT:
-            raise ValueError("中间值过大。")
+            raise StepError(index, op, "限额内的结果", value, "中间值过大")
     if size > MAX_OUTPUT:
-        raise ValueError("观察输出超过 64 KiB。")
+        raise StepError(index, op, "限额内的结果", value, "观察输出超过 64 KiB")
     return value

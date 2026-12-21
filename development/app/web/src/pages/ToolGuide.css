@@ -1,0 +1,26 @@
+.tool-guide { overflow-wrap: anywhere; }
+.tool-filters, .tool-fill, .tool-options, .tool-definition dt, .tool-use > div {
+  display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap;
+}
+.tool-filters { margin-bottom: 12px; }
+.tool-filters input { flex: 1 1 240px; }
+.tool-list { max-height: max(320px, 64dvh); overflow: auto; }
+.tool-list section { border-bottom: 1px solid var(--color-line); }
+.tool-heading {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; text-align: left;
+  width: 100%; padding: 10px 6px; background: transparent; border: 0;
+}
+.tool-heading[aria-expanded="true"], .tool-heading:hover { background: var(--color-ink-3); }
+.tool-heading :is(code, span:first-child), .tool-use a { color: var(--color-leaf); }
+.tool-heading small { margin-left: auto; color: var(--color-mute); }
+.tool-definition { padding: 10px; line-height: 1.7; }
+.tool-definition dl { margin-block: 8px; }
+.tool-definition dl > div { padding-block: 9px; border-top: 1px solid var(--color-line); }
+.tool-definition dd { margin: 4px 0 0; }
+.tool-options { gap: 2px 8px; color: var(--color-mute); }
+.tool-options code { color: var(--color-leaf); }
+.tool-fill { font-size: 13px; margin-top: 10px; }
+.tool-use { margin-top: 12px; }
+.tool-use > div { justify-content: space-between; }
+.tool-use p { margin-top: 4px; line-height: 1.6; }
+.tool-use a { font-size: 13px; }

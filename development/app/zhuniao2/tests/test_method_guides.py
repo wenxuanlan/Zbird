@@ -143,7 +143,7 @@ def test_partial_page_overlap_is_not_whole_coverage(wire):
 
 def test_compression_drops_only_the_page_no_longer_visible(wire):
     ctx = execution.service_context("101", "local:task", names={"read_method", "compress_context"})
-    fold = ("compress_context", dict(keep_last=2, summary=""))
+    fold = ("compress_context", dict(keep_last=2, summary="", release_tokens=500))
     reqs = wire.run("task", reply(calls=[FULL]), reply(calls=[READ]), reply(calls=[fold]),
                     reply(calls=[FULL]), reply("完成"), ctx=ctx)
     assert str(reqs[2]).count(OLD) == 1
@@ -215,3 +215,100 @@ def test_only_short_entry_for_ordinary_chat(wire):
     loop = SimpleNamespace(context=None, main_runtime=None, speak=None)
     assert "看看手机" not in fa.Runtime(turn_loop=loop)._prompt({})
     assert "要联系主人" not in fa._SYSTEM and "给主人发一句消息" not in fa._SYSTEM
+
+
+def test_catalog_indexes_first_sentence_then_expands_only_current_grants(wire):
+    # 同名插件不是内置技能。目录不能拼进第二句/下一行，展开后才给完整定义。
+    extra = "完整步骤只在展开后读"
+    plugin = tools.ToolSpec("skills", f"查询花历。{extra}\n另有附注", lambda: pytest.fail("查目录不能调用工具"),
+                            (tools.Param("mode", required=True, enum=("week", "season")),), source="garden")
+    multiline = replace(plugin, name="garden_log", description=f"列出养护记录\n{extra}")
+    long = replace(plugin, name="garden_day", description="从公开花期表选出本地本周正在开花的植物品种并统计每日数量。")
+    revoked = set()
+    ctx = replace(execution.service_context("101", "group:51"),
+                  grants={**tools.tool_snapshot(), "skills": plugin, "garden_log": multiline, "garden_day": long},
+                  permission_check=lambda name: name not in revoked)
+
+    def revoke():
+        revoked.add("skills")
+        return reply(calls=[("current_time", {})])
+
+    before, opened, after = wire.run("chat", reply(calls=[("load_tools", {"names": ["skills"]})]),
+                                     revoke, reply("结束"), ctx=ctx)
+
+    def directory(req):
+        block, = (m["content"] for m in req["messages"] if str(m.get("content")).startswith("【可查的工具目录"))
+        return dict(line.split(" ", 1) for line in block.splitlines()[1:])
+
+    first = directory(before)
+    assert first["skills"] == "查询花历。" and "列出养护记录" in first["garden_log"]
+    assert first["garden_day"].endswith("…")
+    assert extra not in str(before) and "skills" not in menu(before)
+    assert all(0 < len(hint) <= 22 for hint in first.values())
+    assert directory(opened) == first
+    assert plugin.schema() in opened["tools"] and "garden_log" not in menu(opened)
+    assert "skills" not in directory(after) and "skills" not in menu(after) and extra not in str(after)
+
+
+def test_management_catalog_includes_registered_options_and_provider(zb_db, monkeypatch):
+    from zhuniao.service.zb import tools_list
+
+    tool = tools.ToolSpec("garden", "查询花历。选择时节。", lambda: pytest.fail("列清单不能执行插件"), (
+        tools.Param("season", description="时节", required=True, enum=("spring", "fall")),
+        tools.Param("notify", "bool", "发送提醒", default=False),
+    ), scope="合成工具", source="box", owner=object(), danger=True)
+    monkeypatch.setitem(tools.TOOLS, "garden", tool)
+    result = tools_list()
+    row, = result["分组"]["合成工具"]
+    assert row["名字"] == "garden" and row["说明"] == "查询花历。选择时节。" and row["危险"] is True
+    assert row.get("短说明") == "查询花历。"
+    assert row.get("来源") == "box"
+    first, second = row["参数"]
+    assert first["必填"] and first["说明"] == "时节" and first.get("可选值") == ["spring", "fall"]
+    assert second["类型"] == "bool" and not second["必填"] and second["默认"] is False
+    skills, = (s for s in result["分组"]["记忆"] if s["名字"] == "skills")
+    assert skills["来源"] == "内置"
+    assert "guide" in next(p["可选值"] for p in skills["参数"] if p["名字"] == "action")
+
+
+@pytest.mark.parametrize("name,target,marker", [
+    ("intentions", "read_method", OLD),
+    ("observations", "read_method", OLD),
+    ("skills", "skills", "trial.answers"),
+    ("spaces", "spaces", "window.zbird.save"),
+])
+def test_guide_example_in_expanded_tool_is_callable(wire, name, target, marker):
+    before, opened = wire.run("chat", reply(calls=[("load_tools", {"names": [name]})]), reply("结束"))
+    assert name not in menu(before) and target in menu(opened) and marker not in str([before, opened])
+    entries = {s["function"]["name"]: s["function"] for s in opened["tools"]}
+    description = entries[name]["description"]
+    start = description.find("{")
+    assert start >= 0, (name, "缺少查阅用的 JSON 示例")
+    example, _ = json.JSONDecoder().raw_decode(description[start:])
+    assert example == ({"name": "attention"} if target == "read_method" else {"action": "guide"})
+    result = tools.call_tool(target, example, context=execution.service_context("101", "group:51", names={target}))
+    assert result["ok"] and marker in result["text"]
+
+
+def test_management_tool_rejects_non_object_arguments_before_dispatch(zb_db, monkeypatch):
+    from fastapi import HTTPException
+    from zhuniao.service.zb import tool_call_zb
+
+    calls = []
+
+    def dispatch(spec, args, *, context):
+        calls.append((spec.name, args, set(context.grants)))
+        return {"ok": False, "text": "合成业务回执"}
+
+    monkeypatch.setattr(tools, "call_spec", dispatch)
+    for invalid in (None, False, True, 0, 1, "", "test", [], [["x", 1]]):
+        with pytest.raises(HTTPException) as error:
+            tool_call_zb({"名字": "current_time", "参数": invalid})
+        assert error.value.status_code == 400 and "对象" in error.value.detail
+    assert not calls
+
+    for fields in ({}, {"参数": {}}, {"参数": {"notify": False, "list": [], "options": None}}):
+        result = tool_call_zb({"名字": "current_time", **fields})
+        assert result == {"ok": False, "text": "合成业务回执"}
+        assert calls.pop() == ("current_time", fields.get("参数", {}), {"current_time"})
+    assert not calls

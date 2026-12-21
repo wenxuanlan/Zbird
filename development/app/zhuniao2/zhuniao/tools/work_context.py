@@ -15,10 +15,11 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from .. import execution, work_context
+from .. import context_budget, execution, work_context
 from . import Param, register, tool_snapshot
 
 SCOPE = "工作上下文"
@@ -28,6 +29,17 @@ _HEADROOM = 100  # 给「继续读」那行提示留位置
 
 _BOUND: ContextVar[dict[str, str] | None] = ContextVar("zb_work_session", default=None)
 _PENDING: ContextVar[dict[str, Any] | None] = ContextVar("zb_work_compressed", default=None)
+_REQUEST = ContextVar("zb_reclaim_request", default=None)
+
+
+@contextmanager
+def request_budget(history, projected, metrics):
+    """Only the host can attach its ephemeral wire view; the model never picks raw storage indices."""
+    token = _REQUEST.set((history, projected, metrics))
+    try:
+        yield
+    finally:
+        _REQUEST.reset(token)
 
 
 # --------------------------------------------------------------------------
@@ -106,16 +118,18 @@ def _int_arg(value: Any, label: str) -> int:
 # --------------------------------------------------------------------------
 @register(
     "compress_context",
-    "保存较早上下文原文到独立文件。无用内容用空summary直接退出；仍有用内容才轻摘要，"
-    "保留决定、理由、约束和证据，不再次摘要已有摘要。原文仍可分页读回。",
+    "按需腾出上下文，旧原文可查回。\n"
+    "当前材料够用时可以继续。不填回收量则按窗口目标只收较早的完整组；需要主动腾空间时指定 release_tokens。"
+    "保留未完成事项的决定、理由、约束和证据，不再次摘要已有摘要。",
     (
         Param("summary", "string", "仍有用内容的轻摘要；无用内容传空字符串直接归档退出，不留占位。", default=""),
-        Param("keep_last", "int", "尾部保留多少条最近消息不归档。", default=12),
+        Param("keep_last", "int", "最近至少保留几条可见消息，2–200。不是只剩这些条。", default=2),
+        Param("release_tokens", "int", "主动希望腾出的估算 token 数，按完整组取整。0 按窗口目标。", default=0),
     ),
     scope=SCOPE,
     tags=("上下文",),
 )
-def compress_context(summary: str = "", keep_last: int = 12) -> dict[str, Any]:
+def compress_context(summary: str = "", keep_last: int = 2, release_tokens: int = 0) -> dict[str, Any]:
     bound, why = _bound_call("compress_context")
     if bound is None:
         return _refuse(why)
@@ -123,21 +137,37 @@ def compress_context(summary: str = "", keep_last: int = 12) -> dict[str, Any]:
         return _refuse("summary 得是你自己写的非空字符串。")
     try:
         keep = _int_arg(keep_last, "keep_last")
+        if _int_arg(release_tokens, "release_tokens") < 0:
+            return _refuse("release_tokens 必须是非负整数。")
     except ValueError as exc:
         return _refuse(str(exc))
     try:
         state = work_context.load(bound["store_owner"], bound["store_session"])
         if int(state.get("revision") or 0) <= 0:
             return _refuse("这个会话还没有可压缩的旧上下文。")
+        request = _REQUEST.get()
+        reclaim = None
+        if request is not None:
+            history, projected, metrics = request
+            if _PENDING.get() or state["messages"][:len(history)] != history:
+                return _refuse("上下文已整理或换版，请按最新一轮材料判断。")
+            costs = {i: context_budget.wire_size(projected[id(m)]) for i, m in enumerate(history)
+                     if projected.get(id(m))}
+            reclaim = context_budget.Reclaim(costs, metrics, bound["session_id"], release_tokens)
+        elif release_tokens:
+            return _refuse("当前请求没有可用的上下文预算。")
         folded = work_context.compress(
             bound["store_owner"], bound["store_session"], summary,
-            keep_last=keep, expected_revision=state["revision"],
+            keep_last=keep, expected_revision=state["revision"], reclaim=reclaim,
         )
     except ValueError as exc:
         return _refuse(f"压缩没有执行：{str(exc)[:200]}")
     except Exception:
         return _refuse("压缩失败（存储异常），上下文一点没动。")
 
+    if folded.get("archive_id") is None:
+        return {"ok": True, "text": "未归档：当前占用已在目标内，或没有可释放的完整旧材料。可继续当前工作。",
+                "payload": {"archived_count": 0, "budget": folded["budget"]}}
     archive: dict[str, Any] = {}
     for item in folded.get("archives") or []:
         if isinstance(item, dict) and item.get("id") == folded.get("archive_id"):
@@ -147,6 +177,7 @@ def compress_context(summary: str = "", keep_last: int = 12) -> dict[str, Any]:
         "archive_id": folded.get("archive_id"),
         "revision": folded.get("revision"),
         "archived_count": int(archive.get("count") or 0),
+        "budget": archive.get("budget", {}),
         "summary": str(folded.get("summary") or ""),
     }
     _PENDING.set({

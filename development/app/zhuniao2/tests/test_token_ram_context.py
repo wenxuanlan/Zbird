@@ -81,7 +81,8 @@ def test_shared_compress_tool_reloads_complete_group(zb_db):
         nonlocal calls
         calls+=1
         if calls==1:
-            return {'choices':[{'message':{'tool_calls':[{'id':'compress-test','type':'function','function':{'name':'compress_context','arguments':'{"summary":"", "keep_last":2}'}}]}}]}
+            # Explicitly request a small release at low occupancy; keep_last is now a minimum.
+            return {'choices':[{'message':{'tool_calls':[{'id':'compress-test','type':'function','function':{'name':'compress_context','arguments':'{"summary":"", "keep_last":2, "release_tokens":10}'}}]}}]}
         assert not any(m.get('content')=='0' for m in messages)
         return {'choices':[{'message':{'content':'done'}}]}
     ctx=execution.ExecutionContext(actor='actor',where_key='group:1',grants={'compress_context':tool_snapshot()['compress_context']},budget=execution.Budget())

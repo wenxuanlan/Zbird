@@ -772,6 +772,16 @@ function Methods({ active }: { active: boolean }) {
 export default function Skills() {
   const [tab, setTab] = useState('skills');
   return <div className="sk-page">
+    <details className="mb-4 text-sm leading-6">
+      <summary className="text-leaf">什么时候把经验做成技能？</summary>
+      <p>经验记这一次的经过，技能留给下次用。例如经常按月份筛花期，先搜已有方法，没有再新建技能。写清适用场景和步骤即可，也可关联来源经验编号。</p>
+      <p>要连用多个工具，再编排流程、用样本合成试跑。试跑不保存也不外发，实际运行可能产生费用或发出消息。到「规范方法」可查长期关注等指南。</p>
+      <p className="flex flex-wrap gap-x-4">工具说明：
+        <a href="#tools?name=skills">查找、试跑与执行技能</a>
+        <a href="#tools?name=learn_experience">记录经验</a>
+        <a href="#tools?name=read_method">读取规范方法</a>
+      </p>
+    </details>
     <Tabs tabs={[{ key: 'skills', label: '个人技能' }, { key: 'methods', label: '规范方法' }]}
       value={tab} onChange={setTab} />
     <div hidden={tab !== 'skills'}><Personal active={tab === 'skills'} /></div>

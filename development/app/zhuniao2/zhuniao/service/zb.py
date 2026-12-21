@@ -1201,18 +1201,24 @@ def relay_restart() -> dict[str, Any]:
 
 @router.get("/tools")
 def tools_list() -> dict[str, Any]:
-    """她会用的所有工具（跟她在 QQ 里用的是同一套）。"""
+    """管理端查阅当前登记的工具，不代表每个会话都获准使用。"""
     from zhuniao import tools as tools_mod
+    from zhuniao.tool_catalog import short_description
 
     snapshot = tools_mod.tool_snapshot()
     groups: dict[str, list[dict[str, Any]]] = {}
     for name, spec in snapshot.items():
+        # @register 把模块名写入 source，插件则由 owner 持有，source 是插件编号。
+        builtin = spec.owner is None and spec.source.startswith(tools_mod.__name__ + ".")
         groups.setdefault(spec.scope, []).append(
             {
                 "名字": name,
+                "来源": "内置" if builtin else spec.source,
+                "短说明": short_description(spec.description),
                 "说明": spec.description,
                 "参数": [
-                    {"名字": p.name, "类型": p.type, "必填": bool(p.required), "说明": p.description, "默认": p.default}
+                    {"名字": p.name, "类型": p.type, "必填": bool(p.required), "说明": p.description,
+                     "默认": p.default, "可选值": list(p.enum or ())}
                     for p in (spec.params or [])
                 ],
                 "危险": bool(spec.danger),
@@ -1226,10 +1232,12 @@ def tool_call_zb(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     from zhuniao import tools as tools_mod
 
     name = str(body.get("名字") or "").strip()
-    args = body.get("参数") or {}
     spec = tools_mod.TOOLS.get(name)
     if spec is None:
         raise HTTPException(status_code=404, detail=f"没有这个工具：{name}")
+    args = body.get("参数", {})
+    if not isinstance(args, dict):
+        raise HTTPException(status_code=400, detail="工具参数必须是 JSON 对象")
     from ..execution import management_context
     got = tools_mod.call_spec(spec, args, context=management_context(str(body.get("在哪") or ""), tool=name))
     return _ok(**got)

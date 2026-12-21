@@ -77,16 +77,71 @@ def get(observation_id: str) -> dict | None:
     return _present(row)
 
 
-def listing(*, id: str = "") -> list[dict]:
+def record_trial(link: dict, *, ok: bool, diagnostic=None):
+    """link 取自已读意向，不能从试跑参数指定版本。每一版只留最后一次状态。"""
+    if not link:
+        return
+    data = {"status": "ok" if ok else "failed"}
+    if not ok and observation_program.diagnostic_text(diagnostic):
+        data["diagnostic"] = diagnostic
+    db.meta_set(f"observation_trial:{link['id']}:{link['revision']}", _json(data))
+
+
+def _latest_trial(conn, key):
+    row = conn.execute("""
+        SELECT i.id,i.revision,m.updated_ms,m.value FROM intentions i
+        JOIN meta m ON m.key='observation_trial:'||i.id||':'||i.revision WHERE i.id=?""", (key,)).fetchone()
+    if not row:
+        return None
+    try:
+        data = json.loads(row["value"])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or data.get("status") not in ("ok", "failed"):
+        return None
+    trial = dict(id=row["id"], revision=row["revision"], updated_ms=row["updated_ms"], status=data["status"])
+    if trial["status"] == "failed" and observation_program.diagnostic_text(data.get("diagnostic")):
+        trial["diagnostic"] = data["diagnostic"]
+    return trial
+
+
+def summary(*, id: str = "") -> dict:
+    """最近一次本版运行与最近一条线索分开查。连续未变化不能抹去尚未看的变化。"""
     if not isinstance(id, str):
         raise ValueError("意向编号须为文本。")
+    with db.ro() as conn:
+        conn.execute("BEGIN")
+        rows = conn.execute("""
+            SELECT o.observation_id,o.rule_revision,o.id,o.revision,o.condition_id,o.state,o.source_ref,
+                   i.revision AS current_revision,i.state AS intention_state,
+                   o.script_path,o.script_version,o.mode,o.interval_ms,o.next_due_ms,o.initial,o.last_success_ms,
+                   o.failure_count,o.last_error,o.created_ms,o.updated_ms,o.workspace_key,o.context_id,o.source,
+                   s.skill_id,s.skill_revision,r.status AS last_run_status,
+                   coalesce(r.finished_ms,r.started_ms) AS last_run_ms,
+                   CASE WHEN f.run_id IS NOT NULL THEN e.status END AS last_event_status,
+                   f.status AS last_event_kind,f.finished_ms AS last_event_ms
+            FROM observations o JOIN intentions i ON i.id=o.id
+            LEFT JOIN observation_skills s USING(observation_id,rule_revision)
+            LEFT JOIN observation_runs r ON r.rowid=(
+                SELECT rowid FROM observation_runs
+                WHERE observation_id=o.observation_id AND rule_revision=o.rule_revision AND revision=o.revision
+                ORDER BY scheduled_ms DESC LIMIT 1)
+            -- 用 _event 的唯一发生键定位最近线索，不倒扫两次变化之间的所有运行。
+            LEFT JOIN intention_events e ON e.id=o.id AND e.condition_id=o.condition_id AND e.revision=o.revision
+                AND e.occurrence_key='observation:'||o.observation_id||':'||o.transition
+            LEFT JOIN observation_runs f ON f.event_id=e.event_id AND f.event_id!=''
+                AND f.observation_id=o.observation_id AND f.series=o.series AND f.rule_revision>=o.delivery_from
+            WHERE (?='' OR o.id=?) ORDER BY o.created_ms DESC,o.observation_id""", (id, id)).fetchall()
+        trial = _latest_trial(conn, id) if id else None
     cache = {}
-    return [_present(_decode(row), cache) for row in db.rows("""
-        SELECT observation_id,rule_revision,id,revision,condition_id,state,source_ref,script_path,
-               script_version,mode,interval_ms,next_due_ms,initial,last_success_ms,failure_count,
-               last_error,created_ms,updated_ms,workspace_key,context_id,source,skill_id,skill_revision
-        FROM observations LEFT JOIN observation_skills USING(observation_id,rule_revision)
-        WHERE (?='' OR id=?) ORDER BY created_ms DESC,observation_id""", (id, id))]
+    result = {"items": [_present(_decode(row), cache) for row in rows]}
+    if trial:
+        result["trial"] = trial
+    return result
+
+
+def listing(*, id: str = "") -> list[dict]:
+    return summary(id=id)["items"]
 
 
 def runs(observation_id: str, limit: int = 20) -> list[dict]:
