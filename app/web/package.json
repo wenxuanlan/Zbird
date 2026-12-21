@@ -1,5 +1,6 @@
 {
   "name": "zbird-web",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "version": "2.1.0",
   "type": "module",
@@ -41,6 +42,7 @@
       "electron/preload.cjs",
       "electron/smoke.cjs",
       "package.json",
+      "LICENSE",
       "!node_modules/**/*"
     ],
     "extraMetadata": {
