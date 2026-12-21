@@ -8,7 +8,7 @@ import './Focus.css';
 type Binding = { id: string; revision: number; condition_id: string };
 type Identity = Binding & { observation_id: string; rule_revision: number };
 type Rule = Identity & {
-  source_ref: string; script_path: string; script_version: string;
+  source_ref: string; max_age_ms?: number | null; script_path: string; script_version: string;
   skill_id?: string; skill_revision?: number; skill_available?: boolean;
   mode: 'fact' | 'semantic'; state: 'active' | 'paused'; initial: boolean;
   next_due_ms: number | null; interval_ms: number; last_error: string;
@@ -32,12 +32,31 @@ const clues: Record<string, string> = { changed: '变化线索', initial: '首�
 const receipts: Record<string, string> = {
   pending: '待看', claimed: '已领取', seen: '已看过', unknown: '是否看过未知', invalid: '已撤回',
 };
+const failures: Record<string, string> = {
+  stale_source: '文件已过期，请先更新来源文件', source_denied: '请在管理端确认完整 HTTPS 来源',
+  file_unavailable: '工作区文件无法读取', skill_unavailable: '指定技能版本不可用',
+  capability_unavailable: '取数工具不可用', timeout: '检查超时', network: '网络请求失败',
+  http_status: '来源未返回 HTTP 200', unsupported_encoding: '不支持该响应编码',
+  input_too_large: '来源内容过大', invalid_data: '来源数据无法解析', empty: '取值为空',
+  invalid_result: '取值无效', structure: '取值结构与基线不符', interrupted: '检查中断',
+};
+const failureText = (code: string) => Object.hasOwn(failures, code) ? `${failures[code]}（${code}）` : code;
 const path = (row: Identity) => '/observations/' + encodeURIComponent(row.observation_id);
 const events = (item: Intention) => item.conditions.filter(c => c.kind === 'event' && c.condition_id);
 const current = (row: Binding, item: Intention) => row.id === item.id && row.revision === item.revision
   && events(item).some(c => c.condition_id === row.condition_id);
 const matches = (a: Identity, b: Identity) => a.observation_id === b.observation_id && a.rule_revision === b.rule_revision
   && a.id === b.id && a.revision === b.revision && a.condition_id === b.condition_id;
+
+function duration(ms: number) {
+  const parts: string[] = [];
+  for (const [unit, name] of [[86400000, '天'], [3600000, '小时'], [60000, '分钟'], [1000, '秒']] as const) {
+    if (ms >= unit) parts.push(`${Math.floor(ms / unit)} ${name}`);
+    ms %= unit;
+  }
+  if (ms || !parts.length) parts.push(`${ms} 毫秒`);
+  return parts.join(' ');
+}
 
 function Evidence({ run }: { run: Run }) {
   const { data, err, loading, reload } = useLoad(async () => {
@@ -61,7 +80,7 @@ function RunLine({ run, old }: { run: Run; old: boolean }) {
     <div className="focus-row">
       <span>{ts(run.finished_ms ?? run.started_ms)} · {statuses[run.status] ?? run.status}</span>
       {old && <span className="text-warn">历史 · 规则 {run.rule_revision} / 意向 {run.revision}</span>}
-      {run.error && <span className="text-bad">{run.error}</span>}
+      {run.error && <span className="text-bad">{failureText(run.error)}</span>}
       {run.status !== 'running' && <Btn onClick={() => setOpen(!open)}>{open ? '收起材料' : '查看材料'}</Btn>}
     </div>
     {open && <Evidence run={run} />}
@@ -111,14 +130,19 @@ function ObservationRow({ rule, item, compact, edit, disabled, refresh }: {
       {rule.last_run_status && <p>最近运行 {ts(rule.last_run_ms)} · {statuses[rule.last_run_status] ?? rule.last_run_status}</p>}
       {!compact && rule.last_success_ms != null && rule.last_success_ms !== rule.last_run_ms
         && <p>最近成功 {ts(rule.last_success_ms)}</p>}
-      {rule.last_error && <p className="text-bad">最近错误：{rule.last_error}</p>}
+      {rule.last_error && <p className="text-bad">最近错误：{failureText(rule.last_error)}</p>}
       {rule.last_event_status && rule.last_event_kind && <p>
         最近{clues[rule.last_event_kind] ?? '线索'} {ts(rule.last_event_ms)} · {receipts[rule.last_event_status] ?? '状态未知'}
       </p>}
     </div>
     {!compact && <div className="focus-meta">
       <p>规则第 {rule.rule_revision} 版 · 意向第 {rule.revision} 版 · 事件 {rule.condition_id}</p>
-      <p>{rule.mode === 'fact' ? '事实' : '语义'} · 间隔 {rule.interval_ms} 毫秒 · 首次{rule.initial ? '通知' : '只建基线'}
+      <p>取数：{rule.source_ref.startsWith('https://') ? 'HTTPS · 每次直接取数' : <>
+        工作区文件 · {rule.max_age_ms == null
+          ? <span className="text-warn">未校验文件时效，未变化不代表已刷新</span>
+          : '文件时效上限 ' + duration(rule.max_age_ms)}
+      </>}</p>
+      <p>{rule.mode === 'fact' ? '事实' : '语义'} · 间隔 {duration(rule.interval_ms)} · 首次{rule.initial ? '通知' : '只建基线'}
         {enabled && rule.next_due_ms != null && ' · 预定检查 ' + new Date(rule.next_due_ms).toLocaleString('zh-CN', { hour12: false })}</p>
       {rule.skill_id ? <p>技能 {rule.skill_id} 第 {rule.skill_revision} 版 · {rule.skill_available ? '可用' : '不可用'}</p>
         : <p>脚本：{rule.script_path || '直接读取 JSON'}</p>}
@@ -295,6 +319,7 @@ export function ObservationList({ item, compact = false, disabled = false, onEdi
         </div>
       </div>
       {!canBind && <p className="text-mute">保存「出现事件」条件后可绑定观察。</p>}
+      {(canBind || rows.length > 0) && <p className="text-mute">技术手册：在规范方法「长期关注」（attention）中查阅「网页清单」和「来源与时效」。</p>}
       {item.state !== 'active' && <p className="text-warn">意向不在进行中，观察不会运行。</p>}
       {changed && <p className="text-warn" role="alert">规则已换版，当前草稿仍基于旧版。请重读后编辑。</p>}
       {editor && onEdit && <RuleEditor old={editor.old} item={item} onEdit={onEdit} close={close} disabled={disabled || !!changed} />}

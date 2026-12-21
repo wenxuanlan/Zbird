@@ -188,6 +188,29 @@ def test_trial_receipt_keeps_only_the_actionable_step(runtime):
     assert "试跑失败" in receipt and "第 3 步" in receipt and "between" in receipt
     assert "x-private-sample" not in str(history) and "trial.json" not in str(history)
 
+def test_source_preview_reaches_model_but_not_shared_history(runtime, tmp_path):
+    from zhuniao import work_context
+    root = tmp_path / "workspace"
+    root.mkdir(exist_ok=True)
+    (root / "local.json").write_text('["fixture-preview-only"]', encoding="utf8")
+    ctx = execution.service_context("fixture", "local:task", names={"observations", "read_file"})
+    requests = []
+
+    def model(messages, **kwargs):
+        requests.append(str(messages))
+        if len(requests) == 1:
+            return reply(calls=[("observations", dict(action="preview", rule={"source_ref": "local.json"}))])
+        return reply("ok")
+
+    runtime.model = model
+    assert not runtime.submit_wait_sync("preview", context=ctx).error
+    assert len(requests) == 2 and "fixture-preview-only" in requests[1]
+    history = work_context.load_shared()["messages"]
+    receipt, = [m["content"] for m in history if m.get("role") == "tool"]
+    assert "真实来源预览成功" in receipt and "没有登记规则" in receipt
+    assert "fixture-preview-only" not in str(history) and "local.json" not in str(history)
+
+
 def test_invalid_trial_target_is_not_a_script_failure(runtime):
     ctx = execution.service_context("fixture", "local:task", names={"observations", "read_file"})
     runtime.model = lambda *a, **kw: reply("ok") if runtime.results else reply(calls=[

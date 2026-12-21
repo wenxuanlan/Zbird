@@ -205,7 +205,7 @@ def _measure(conn, cutoff, detail, key):
                 continue
             totals["scripts"] += 1
             _add(totals, "script_ms", ms)
-            tool = _known(data.get("mode"), ("scheduled", "trial"))
+            tool = _known(data.get("mode"), ("scheduled", "trial", "preview"))
         elif kind == "tool_result":
             from .tools import TOOLS
             tool = r["tool"] if r["tool"] in TOOLS else "unknown"

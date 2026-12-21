@@ -191,7 +191,7 @@ function tokens(row: Row): string {
 }
 const httpStates = { returned: '已返回', failed: '失败' };
 const vectorKinds = { query: '查询', index: '索引', other: '其他' };
-const scriptModes = { scheduled: '定时观察', trial: '合成试跑' };
+const scriptModes = { scheduled: '定时观察', trial: '合成试跑', preview: '真实来源预览' };
 const requestFailures = {
   read_timeout: '读取超时', connect_timeout: '连接超时', write_timeout: '写入超时', pool_timeout: '等待连接超时',
   read_error: '读取连接异常', connect_error: '连接失败', write_error: '写入连接异常',

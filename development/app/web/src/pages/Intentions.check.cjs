@@ -52,7 +52,8 @@ const api = {
         ? { items: [currentRule, ...otherRules].filter(Boolean), trial } : { items: [] };
     }
     if (pathname === '/observations/o%2B1') return { ...currentRule, id: wrongRule ? 'i-b' : currentRule.id, runs: [
-      { ...run, run_id: 'old-rule', rule_revision: 3 }, { ...run, run_id: 'old-idea', revision: 1 }, run,
+      { ...run, run_id: 'old-rule', rule_revision: 3, status: 'failed', error: 'stale_source' },
+      { ...run, run_id: 'old-idea', revision: 1, status: 'failed', error: 'other_failure' }, run,
     ] };
     if (pathname === '/observations/o%2B1/runs/r%2B1') {
       return { ...run, revision: mismatch ? 1 : 2, value: '原样的值', diff: null };
@@ -177,6 +178,7 @@ function shows(re) { assert.match(JSON.stringify(tree), re); }
   assert(!requests.some(url => url.startsWith('/observations/')), '未展开时不读取作业与材料');
   await click('近期观察');
   assert(requests.includes('/observations?id=a%2Bb'));
+  assert.doesNotMatch(text(tree), /工作区文件|文件时效|网页清单|来源与时效/, '近况不展开取数说明和手册提示');
   await click(/查看记录/);
   assert.equal(nodes().filter(n => n.type === 'Btn' && text(n) === '查看材料').length, 1, '近况只显示意向和规则两版均吻合的记录');
   assert(!requests.some(url => url.includes('/runs/')));
@@ -326,6 +328,8 @@ function shows(re) { assert.match(JSON.stringify(tree), re); }
   const written = writes.length;
   await click('查看记录');
   assert.equal(nodes().filter(n => n.type === 'span' && text(n).includes('历史 · 规则')).length, 2);
+  assert.match(text(tree), /文件已过期.*stale_source/);
+  assert.match(text(tree), /other_failure/, '未知故障保留原错误码');
   wrongRule = true; await click('刷新观察'); shows(/观察已换版/);
   wrongRule = false; await click('重试读取记录'); shows(/未变化/);
   await click('编辑观察');
@@ -381,6 +385,27 @@ function shows(re) { assert.match(JSON.stringify(tree), re); }
   console.log('Observations: 新增、独立草稿、读取失败与冲突、只提交变更、旧版重绑、技能及脚本切换通过');
 
   const start = requests.length;
+  currentRule = { ...rule, max_age_ms: null, last_run_status: 'unchanged', last_run_ms: due };
+  await click('刷新观察');
+  assert.match(text(tree), /工作区文件.*未校验文件时效，未变化不代表已刷新/);
+  assert.match(text(tree), /间隔 1 小时/);
+  assert.match(text(tree), /规范方法.*attention.*网页清单.*来源与时效/);
+  currentRule = { ...rule, interval_ms: 45000, max_age_ms: 930001,
+    last_run_status: 'failed', last_run_ms: due, last_error: 'stale_source' };
+  await click('刷新观察');
+  assert.match(text(tree), /最近错误.*文件已过期.*stale_source/);
+  assert.match(text(tree), /工作区文件.*文件时效.*15 分钟 30 秒 1 毫秒/, '时效上限不能取整丢掉余数');
+  assert.match(text(tree), /间隔 45 秒/);
+  assert.doesNotMatch(text(tree), /未校验文件时效/);
+  currentRule = { ...rule, source_ref: 'https://test.invalid/list', max_age_ms: null, interval_ms: 500,
+    last_run_status: 'failed', last_run_ms: due, last_error: 'source_denied' };
+  await click('刷新观察');
+  assert.match(text(tree), /最近错误.*确认完整 HTTPS 来源.*source_denied/);
+  assert.match(text(tree), /HTTPS · 每次直接取数/);
+  assert.match(text(tree), /间隔 500 毫秒/);
+  assert.doesNotMatch(text(tree), /工作区文件|文件时效/);
+  assert.deepEqual(requests.slice(start), Array(3).fill('/observations?id=a%2Bb'), '来源、时效和手册提示只使用规则清单');
+
   currentRule = null;
   trial = { id: focus.id, revision: 2, status: 'failed', updated_ms: due,
     diagnostic: { step: 3, op: 'between', expected: '文本', actual: '列表', reason: '输入类型不符' } };
@@ -405,7 +430,7 @@ function shows(re) { assert.match(JSON.stringify(tree), re); }
     last_event_status: 'pending', last_event_kind: 'failed', last_event_ms: due };
   await click('刷新观察');
   assert.match(text(tree), /最近运行.*失败/);
-  assert.match(text(tree), /最近错误.*timeout/);
+  assert.match(text(tree), /最近错误.*超时.*timeout/);
   assert.doesNotMatch(text(tree), /有变化/);
   currentRule = { ...rule, last_success_ms: due, last_run_status: 'unchanged', last_run_ms: due,
     last_event_status: 'seen', last_event_kind: 'changed', last_event_ms: due - 1000 };

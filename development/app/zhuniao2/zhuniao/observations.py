@@ -114,7 +114,8 @@ def summary(*, id: str = "") -> dict:
         rows = conn.execute("""
             SELECT o.observation_id,o.rule_revision,o.id,o.revision,o.condition_id,o.state,o.source_ref,
                    i.revision AS current_revision,i.state AS intention_state,
-                   o.script_path,o.script_version,o.mode,o.interval_ms,o.next_due_ms,o.initial,o.last_success_ms,
+                   o.script_path,o.script_version,json_extract(o.program,'$.max_age_ms') AS max_age_ms,
+                   o.mode,o.interval_ms,o.next_due_ms,o.initial,o.last_success_ms,
                    o.failure_count,o.last_error,o.created_ms,o.updated_ms,o.workspace_key,o.context_id,o.source,
                    s.skill_id,s.skill_revision,r.status AS last_run_status,
                    coalesce(r.finished_ms,r.started_ms) AS last_run_ms,
@@ -221,6 +222,7 @@ def _prepare(rule, old, stamp):
             data.update(script_path="", program=skill["program"], script_version=skill["script_version"])
     elif not old or "script_path" in rule:
         data["program"], data["script_version"] = observation_program.load_program(data["script_path"])
+    observation_program.validate_freshness(data["source_ref"], data["program"])
     if observation_program.workspace_key() != root:
         raise ValueError("工作区已切换，请重新登记。")
     data["workspace_key"] = root

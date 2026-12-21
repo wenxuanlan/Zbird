@@ -385,7 +385,7 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
         # 仅内置查询是只读；修订与同名插件仍使交付核验失效。
         reading_intention = spec is intentions.SPEC and call_args.get("action") in ("list", "get")
         reading_observation = spec is observations.SPEC and call_args.get("action") in (
-            "list", "get", "test", "runs", "result")
+            "list", "get", "test", "preview", "runs", "result")
         reading_skill = spec is skills.SPEC and call_args.get("action") in (
             "find", "read", "test", "history", "guide", "runs", "status")
         reading_space = spec is spaces.SPEC and call_args.get("action") in ("list", "read", "guide")
@@ -465,7 +465,7 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
                 details.update(package_tid=tid, package_revision=revision, package_sha256=digest)
         if spec is observations.SPEC:
             action = call_args.get("action")
-            if action in ("list", "get", "test", "save", "runs", "result"):
+            if action in ("list", "get", "test", "preview", "save", "runs", "result"):
                 details["action"] = action
             if (ok or action == "test") and isinstance(payload, dict):
                 # 只记存储层确证的关联标识；不把外部材料、模型给的路径或自填编号写进审计。

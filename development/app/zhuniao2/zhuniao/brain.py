@@ -1915,6 +1915,8 @@ class _MainEngine:
                             else:
                                 origin.space_reads.discard(result_id)
                             tool_text = '本轮查阅已完成。需要当前内容请重新查阅。'
+                            if name == 'observations' and args.get('action') == 'preview':
+                                tool_text = ('真实来源预览成功。' if ok else '未取得真实来源预览。') + '这次没有登记规则或更新基线。'
                             if name == 'observations' and args.get('action') == 'test':
                                 from .observation_program import diagnostic_text
                                 payload = res.get('payload')

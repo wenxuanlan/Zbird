@@ -5,10 +5,10 @@ from . import Param, TOOLS, register
 
 
 @register(
-    "read_method", "按需读规范方法：意向与长期关注、手机操作。",
+    "read_method", "按章节查技术手册：意向与长期关注、手机操作。",
     [
         Param("name", "string", "attention 意向与长期关注，phone 手机。", required=True, enum=("attention", "phone")),
-        Param("section", "string", "章节名；留空从全篇读。"),
+        Param("section", "string", "章节名；留空从全篇读。attention 可选 起步、网页清单、来源与时效、登记与展开、故障定位、复用个人技能。"),
         Param("offset", "int", "续读位置，沿用原章节。"),
         Param("version", "string", "续读填上次返回的版本。"),
     ],

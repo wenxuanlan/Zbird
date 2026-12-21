@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from hashlib import sha256
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import PureWindowsPath
+import time
 
 from . import config, execution, work_grants
 from .tools import workspace
@@ -19,7 +21,7 @@ MAX_STEPS = 32
 _FIELDS = {
     "json": set(), "trim": set(), "lines": set(), "sort": set(), "unique": set(),
     "get": {"path"}, "where": {"key", "equals"}, "pluck": {"key"},
-    "between": {"start", "end"}, "contains": {"text"},
+    "between": {"start", "end"}, "contains": {"text"}, "html_links": {"prefix"},
 }
 _TYPES = {str: "文本", list: "列表", dict: "对象", int: "数字", float: "数字", bool: "布尔", type(None): "空值"}
 _EXPECTED = {"指令对象", "文本", "对象", "列表", "文本列表", "单个值", "非空结果", "有效 JSON", "限额内的结果"}
@@ -46,6 +48,10 @@ def diagnostic_text(diagnostic) -> str:
 
 class InputError(ValueError):
     """尚无步骤号时，只向试跑方报告解释器给出的固定格式错误。"""
+
+
+class StaleSource(ValueError):
+    """本地来源过期或文件修改时间明显晚于系统时间。"""
 
 
 class StepError(ValueError):
@@ -78,14 +84,27 @@ def validate_source(source_ref: str) -> None:
     """只核对地址与授权，不尝试读取外部内容。"""
     if isinstance(source_ref, str) and source_ref.startswith("https://"):
         if not config.observation_url(source_ref) or source_ref not in config.get_config().get("observation_urls", ()):
-            raise ValueError("该来源未在管理端确认。")
+            raise ValueError("该来源未在管理端确认。请主人在「允许持续观察的公开 HTTPS 地址」确认完整地址。"
+                             '详见 read_method {"name":"attention","section":"来源与时效"}。')
         return
     with _access(source_ref):
         if workspace.get_root().exists():
             workspace._target(source_ref)
 
 
-def read_local(path: str, expected_key: str, *, limit: int = MAX_INPUT) -> str:
+def validate_freshness(source_ref: str, program: dict) -> None:
+    if isinstance(source_ref, str) and source_ref.startswith("https://") and "max_age_ms" in program:
+        raise ValueError("max_age_ms 只用于工作区文件，直接观察 HTTPS 时请去掉该字段。")
+
+
+def _check_max_age(value) -> None:
+    if type(value) is not int or not 1 <= value <= 2**63 - 1:
+        raise InputError("max_age_ms 须为不超过 9223372036854775807 的正整数。")
+
+
+def read_local(path: str, expected_key: str, *, limit: int = MAX_INPUT, max_age_ms: int | None = None) -> str:
+    if max_age_ms is not None:
+        _check_max_age(max_age_ms)
     # 锁内检查并打开，之后只读该句柄；慢读不能阻塞主时钟获取配置。
     with _access(path) as policy:
         if expected_key != workspace_key():
@@ -96,6 +115,11 @@ def read_local(path: str, expected_key: str, *, limit: int = MAX_INPUT) -> str:
         handle = open(target, "rb")
     try:
         with handle:
+            if max_age_ms is not None:
+                modified_ns = os.fstat(handle.fileno()).st_mtime_ns
+                age_ns = time.time_ns() - modified_ns
+                if not -60_000_000_000 <= age_ns <= max_age_ms * 1_000_000:
+                    raise StaleSource("观察文件已过期或修改时间异常。")
             raw = handle.read(limit + 1)  # 与 workspace._read_bounded 一样，不信任检查后的文件大小。
     except OSError as exc:
         raise ValueError("文件读不了。") from exc
@@ -138,8 +162,11 @@ def _parse(text):
 
 
 def _check(program):
-    if not isinstance(program, dict) or set(program) != {"steps"} or _size(program) > MAX_SCRIPT:
+    if (not isinstance(program, dict) or set(program) not in ({"steps"}, {"steps", "max_age_ms"})
+            or _size(program) > MAX_SCRIPT):
         raise InputError("观察脚本须为不超过 32 KiB 的 steps 对象。")
+    if "max_age_ms" in program:
+        _check_max_age(program["max_age_ms"])
     steps = program["steps"]
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         raise InputError("观察脚本需要 1–32 步。")
@@ -178,13 +205,28 @@ def _take(value, key, index, op):
                     "缺少键或下标" if isinstance(value, container) else "输入类型不符")
 
 
+class _HTMLLinks(HTMLParser):
+    def __init__(self, prefix: str):
+        super().__init__()
+        self.prefix = prefix
+        self.links: dict[str, None] = {}
+
+    def handle_starttag(self, tag, attrs):
+        # 最多保留一项超额结果，交给 evaluate 统一诊断。
+        if tag != "a" or len(self.links) > MAX_ITEMS:
+            return
+        href = next((value for name, value in attrs if name == "href"), None)
+        if href and href.startswith(self.prefix):
+            self.links[href] = None
+
+
 def _step(value, step, index):
     op = step["op"]
     if op == "get":
         for key in step["path"]:
             value = _take(value, key, index, op)
         return value
-    if op in ("json", "lines", "trim", "between"):
+    if op in ("json", "lines", "trim", "between", "html_links"):
         if not isinstance(value, str):
             raise StepError(index, op, "文本", value, "输入类型不符")
         if op == "json":
@@ -194,6 +236,11 @@ def _step(value, step, index):
                 raise StepError(index, op, "文本", value, "无法解析 JSON") from None
         if op == "trim":
             return value.strip()
+        if op == "html_links":
+            parser = _HTMLLinks(step["prefix"])
+            parser.feed(value)
+            parser.close()
+            return list(parser.links)
         if op == "lines":
             if value.count("\n") > MAX_ITEMS or value.count("\r") > MAX_ITEMS:
                 raise StepError(index, op, "文本", value, "行数超过上限")
