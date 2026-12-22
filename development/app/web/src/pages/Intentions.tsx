@@ -346,6 +346,8 @@ export function Intentions({ target }: { target?: string } = {}) {
                   <Input label="关联编号或出处" placeholder="关联编号或出处" value={link.ref} className="basis-32"
                     onChange={ref => edit({ links: replace(draft.links, i, { ...link, ref }) })} />
                   {link.kind === 'space' && link.ref.trim() && <a href={'#spaces?id=' + encodeURIComponent(link.ref.trim())}>查看作品 →</a>}
+                  {link.kind === 'source' && link.ref.trim() && !/^[a-z][a-z0-9+.-]*:\/\//i.test(link.ref.trim())
+                    && <a href={'#tools?name=read_file&path=' + encodeURIComponent(link.ref.trim())}>读取文件来源 →</a>}
                   <Btn onClick={() => edit({ links: draft.links.filter((_, n) => n !== i) })}>移除关联</Btn>
                 </div>
               ))}

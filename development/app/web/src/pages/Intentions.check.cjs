@@ -29,7 +29,7 @@ const b = { ...a, id: 'i-b', title: '画画', body: '试试水彩', revision: 1,
 const rows = { 'i-a': a, 'i-b': b };
 const due = Date.parse('2032-05-03T04:32:00Z');
 const event = { kind: 'event', condition_id: 'e1', spec: { key: '开花' }, next_due_ms: null };
-const focus = { ...a, id: 'a+b', links: [{ kind: 'space', ref: '作品引用' }], conditions: [
+const focus = { ...a, id: 'a+b', links: [{ kind: 'space', ref: '作品引用' }, { kind: 'source', ref: 'notes.md' }], conditions: [
   { ...originalTime, next_due_ms: null }, { ...originalTime, next_due_ms: due }, event,
 ] };
 let recent = [focus];
@@ -295,6 +295,8 @@ function shows(re) { assert.match(JSON.stringify(tree), re); }
   assert(requests.includes('/intentions/a%2Bb?history=true'));
   assert.equal(field('正文').value, focus.body);
   assert(nodes().some(n => n.type === 'a' && n.props.href === work), '意向编辑器应可直达作品空间');
+  assert(nodes().some(n => n.type === 'a' && n.props.href === '#tools?name=read_file&path=notes.md'),
+    '意向档案的文件来源应能直达手动核对原文的入口');
   edit('正文', '手头的草稿');
   await click('返回列表'); await click('继续编辑');
   target = b.id; await settle();

@@ -1,5 +1,5 @@
 /** 浏览注册说明与实际执行分开；查阅或切回说明书不覆盖执行草稿。 */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api,errText } from '../lib/api';
 import { Btn,Card,Err,Loading,Tabs,Tag,useLoad,useToast } from '../components/ui';
 import { arr,cut,num } from '../lib/format';
@@ -24,6 +24,7 @@ export default function Tools() {
   const [参数,set参数]=useState('{}');
   const [结果,set结果]=useState<{ ok: boolean; text: string } | null>(null);
   const [跑着,set跑着]=useState(false);
+  const sourceLink=useRef('');
 
   const [试话,set试话]=useState('有人问我竹鸟是不是 2.0 了，我该怎么回？');
   const [问答,set问答]=useState<Record<string,any>|null>(null);
@@ -33,8 +34,24 @@ export default function Tools() {
     function locate() {
       const hash = window.location.hash;
       if (!hash.startsWith('#tools?')) return;
-      const name = new URLSearchParams(hash.slice('#tools?'.length)).get('name');
-      if (name) { setTab('guide'); setFilter(selectTool(name)); }
+      const query = new URLSearchParams(hash.slice('#tools?'.length));
+      const name = query.get('name');
+      const filePath = query.get('path');
+      if (name === 'read_file' && filePath) {
+        const key = name + '\n' + filePath;
+        if (sourceLink.current === key) return;
+        sourceLink.current = key;
+        set名字(name);
+        set参数(JSON.stringify({ path: filePath }, null, 2));
+        set结果(null);
+        setTab('run');
+        set跑着(true);
+        void api.tool(name, { path: filePath }).then(got => {
+          set结果({ ok: got?.ok === true, text: JSON.stringify(got, null, 2) });
+        }).catch(e => set结果({ ok: false, text: errText(e) }))
+          .finally(() => set跑着(false));
+      }
+      if (name) { setTab(name === 'read_file' && filePath ? 'run' : 'guide'); setFilter(selectTool(name)); }
     }
     locate();
     window.addEventListener('hashchange', locate);

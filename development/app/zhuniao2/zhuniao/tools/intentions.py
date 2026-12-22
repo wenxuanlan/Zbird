@@ -89,7 +89,8 @@ def _read(key: str, history: bool, offset: int, expected_revision: int | None) -
         Param("record", "object",
               "save 新建只需 body；修订填 record.id 和改动字段，expected_revision 放在 record 外。"
               "可选 title、reason、next_thought、"
-              "state(active/paused/closed)、links:[{kind:person/task/memory/source/space,ref:字符串}]、"
+              "state(active/paused/closed)、links:[{kind:person/task/memory/source/space,ref:字符串}]；source 可填工作区文件相对路径或其他出处。"
+              "关联只记录你认为相关的来源，不自动决定完成或停更。"
               "conditions:[{kind,spec}]。time 的 spec.at 用带时区 ISO 时间；person 用 uid 字符串，"
               "context 用 query，event 用 key，absence 用 key 和 at。时间可加 interval_ms 周期。"
               "数组整组替换，原条件保留 condition_id。"),

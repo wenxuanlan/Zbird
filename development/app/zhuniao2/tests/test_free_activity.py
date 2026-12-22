@@ -738,7 +738,7 @@ def test_expired_session_finishes_only_if_this_generation_saw_it(zb_db, monkeypa
     _on()
     start = _at(2026, 1, 2, 22, 0)
     deadline = _at(2026, 1, 2, 22, 10)
-    clock = [deadline - 1_000]
+    clock = [deadline - 15_000]  # 还有普通轮的启动时间。
     _state(started_ms=start, deadline_ms=deadline, state="active", session_key=f"scheduled:{start}")
     fake = _FakeLoop()
     runtime = fa.Runtime(turn_loop=fake, now=lambda: clock[0])

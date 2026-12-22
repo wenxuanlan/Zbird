@@ -14,6 +14,14 @@ _BUILTINS = Path(__file__).with_name("guides")
 NAMES = ("attention", "phone", "library")
 _VERSION = re.compile(r"[0-9a-f]{64}")
 _PAGE = 2400
+_HINTS = (
+    ("视频与片源", ("视频", "片源", "分镜", "字幕", "转写", "电影")),
+    ("脚本与批处理", ("脚本", "批处理", "命令", "程序", "抓取")),
+    ("失败与续接", ("失败", "超时", "中断", "错误", "续接", "没反应")),
+    ("经验与技能", ("经验", "技能", "流程", "工作流")),
+    ("探索与意向", ("意向", "想法", "探索", "关注目标")),
+    ("知识维护", ("知识库", "知识文库", "方法手册", "术语")),
+)
 
 
 @contextmanager
@@ -126,6 +134,25 @@ def history(name) -> list[str]:
 def catalog() -> list[dict]:
     with _workspace() as root:
         return [{k: v for k, v in _read(root, name).items() if k != "text"} for name in NAMES]
+
+
+def contextual_hints(query: str, context) -> str:
+    """按当前句里的少量明确词本地选一个章节入口；不嵌入、不给正文、不发请求。"""
+    from .tools import TOOLS
+    spec = TOOLS.get("read_method")
+    if (not isinstance(query, str) or spec is None or context is None or not context.permits(spec)):
+        return ""
+    text = query.casefold()[:1200]
+    if not text.strip():
+        return ""
+    for section, keywords in _HINTS:
+        if any(word.casefold() in text for word in keywords):
+            try:
+                current = get_guide("library", section, index_only=False)
+            except (OSError, ValueError, RuntimeError, UnicodeError):
+                return ""
+            return f"可按需查阅方法：read_method(name=\"library\", section=\"{current['section']}\")。"
+    return ""
 
 
 def get_guide(name, section="", offset=0, *, version="", index_only=False) -> dict:

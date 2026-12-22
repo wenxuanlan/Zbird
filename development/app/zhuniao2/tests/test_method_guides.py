@@ -332,3 +332,20 @@ def test_library_index_and_each_chapter_are_on_demand(wire):
     chat, = wire.run("chat", reply("done"))
     for data in [chat, work_context.load_shared()["messages"]]:
         assert "按眼下的问题选一章" not in str(data) and "ConvertTo-Json -InputObject" not in str(data)
+
+
+def test_context_suggests_one_local_guide_without_loading_its_body(wire):
+    from zhuniao import execution, memory, work_events
+    context = execution.service_context("fixture", "local:fixture", names={"read_method"})
+    before = sum(e["kind"] == "vector_request" for e in work_events.list_events(limit=200)["events"])
+    with execution.bind(context):
+        hint = memory.build_memory_block("想看视频字幕和分镜怎么接续", where_key="local:fixture")
+        generic = memory.build_memory_block("今天下午天气很好", where_key="local:fixture")
+    other = execution.service_context("fixture", "local:fixture", names={"current_time"})
+    with execution.bind(other):
+        denied = memory.build_memory_block("想看视频字幕和分镜怎么接续", where_key="local:fixture")
+    assert 'read_method(name="library", section="视频与片源")' in hint
+    assert "视频与片源" not in generic and not denied
+    assert "要先校验来源地址" not in hint  # 不把正文灌进普通上下文
+    after = sum(e["kind"] == "vector_request" for e in work_events.list_events(limit=200)["events"])
+    assert before == after  # 只用同一条输入做本地匹配，没有单独的 embedding 请求

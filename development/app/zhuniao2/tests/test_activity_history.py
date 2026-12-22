@@ -29,8 +29,78 @@ def begin(rt, now):
     return state, rt._context(state, None, execution.ContinuousBudget(seconds=None))
 
 
+def test_waiting_after_goal_wraps_without_restarting(choice_host, clock, monkeypatch):
+    rt, main = choice_host
+    seen = []
+
+    def model(messages, **kwargs):
+        seen.append((str(messages), kwargs.get('tools')))
+        return reply('合成的收尾')
+
+    monkeypatch.setattr(brain, 'chat', model)
+
+    async def scenario():
+        main.start(rt._gate)
+        try:
+            state, _ = begin(rt, clock[0])
+            fa.set_goal('合成目标')
+            fa.set_goal('')
+            await rt._tick()
+            assert not seen
+            clock[0] = state['deadline_ms']
+            await rt._tick()
+            await rt._tick()
+            assert activity.load()['state'] == 'ended'
+            assert len(seen) == 1 and '自由活动收尾' in seen[0][0] and not seen[0][1]
+            assert [text for _, text in rt._loop.sent] == ['合成的收尾']
+            assert autonomy_state.load()['phase'] == 'waiting'
+        finally:
+            assert (await main.stop(2))['clean']
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('first', [True, False])
+def test_no_new_request_in_final_seconds(choice_host, clock, monkeypatch, first):
+    rt, main = choice_host
+    seen = []
+
+    def model(messages, **kwargs):
+        seen.append(str(messages))
+        clock[0] = activity.load()['deadline_ms'] - 4879
+        return reply(calls=[('current_time', {})]) if len(seen) == 1 else reply('多余')
+
+    monkeypatch.setattr(brain, 'chat', model)
+
+    async def scenario():
+        main.start(rt._gate)
+        try:
+            state, _ = begin(rt, clock[0])
+            clock[0] = state['deadline_ms'] - (4879 if first else 25000)
+            await rt._tick()
+            await rt._tick()
+            assert len(seen) == (0 if first else 1)
+            assert rt._review.calls['current_time'] == (0 if first else 1)
+            assert not activity.load()['failures'] and not activity.load()['ended_ms']
+        finally:
+            assert (await main.stop(2))['clean']
+
+    asyncio.run(scenario())
+
+
 def idea(body, **fields):
     return intentions.save(dict(body=body, **fields), expected_revision=0, source='fixture')
+
+
+def test_explicit_activity_goal_gets_one_local_guide_hint(clock):
+    rt = fa.Runtime(turn_loop=_FakeLoop(), now=lambda: clock[0])
+    state, context = begin(rt, clock[0])
+    fa.set_goal("继续核对视频字幕和分镜")
+    prompt = rt._prompt(activity.load(), context=context)
+    assert prompt.count('read_method(name="library", section="视频与片源")') == 1
+    assert "要先校验来源地址" not in prompt
+    denied = context.narrow({"current_time"})
+    assert 'read_method(name="library"' not in rt._prompt(activity.load(), context=denied)
 
 
 @pytest.fixture

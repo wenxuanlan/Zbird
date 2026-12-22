@@ -46,6 +46,42 @@ STORYBOARD_BYTES = 1_500_000
 STORYBOARD_BATCH_BYTES = 48 * 1024 * 1024
 _LOCK = threading.Lock()  # ponytail: serial video IO; per-video locks if concurrency matters.
 _TOOL_SPEC = ContextVar('video_tool_spec', default=None)
+_TRACE = ContextVar('video_progress', default=None)
+
+
+def trace_call(name, call_id, handler, args):
+    """沿用工具审计编号。不另开线程：只有真实执行走到检查点才会报告仍在处理。"""
+    token = _TRACE.set(dict(tool=name, call_id=call_id, start=time.monotonic(),
+                            stage='', last=None, done=0, total=0))
+    ok = False
+    try:
+        _progress('cache')
+        result = handler(**args)
+        ok = isinstance(result, dict) and result.get('ok') is True
+        return result
+    finally:
+        try:
+            _progress(status='completed' if ok else 'failed')
+        finally:
+            _TRACE.reset(token)
+
+
+def _progress(stage=None, done=0, total=0, *, status='running'):
+    trace = _TRACE.get()
+    if trace is None:
+        return
+    now = time.monotonic()
+    changed = stage and stage != trace['stage']
+    if stage:
+        trace.update(stage=stage, done=done, total=total)
+    if not changed and status == 'running' and trace['last'] is not None and now - trace['last'] < 15:
+        return
+    trace['last'] = now
+    from . import work_events
+    work_events.emit('progress', tool=trace['tool'], call_id=trace['call_id'],
+                     ms=int((now - trace['start']) * 1000), status=status,
+                     details=dict(phase='video_sampling', stage=trace['stage'],
+                                  done=trace['done'], total=trace['total']))
 
 
 class VideoError(ValueError):
@@ -55,6 +91,7 @@ class VideoError(ValueError):
 
 
 def _check():
+    _progress()
     context = execution.current()
     if context is None:
         raise VideoError('video_context_required')
@@ -269,6 +306,7 @@ def _segments(items):
 
 
 def _prepare(bvid, page, folder, actor, where):
+    _progress('metadata')
     _exe('ffmpeg')
     _exe('ffprobe')
     view = _api('web-interface/view', {'bvid': bvid}, folder)
@@ -295,6 +333,7 @@ def _prepare(bvid, page, folder, actor, where):
     if len(links) != 1:
         raise VideoError('video_stream_format_unsupported')
     url = links[0].get('url', '')
+    _progress('download')
     staged = _fetch(url, folder, MEDIA_LIMIT)
     try:
         # Do not give a downloaded playlist to ffmpeg; only self-contained MP4/FLV.
@@ -305,6 +344,7 @@ def _prepare(bvid, page, folder, actor, where):
             file_url.discard(staged)
         else:
             staged.parent.rmdir()
+    _progress('probe')
     duration, audio, fps = _probe(folder / 'media.bin', folder)
     manifest = dict(actor=actor, where_key=where, created=time.time(), source=f'https://www.bilibili.com/video/{bvid}?p={page}',
                     bvid=bvid, cid=cid, title=str(view.get('title', ''))[:200], duration_s=duration,
@@ -587,6 +627,7 @@ def _watch(video_id, start, end, detail, actor, where):
     end = min(end, m['duration_s'])
     key = _batch_key(start, end, detail)
     if key in m['batches'] and m['batches'][key]['payload']['subtitle_status'] != 'asr_failed':
+        _progress('cache_hit')
         cached = m['batches'][key]
         if not detail:
             _repair_shared_frames(folder, m, key, cached['payload'])
@@ -607,7 +648,10 @@ def _watch(video_id, start, end, detail, actor, where):
             items, status = [], 'asr'
             cursor = start
             saved = m.setdefault('asr_chunks', {})
+            chunks = math.ceil((end - start) / 60)
+            completed = 0
             while cursor < end:
+                _progress('asr', completed, chunks)
                 stop = min(end, cursor + 60)
                 chunk_key = f'{cursor}:{stop}'
                 if chunk_key not in saved:
@@ -632,6 +676,7 @@ def _watch(video_id, start, end, detail, actor, where):
                     _save(folder, m)  # Complete chunks survive cancellation and resume.
                 items.extend(saved[chunk_key])
                 cursor = stop
+                completed += 1
     selected = [s for s in items if s['end'] > start and s['start'] < end]
     kept, size = [], 0
     for s in selected:
@@ -649,12 +694,14 @@ def _watch(video_id, start, end, detail, actor, where):
     _quota(_root(), VIDEO_BATCH_BYTES, protect=folder)
     try:
         total_frame_bytes = 0
+        _progress('scenes')
         targets = _scene_times(folder, m, start, end, detail, warnings)
         samples = list(_coarse_frames(folder, covered, start, end))
         hashes = m.setdefault('shared_frame_hashes', {}) if samples else {}
         cuts = {cut['time_s'] for scan in m.get('scene_indexes', []) if scan.get('version') == SCENE_INDEX_VERSION
                 for cut in scan['cuts']} if samples else set()
         for index, stamp in enumerate(targets):
+            _progress('frames', index, len(targets))
             _check()
             previous = frames[-1]['time_s'] if frames else -1
             upper = targets[index + 1] if index + 1 < len(targets) else end
@@ -669,6 +716,7 @@ def _watch(video_id, start, end, detail, actor, where):
             if total_frame_bytes > VIDEO_BATCH_BYTES:
                 raise VideoError('video_preview_budget_exceeded')
             frames.append({'time_s': stamp, 'path': str(target)})
+        _progress('save', len(frames), len(targets))
         payload = dict(observation='video_frames', video_id=video_id, duration_s=m['duration_s'], start_s=start, end_s=end,
                        frames=frames, segments=kept, detail=detail, subtitle_status=status, next_start=end if end < m['duration_s'] else None)
         text = (f"视频：{m['title']}\n来源：{m['source']}\n区间 {start:.2f}-{end:.2f}/{m['duration_s']:.2f}秒；"
@@ -742,6 +790,7 @@ def _open_material(actor, where, *, attachment_id='', path=''):
         generation = None
         digest = hashlib.sha256()
         if attachment is not None:
+            _progress('download')
             downloaded = file_url.download_resource(attachment.url, staged / 'http', _check,
                 max_bytes=MEDIA_LIMIT, deadline=90, allowed_host=video_attachments.allowed_host)
             try:
@@ -756,6 +805,7 @@ def _open_material(actor, where, *, attachment_id='', path=''):
             key = attachment_id
         else:
             from .tools import workspace
+            _progress('copy')
             policy = _local_permission()
             generation = policy.generation
             try:
@@ -789,6 +839,7 @@ def _open_material(actor, where, *, attachment_id='', path=''):
         folder = root / ident
         m = _cached(ident, actor, where)
         if m is None:
+            _progress('probe')
             duration, audio, fps = _probe(media, staged)
             m = dict(actor=actor, where_key=where, created=time.time(), source=source,
                      title=title, source_kind=kind, file_generation=generation,

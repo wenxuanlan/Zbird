@@ -37,6 +37,7 @@ _BUDGET_MS = 400
 
 # 统一工作队列：一件活最长连跑 15 分钟就回来重看授权/停止，真正上限是授权剩余时长。
 _WORK_BUDGET_S = 900.0
+_MIN_NEW_TURN_S = 10.0  # 只决定是否开下一次普通请求，不扣减已发请求和收尾的预算。
 _ACTIVITY_OWNER = "free-activity"   # work_context 里自由活动会话的 owner
 _WORK_RULES = """规矩（必须守）：
 1. 只做目标里的事，不扩大范围；不购买、不付款、不下单、不充值；不要新授权，不碰目标外的账号和数据。
@@ -561,6 +562,13 @@ class Runtime:
         if due and not self._intention_turn and await self._intention_tick(now):
             return free_activity.TICK_ACTIVE_S
         if autonomy["phase"] == "waiting":
+            # 主动结束的是目标，不是本段的收尾。先结算旧段，再由下一拍判断新窗口。
+            if type(deadline) is int and now >= deadline and not state.get("ended_ms"):
+                if enabled and key and key in self._seen:
+                    await self._finish(state, "deadline")
+                else:
+                    self._mark_missed(state, now)
+                return free_activity.TICK_IDLE_S
             window = free_activity.active_window(state, now=now) if enabled else None
             window_key = str(window["start_ms"]) if window else ""
             advanced = []
@@ -578,8 +586,6 @@ class Runtime:
             if advanced:
                 self._begin(state, now, window, free_activity.session_key(state, now=now))
                 return free_activity.TICK_ACTIVE_S
-            if type(deadline) is int and now >= deadline and not state.get("ended_ms"):
-                self._mark_missed(state, now)
             return free_activity.TICK_IDLE_S
         if not enabled:
             self._set_state(state, "idle")
@@ -617,8 +623,8 @@ class Runtime:
                 if type(rest) is int and now < rest:
                     self._set_state(state, "resting")  # 清理时并发加了新的休息：接着等
                     return 1.0
-            if autonomy["phase"] == "waiting":
-                return free_activity.TICK_IDLE_S
+            if self._activity_left_s(state) <= _MIN_NEW_TURN_S:
+                return min(1.0, self._activity_left_s(state))
             await self._step(state)
             return free_activity.TICK_ACTIVE_S
 
@@ -963,7 +969,10 @@ class Runtime:
 
         def checkpoint(stage):
             if stage != "activity_boundary":
-                return check(stage)
+                check(stage)
+                if stage in ("model", "activity_submit") and self._activity_left_s(self._activity_state()) <= _MIN_NEW_TURN_S:
+                    raise brain.ThinkStopped("自由活动即将截止，等待收尾")
+                return True
             # 只在完整工具组之后交回调度。视频等待仍不占用这段时间。
             if self._monotonic() >= yield_at + context.budget.suspended_seconds:
                 raise brain.ThinkStopped("自由活动分段交接")
@@ -1482,7 +1491,7 @@ class Runtime:
         """收尾：到点不硬杀真实线程，只撤权限/预算；线程还活着就如实返回 clean=False。"""
 
         autonomy = autonomy_state.load()
-        if autonomy["still"] or autonomy["phase"] in ("waiting", "unknown"):
+        if autonomy["still"] or autonomy["phase"] == "unknown":
             return "", True
         cfg = get_config()
         timeout = max(1.0, float(cfg.get("free_activity_wrap_timeout_s") or 120))
@@ -1549,7 +1558,8 @@ class Runtime:
 
     async def _notify(self, state: dict[str, Any], line: str) -> None:
         line = (line or "").strip()
-        if autonomy_state.load()["still"]:
+        autonomy = autonomy_state.load()
+        if autonomy["still"] or autonomy["phase"] == "unknown" or self._closing or self._stop_signal:
             return
         if not line or state.get("notify"):
             return  # 一次；已经 claimed/发过就不再发，unknown 也不重试
@@ -1642,10 +1652,14 @@ class Runtime:
                 actor, where = f"free-activity:{session}", session
             if session and (context.actor, context.where_key) == (actor, where):
                 from . import skills
+                from . import method_guides
 
                 matches = skills.suggestions(goal, context=context, where_key=where)
                 if matches:
                     brief += "\n" + matches
+                guide = method_guides.contextual_hints(goal, context)
+                if guide:
+                    brief += "\n" + guide
         return brief
 
     def _system_text(self, state: dict[str, Any], context: execution.ExecutionContext | None = None) -> str:
@@ -1724,7 +1738,7 @@ class Runtime:
         autonomy = autonomy_state.load()
         if autonomy["still"]:
             raise brain.ThinkStopped("自主主循环已静止")
-        if autonomy["phase"] in ("waiting", "unknown"):
+        if autonomy["phase"] == "unknown" or (autonomy["phase"] == "waiting" and wrap_deadline is None):
             raise brain.ThinkStopped("自主目标已结束或结果待核对")
         if self._closing:
             raise brain.ThinkStopped("自由活动运行时在关闭")

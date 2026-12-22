@@ -682,12 +682,14 @@ def search_files(query: str, path: str = ".", limit: int = 100) -> dict[str, Any
             except UnicodeDecodeError:
                 skipped["not_text"] += 1
                 continue
+            digest = _sha_bytes(data)
             found_here = False
             for number, line in enumerate(body.splitlines(), 1):
                 if query not in line:
                     continue
                 found_here = True
-                hits.append({"path": _rel(root, full), "line": number, "text": line[:MAX_LINE]})
+                hits.append({"path": _rel(root, full), "line": number, "text": line[:MAX_LINE],
+                             "sha256": digest})
                 if len(hits) >= cap:
                     truncated = True
                     break
@@ -764,6 +766,24 @@ def read_file(path: str, offset: int = 1, limit: int = 100) -> dict[str, Any]:
                    "next_offset": next_offset, "truncated": cut, "total_lines": total,
                    "lines": out}
         return _ok(head + ("\n" + "\n".join(out) if out else ""), payload)
+
+
+def matches_version(path: str, digest: str, context: Any) -> bool:
+    """只有原工作区授权仍有效、根未切换且字节版本一致时，才再次展示暂存材料。"""
+    from . import TOOLS
+    if (not isinstance(digest, str) or not context or context.grants.get("read_file") is not TOOLS.get("read_file")
+            or not context.permits(TOOLS["read_file"])):
+        return False
+    try:
+        with work_grants.operation(context.file_policy):
+            with _LOCK:
+                _root, target, parts = _target(path)
+                if not parts:
+                    return False
+                data, _body = _read_text(target)
+                return _sha_bytes(data) == digest
+    except (OSError, PermissionError, _Bad):
+        return False
 
 
 # ---------------------------------------------------------------- 写

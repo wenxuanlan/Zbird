@@ -35,7 +35,8 @@ def append(kind: str, *, context: Any, tool: str = "", status: str = "", text: s
     if kind not in KINDS:
         raise ValueError(f"不认识的事件类型：{kind}")
     now = now_ms()
-    tx = _meter_tx if kind in ("vector_request", "observation_script") else db.tx
+    fast = kind == "progress" and (details or {}).get("phase") in ("video_sampling", "activity_review", "file_material")
+    tx = _meter_tx if fast or kind in ("vector_request", "observation_script") else db.tx
     with tx() as conn:
         cur = conn.execute(
             "INSERT INTO work_events(ts_ms, run_id, parent_id, kind, tool, status, text, ms, call_id, details) "

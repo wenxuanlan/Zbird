@@ -76,6 +76,42 @@ def _actor(actor=ACTOR, where=WHERE):
     return context(actor, where, {n: TOOLS[n] for n in names})
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_video_sampling_progress_is_linked_and_has_no_material(zb_db, monkeypatch, fail):
+    import time
+    from zhuniao import work_events
+    root = zb_db / "workspace"
+    config.set_config(config.get_config().with_overrides(workspace_dir=str(root)))
+    def prepare(bvid, page, folder, actor, where):
+        manifest = dict(actor=actor, where_key=where, created=time.time(), source='hidden-url',
+                        title='hidden-title', duration_s=80, audio=True, fps=25,
+                        subtitle_status='missing', subtitles=[], batches={})
+        video_watch._save(folder, manifest)
+        return manifest
+
+    def asr(folder, start, end):
+        if fail:
+            raise video_watch.VideoError('hidden-error')
+        return [dict(start=start, end=end, text='hidden-caption')], 'asr'
+
+    monkeypatch.setattr(video_watch, '_prepare', prepare)
+    monkeypatch.setattr(video_watch, '_asr', asr)
+    monkeypatch.setattr(video_watch, '_scene_times', lambda *args: [0, 40])
+    monkeypatch.setattr(video_watch, '_extract_frame', lambda _, path, *a: path.write_bytes(b'fake'))
+    res = call_spec(TOOLS['open_video'], {'url': 'BV1111111111'}, context=_actor())
+    assert res['ok'] is not fail
+    events = [e for e in work_events.list_events()['events'] if e['tool'] == 'open_video']
+    stages = [e for e in events if e['kind'] == 'progress']
+    assert stages and len({e['call_id'] for e in events}) == 1 and stages[0]['call_id']
+    assert stages[-1]['status'] == ('failed' if fail else 'completed')
+    assert {'cache', 'asr'} <= {e['details']['stage'] for e in stages}
+    if not fail:
+        assert {'scenes', 'frames'} <= {e['details']['stage'] for e in stages}
+        assert stages[-1]['details']['done'] == 2
+    assert all(e['ms'] >= 0 and not e['text'] for e in stages)
+    assert 'hidden-' not in str(stages) and 'BV1111111111' not in str(stages)
+
+
 def _tool(name, **args):
     response = reply(calls=[(uuid4().hex, name)])
     response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = json.dumps(args)

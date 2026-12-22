@@ -408,7 +408,11 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
         ok, err, reason = True, "", ""
         try:
             with execution.bind(context):
-                raw = spec.handler(**call_args)
+                if name in {"open_video", "watch_video_segment"}:
+                    from .. import video_watch
+                    raw = video_watch.trace_call(name, call_id, spec.handler, call_args)
+                else:
+                    raw = spec.handler(**call_args)
         except Exception as exc:  # noqa: BLE001 - 工具内部错误要变成模型能读的文字
             ok = False
             err = f"tool.execute 失败（{type(exc).__name__}）"

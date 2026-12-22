@@ -20,7 +20,7 @@ const plugin = {
   ],
 };
 const groups = {
-  通用: [builtin('current_time')], 文件: [builtin('spaces')], 任务: [builtin('start_task')],
+  通用: [builtin('current_time')], 文件: [builtin('spaces'), builtin('read_file')], 任务: [builtin('start_task')],
   记忆: ['intentions', 'observations', 'skills', 'read_method', 'recall_memory'].map(builtin),
   学习: [builtin('learn_experience')], 花园: [plugin],
 };
@@ -113,7 +113,7 @@ async function click(title) {
   await settle();
   assert.deepEqual(gets, ['/tools'], '浏览只取一次清单，不请求拟人化参数或试答');
   assert(!nodes(tree).some(n => n.props['aria-label'] === '工具参数 JSON'));
-  assert.equal(nodes(tree).filter(n => n.props['aria-expanded'] !== undefined).length, 10);
+  assert.equal(nodes(tree).filter(n => n.props['aria-expanded'] !== undefined).length, 11);
   assert(!text(tree).includes('末尾说明'));
   for (const term of ['GARDEN_WEATHER', 'garden-box', '末尾说明', 'months', '地理分区', 'plateau']) {
     await edit('搜索工具', term);
@@ -175,8 +175,16 @@ async function click(title) {
     await click(concept);
     assert(text(tree).includes('说明：' + name));
   }
+  const sourcePath = 'field notes/episode-7.md';
+  browser.location.hash = '#tools?name=read_file&path=' + encodeURIComponent(sourcePath);
+  browser.dispatchEvent(new Event('hashchange'));
+  await settle();
+  assert.equal(field('工具名字').value, 'read_file');
+  assert.deepEqual(JSON.parse(field('工具参数 JSON').value), { path: sourcePath });
+  assert.deepEqual(calls.at(-1), ['read_file', { path: sourcePath }], '关联出处跳转只调用已有只读工具');
+  assert.match(text(tree), /收到合成请求/, '读取回执直接呈现在工作台');
   assert.deepEqual(gets, ['/tools']);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   console.log('ToolGuide: 意向、观察、技能、作品入口与任务、经验查阅联动通过，无额外请求');
 
   await click('实际执行');
@@ -184,18 +192,19 @@ async function click(title) {
   for (const raw of ['false', 'null', '0', '1', 'true', '[]', '[{}]', '""', '"test"']) {
     await edit('工具参数 JSON', raw);
     await click('实际调用工具');
-    assert.equal(calls.length, 1, raw + ' 不可当作空参数执行');
+    assert.equal(calls.length, 2, raw + ' 不可当作空参数执行');
     assert.match(text(tree), /JSON 对象/);
     assert.equal(notices.at(-1).tone, 'bad');
   }
   await edit('工具参数 JSON', '{');
   await click('实际调用工具');
   assert.match(text(tree), /合法 JSON/);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   receipt = { ok: false, text: '合成业务冲突', payload: { revision: 3 } };
   await edit('工具参数 JSON', '');
   await click('实际调用工具');
   assert.deepEqual(calls.at(-1), ['current_time', {}], '未填写参数继续按空对象调用');
+  assert.equal(calls.length, 3);
   assert.equal(notices.at(-1).tone, 'bad', 'HTTP 200 但 ok:false 不得提示成功');
   assert.match(text(tree), /失败|未确认/);
   const rawReceipt = nodes(tree).find(n => n.type === 'pre');

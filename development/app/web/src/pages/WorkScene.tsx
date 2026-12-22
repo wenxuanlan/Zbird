@@ -157,6 +157,16 @@ export function linkedIds(ev: Row): number[] {
 /** 仅解释白名单进度字段。 */
 function progressText(ev: Row): string {
   const d = eventDetails(ev);
+  if (d.phase === 'file_material') {
+    return `文件材料 · 合并 ${metric(d.merged_lines)} 行为 ${metric(d.shown_lines)} 行 · 保留搜索位置 ${metric(d.search_hits)} 处 · ${metric(d.files)} 个文件`;
+  }
+  if (d.phase === 'video_sampling') {
+    const stage = label({ cache: '检查缓存', cache_hit: '复用缓存', metadata: '视频信息与字幕', download: '下载视频',
+      copy: '读取本地视频', probe: '探测媒体', asr: '语音转写', scenes: '分析分镜', frames: '抽取画面', save: '保存材料' }, d.stage);
+    const state = label({ running: '处理中', completed: '已返回', failed: '未完成' }, ev.status);
+    const count = typeof d.total === 'number' && d.total > 0 ? ` · ${metric(d.done)}/${metric(d.total)}${d.stage === 'asr' ? ' 段' : ' 帧'}` : '';
+    return `视频取材 · ${stage} · ${state}${count} · 累计 ${elapsed(ev.ms)}`;
+  }
   const phases: Record<string, string> = { video_material: '视频材料', model_callable_submission: '模型调用提交', model_callable_return: '模型调用返回' };
   const states: Record<string, string> = {
     'video_material:generated': '材料已生成',

@@ -723,9 +723,22 @@ def build_memory_block(
     from .person_runtime import highlights
     profiles = highlights(query, where_key, limit=min(3, limit), automatic=True) if query else []
     picked = recall(query, where_key=where_key, limit=limit, mark=False) if query else []
+    from . import execution
+    context = execution.current()
+    guides = ""
+    if context is not None:
+        from . import method_guides
+        guides = method_guides.contextual_hints(query, context)
+    skills_hint = ""
+    if context is not None:
+        try:
+            from . import skills
+            skills_hint = skills.suggestions(query, limit=1, context=context, where_key=where_key)
+        except (OSError, ValueError, RuntimeError):
+            skills_hint = ""
     if not picked and not profiles:
         picked = chat_recent_long(where_key, limit=limit)
-    if not picked and not profiles:
+    if not picked and not profiles and not guides and not skills_hint:
         return ""
 
     lines = [truncate(line, min(max_chars // max(len(profiles), 1), 300)) for line in profiles]
@@ -767,6 +780,11 @@ def build_memory_block(
             if seen is not None:
                 seen.add(s['id'])
 
+    hints = [item for item in (guides, skills_hint) if item]
+    if hints:
+        suffix = "可复用方法：" + "；".join(hints)
+        if used + len(suffix) <= max_chars:
+            lines.append(suffix)
     mark_used(used_ids)
     return "\n".join(lines)
 
