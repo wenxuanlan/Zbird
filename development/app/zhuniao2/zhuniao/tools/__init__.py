@@ -621,7 +621,7 @@ def count() -> int:
 
 
 # ---- 登记各家的工具（导入即登记）----
-from . import activity_memory, basic, browser, desktop, documents, free_activity, host_commands, images, intentions, kb, media, memory_manage, method_guides, moderation, music, net, observations, owner, planner, promises, qq, qq_admin, qq_albums, qq_extras, qq_faces, qq_files, qq_queries, qq_qzone, qq_social, skills, spaces, system, task_tools, video, video_download, work_context, workspace  # noqa: E402,F401
+from . import activity_memory, association_words, basic, browser, desktop, documents, free_activity, host_commands, images, intentions, kb, media, memory_manage, method_guides, moderation, music, net, observations, owner, planner, promises, qq, qq_admin, qq_albums, qq_extras, qq_faces, qq_files, qq_queries, qq_qzone, qq_social, skills, spaces, system, task_tools, video, video_download, work_context, workspace  # noqa: E402,F401
 
 __all__ = [
     "Param",

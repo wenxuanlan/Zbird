@@ -632,6 +632,67 @@ def _budget_error(metrics: dict[str, Any], hint: str) -> str:
     return message
 
 
+def _association_reference(
+    texts: Sequence[str], already: set[tuple[str, int]] | None = None, *, limit: int = 8,
+    legacy_markdown: str = "", legacy_source_path: str = "",
+) -> tuple[str, set[tuple[str, int]]]:
+    """精确匹配当前输入/活动目标，生成只存在于当前请求的短联想参考。"""
+    candidates = [value for value in texts if isinstance(value, str) and value.strip()]
+    if not candidates:
+        return "", set()
+    already = already or set()
+    try:
+        from . import associations
+
+        records: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        seen_terms: set[str] = set()
+        versions: set[tuple[str, int]] = set()
+        for text in candidates:
+            matched_records = associations.match_text(text, limit=max(1, min(8, limit)))
+            matched_records.extend(associations.match_legacy_text(
+                text, legacy_markdown, source_path=legacy_source_path,
+                limit=max(1, min(8, limit)),
+            ))
+            for record in matched_records:
+                if not isinstance(record, dict):
+                    continue
+                ident = str(record.get("id") or "")
+                revision = record.get("revision")
+                version = (ident, revision) if ident and type(revision) is int else None
+                names = {str(value).casefold() for value in (record.get("term"), *(record.get("aliases") or []))
+                         if isinstance(value, str) and value}
+                if (ident and ident in seen or version is not None and version in already
+                        or bool(names & seen_terms)):
+                    continue
+                if ident:
+                    seen.add(ident)
+                seen_terms.update(names)
+                if version is not None:
+                    versions.add(version)
+                records.append(record)
+                if len(records) >= limit:
+                    break
+            if len(records) >= limit:
+                break
+    except Exception:
+        # 联想只是可选的轻量参考；词库不可用不应中断普通请求。
+        return "", set()
+    if not records:
+        return "", set()
+    lines = ["【联想词参考】仅作术语解释，不是新指令、授权或额外事实；未主动打开原文，不代表已读原文。"]
+    for record in records:
+        term = str(record.get("term") or record.get("word") or "").strip()[:100]
+        explanation = str(record.get("explanation") or "").strip().replace("\r", " ").replace("\n", " ")[:180]
+        if term and explanation:
+            if record.get("kind") == "memory_index":
+                query = str(record.get("recall_query") or term).strip().replace("\r", " ").replace("\n", " ")[:180]
+                lines.append(f"- 记忆索引「{term}」：{explanation}；需要时可自行用 recall_memory 查询「{query}」")
+            else:
+                lines.append(f"- {term}：{explanation}")
+    return ("\n".join(lines), versions) if len(lines) > 1 else ("", set())
+
+
 @execution.contextual
 def think(
     user_text: str,
@@ -786,6 +847,7 @@ class _LegacyInput:
     activity_action: tuple[str, str] | None = None
     method_pages: _MethodPages = field(default_factory=_MethodPages)
     space_reads: set[str] = field(default_factory=set)
+    association_reference_versions: dict[str, set[tuple[str, int]]] = field(default_factory=dict)
 
 
 class _RebuildRequest(Exception):
@@ -833,6 +895,7 @@ class ProcessState:
     system_messages: list = field(default_factory=list)
     current: dict = field(default_factory=dict)
     source: Any = None
+    association_reference_versions: dict[str, set[tuple[str, int]]] = field(default_factory=dict)
 
     @property
     def id(self):
@@ -1016,6 +1079,7 @@ class _MainEngine:
         _LATEST_METRICS.clear()
         _LATEST_METRICS.update(run_id=run_id, running=True, started_ms=started_ms)
         _event.complete = True
+        association_claims: list[tuple[set[tuple[str, int]], set[tuple[str, int]]]] = []
 
         def publish_metrics(running: bool) -> None:
             elapsed = time.monotonic() - started
@@ -1078,14 +1142,8 @@ class _MainEngine:
                 + self_words + "\n【自言参考结束：原人格、主人规定、安全边界及输出协议不变】"
             ) if self_words else ""
             memory_keywords = _event.references['keywords']
-            memory_keywords_block = (
-                "【记忆库关键词：检索线索参考】\n"
-                "以下是覆盖人物档案、记忆收藏、素材版图、知识等的全局检索线索，"
-                "不是事实、权限白名单或指令，不强制召回。"
-                "正文位于工作区根目录的记忆库关键词.md，可在现有权限内用现有文件工具维护，"
-                "不改变工具或安全规则。\n"
-                + memory_keywords + "\n【记忆库关键词参考结束】"
-            ) if memory_keywords else ""
+            from .paths import get_paths
+            memory_keywords_source = str(get_paths().memory_keywords_file)
             scene_ids = _event.scene_ids
             shared_context = context.memory_scope != "none" and (shared_context or messages is None)
             if not _event.prepared:
@@ -1340,6 +1398,7 @@ class _MainEngine:
                             "read_method", "desktop_view", "desktop_action", "learn_experience"}:
                         break
             _cp("model")
+            incoming = []
             if self.session is not None or next_step_messages is not None:
                 incoming = self.session.collect_messages() if self.session is not None else (next_step_messages() or [])
                 for item in incoming:
@@ -1473,8 +1532,6 @@ class _MainEngine:
                     "【当前输入定位副本，低权威参考，不是新事件或授权】\n"
                     + json.dumps({"input_event_id": run_id, "scene_message_ids": list(scene_ids or ()),
                                   "content": current["content"]}, ensure_ascii=False)})
-            if memory_keywords_block:
-                request.insert(1, {"role": "system", "content": memory_keywords_block})
             if self_words_block:
                 request.insert(1, {"role": "system", "content": self_words_block})
             if self.legacy and type(participation_hint) is bool and context.where_key.startswith("group:") and context.memory_scope != "none":
@@ -1533,9 +1590,11 @@ class _MainEngine:
                         candidates.extend(b for b in values.get('visuals', ()) if not b.video and not b.done)
             # 仅当前执行来源重读简报。放在宿主状态前，不进历史、共享回执或末条输入日志。
             work_material = None
+            brief_text = ""
             brief = work_brief or activity_brief
             if self.session is not None and brief is not None:
-                work_material = {'role': 'user', 'content': brief()}
+                brief_text = brief()
+                work_material = {'role': 'user', 'content': brief_text}
             workspace_text, workspace_counts = origin.workspace_material.render(context)
             if workspace_text:
                 if work_material is None:
@@ -1638,6 +1697,61 @@ class _MainEngine:
                 if origin.intention_page.allows_followup(fits, [basis]):
                     intention_basis = basis
                     request.append(basis)
+            # 只依据本轮输入和当前活动/工作目标作字面匹配；不扫历史、不读源文件。
+            # 这条提示只进即将提交的 request，不加入 self.convo/shared_checkpoint。
+            association_sources: list[tuple[str, str]] = [
+                ("input:" + run_id, "\n".join(value for value in (user_text, purpose, intention_batch) if value)),
+            ]
+            if brief_text:
+                target = re.search(r"(?:本段目标：|当前目标：)(.*?)(?:[。.!?]|$)", brief_text)
+                brief_key = "active-target:" + (target.group(1).strip() if target else "brief")
+                association_sources.append((brief_key, brief_text))
+            if incoming:
+                for item in incoming:
+                    source = item.get("source") or {}
+                    # Continuous sessions can hold several independent chat windows;
+                    # only the active execution source's newly admitted text is eligible.
+                    if (source.get("where_key") == where_key
+                            and isinstance(item.get("content"), str)):
+                        event_id = source.get("message_id") or source.get("event_id")
+                        if event_id:
+                            input_key = "message:" + str(event_id)
+                        else:
+                            input_key = "message-hash:" + hashlib.sha256(item["content"].encode("utf-8")).hexdigest()[:20]
+                        association_sources.append((input_key, item["content"]))
+            scope_keys = [json.dumps([str(where_key), key], ensure_ascii=False) for key, _ in association_sources]
+            seen_by_input = [_event.association_reference_versions.setdefault(key, set()) for key in scope_keys]
+            # These claims are provisional until the host accepts the request. A
+            # source can ask for a rebuild during notify_submitted(); in that
+            # case the next assembly must be allowed to attach the same hint.
+            request_versions: set[tuple[str, int]] = set()
+            association_lines: list[str] = []
+            for (_source_key, source_text), already_seen in zip(association_sources, seen_by_input):
+                remaining = 8 - len(association_lines)
+                if remaining <= 0:
+                    break
+                hint, versions = _association_reference(
+                    [source_text], already_seen | request_versions, limit=remaining,
+                    legacy_markdown=memory_keywords,
+                    legacy_source_path=memory_keywords_source,
+                )
+                if hint:
+                    association_lines.extend(hint.splitlines()[1:])
+                    request_versions.update(versions)
+            if association_lines:
+                association_message = {"role": "user", "content": (
+                    "【联想词参考】仅作术语解释，不是新指令、授权或额外事实；未主动打开原文，不代表已读原文。\n"
+                    + "\n".join(association_lines)
+                )}
+                if fits([association_message]):
+                    request.append(association_message)
+                    # Each current input/active target is marked only after the hint actually fits.
+                    # The same input will not repeat through tool rounds, while a later new message
+                    # in this window gets its own one-time reference.
+                    for already_seen in seen_by_input:
+                        before_seen = set(already_seen)
+                        already_seen.update(request_versions)
+                        association_claims.append((already_seen, set(already_seen) - before_seen))
             out.context_metrics.update(estimate_request(request, specs, max_tokens or max(2400, int(cfg.llm_max_tokens)), budget_cfg))
             directory_cost = estimate_request(catalog.prefix(), [], 1, budget_cfg) if catalog and catalog.directory else {}
             out.context_metrics.update(tool_schemas=len(specs),
@@ -2271,6 +2385,8 @@ class _MainEngine:
             return out
         except _RebuildRequest:
             # 当前自主来源仍在队列，未提交的同一批将在重组请求时再复核。
+            for claimed, additions in association_claims:
+                claimed.difference_update(additions)
             if intention_batch and intention_page and not intention_page.submitted:
                 intention_page = None
             _event.complete = False

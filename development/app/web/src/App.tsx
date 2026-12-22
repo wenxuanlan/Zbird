@@ -32,6 +32,7 @@ import { Intentions } from './pages/Intentions';
 import Skills from './pages/Skills';
 import Browser from './pages/Browser';
 import Spaces from './pages/Spaces';
+import ContextLinks from './pages/ContextLinks';
 
 const views = {
   overview: Overview, calendar: Calendar, timetable: WeeklyTimetable,
@@ -39,6 +40,7 @@ const views = {
   people: People, owner: Owner, corpus: Corpus, 'temp-memory': TempMemory, 'group-events': GroupEvents, turns: Turns,
   tasks: Tasks, skills: Skills, browser: Browser, tools: Tools, plugins: Plugins, 'group-settings': GroupSettings,
   backup: Backup, power: Power, 'work-scene': WorkScene, logs: Logs, 'raw-files': RawFiles,
+  'context-links': ContextLinks,
 };
 
 // 普通页离开时断开副作用，保留 DOM、表单和滚动。三处常驻页不打断写入或停录清理。

@@ -22,6 +22,7 @@ export const NAVIGATION = [
     { key: 'temp-memory', label: '临时记忆', icon: 'clock' },
     { key: 'group-events', label: '群事件', icon: 'flag' },
     { key: 'turns', label: '对话流', icon: 'messages' },
+    { key: 'context-links', label: '上下文联想', icon: 'search' },
   ] },
   { title: '工作', pages: [
     { key: 'tasks', label: '任务现场', icon: 'check' },

@@ -317,7 +317,7 @@ def test_management_tool_rejects_non_object_arguments_before_dispatch(zb_db, mon
 def test_library_index_and_each_chapter_are_on_demand(wire):
     from zhuniao import method_guides
     row = method_guides.read_guide("library")
-    assert len(row["sections"]) == 7 and "目录" in row["sections"]
+    assert len(row["sections"]) == 8 and "目录" in row["sections"]
     for section in row["sections"]:
         page = method_guides.get_guide("library", section)
         assert page["next_offset"] is None and len(page["text"]) > 160

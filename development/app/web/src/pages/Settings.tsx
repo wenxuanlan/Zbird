@@ -201,7 +201,7 @@ export default function Settings({ target }: { target?: string } = {}) {
             />
           ) : tab === '记忆库关键词' ? (
             <div className="space-y-3">
-              <p className="text-mute">用于整个人物档案、记忆收藏、素材版图、知识等内容的主题和检索线索，保存在工作区根目录的独立文件中。可自由组织、编辑或清空，不是关键词白名单，也不强制分类；按改动字段保存，只改这里不会改人格四字段、规矩或自言。</p>
+              <p className="text-mute">旧版全局记忆检索线索的兼容编辑区。保存后不会整份注入模型上下文；简短独立词条（可用列表符号）或“词条：说明”行只在当前内容字面命中时临时提示，普通句子不当作词条，是否调用 recall_memory 由竹鸟决定。新线索可用 association_words(kind="memory_index") 逐条维护。原文件不会自动批量改写；按改动字段保存，只改这里不会改人格四字段、规矩或自言。</p>
               {s['记忆库关键词文件'] ? <p className="break-all text-sm text-mute">关键词文件：{String(s['记忆库关键词文件'])}</p> : null}
               <textarea
                 aria-label="记忆库关键词" value={人格.value.记忆库关键词}

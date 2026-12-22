@@ -240,7 +240,7 @@ def test_existing_database_reinit_and_snapshot_restore(zb_root, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(db, "SCHEMA_STATEMENTS",
                       tuple(s for s in db.SCHEMA_STATEMENTS if "intention" not in s))
-        assert db.init_schema() == 3
+        assert db.init_schema() == db.SCHEMA_VERSION
         tid = tasks.create("已存在", who="fixture")["tid"]
         assert not db.table_columns("intentions")
     db.init_schema()
@@ -248,7 +248,7 @@ def test_existing_database_reinit_and_snapshot_restore(zb_root, monkeypatch):
     a = store.save({"body": "备份", "conditions": [{"kind": "person", "spec": {"uid": "42"}}]},
                    expected_revision=0, source="fixture")
     b = store.save({"id": a["id"], "body": "恢复"}, expected_revision=1, source="operator")
-    assert db.init_schema() == 3
+    assert db.init_schema() == db.SCHEMA_VERSION
     restored = zb_root / "restored.db"
     info = memory_backup._snapshot_db(db.db_path(), restored, lambda: None)
     assert info["rows"]["intention_versions"] == 2

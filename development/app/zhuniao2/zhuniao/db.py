@@ -65,6 +65,24 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS shared_context_calls (
         call_id TEXT PRIMARY KEY
     ) WITHOUT ROWID""",
+    # 联想词：触发词/解释/本机来源锚点。正文不存本表，来源只按 id 由主人显式打开。
+    """CREATE TABLE IF NOT EXISTS association_words (
+        id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'glossary',
+        term TEXT NOT NULL,
+        aliases_json TEXT NOT NULL,
+        explanation TEXT NOT NULL,
+        recall_query TEXT NOT NULL DEFAULT '',
+        source_path TEXT NOT NULL DEFAULT '',
+        anchor TEXT NOT NULL DEFAULT '',
+        file_size INTEGER NOT NULL,
+        file_mtime_ns INTEGER NOT NULL,
+        file_dev INTEGER NOT NULL DEFAULT 0,
+        file_ino INTEGER NOT NULL DEFAULT 0,
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+    )""",
     # ---------- 独立候选收图池（保留后才进入 faces） ----------
     """
     CREATE TABLE IF NOT EXISTS face_pool (
@@ -892,12 +910,16 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_weekly_classes_day ON weekly_classes(weekday,start_time,id)",
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # 加字段的迁移（老库补列，新库建表时已经带了）。格式：版本号 → ((表, 列, 列定义), ...)
 COLUMN_MIGRATIONS: dict[int, tuple[tuple[str, str, str], ...]] = {
     2: (("faces", "looked_ms", "INTEGER NOT NULL DEFAULT 0"),),
     3: (("work_events", "details", "TEXT NOT NULL DEFAULT '{}'"),),
+    4: (
+        ("association_words", "kind", "TEXT NOT NULL DEFAULT 'glossary'"),
+        ("association_words", "recall_query", "TEXT NOT NULL DEFAULT ''"),
+    ),
 }
 
 

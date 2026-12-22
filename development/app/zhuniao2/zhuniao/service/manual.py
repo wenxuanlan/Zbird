@@ -75,6 +75,10 @@ BUSINESS_ROUTES = frozenset({
     ('POST', '/api/zb/work-scene/authorization/{grant_id}/revoke'),
     ('POST', '/api/zb/work-scene/runs'),
     ('POST', '/api/zb/work-scene/runs/{run_id}/stop'),
+    # 上下文联想词只读目录和来源：仍需主人手动准入；源码端点不接收任意路径。
+    ('GET', '/api/zb/work-scene/context-associations'),
+    ('GET', '/api/zb/work-scene/context-associations/{association_id}/source'),
+    ('GET', '/api/zb/work-scene/context-associations/{association_id}/source/download'),
     ('POST', '/api/zb/task-scene'),
     ('POST', '/api/zb/task-scene/{tid}/{action}'),
     # 模型方案：保存并应用 / 激活都会改全局 llm_* 配置，关停期拒绝写（GET 纯读不登记）

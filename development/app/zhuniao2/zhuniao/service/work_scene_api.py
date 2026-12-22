@@ -10,9 +10,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi.responses import StreamingResponse
 
 from .. import persona, work_authorization, work_events
 from .manual import ManualRoute
@@ -94,6 +97,137 @@ def context_get() -> dict[str, Any]:
     _master()
     from ..config import get_config
     return {**work_context.load_shared(), "archive_keep_last": get_config().get("context_archive_keep_last")}
+
+
+_ASSOCIATION_TEXT_SUFFIXES = frozenset({
+    ".txt", ".md", ".csv", ".json", ".log", ".xml", ".yaml", ".yml", ".toml", ".ini",
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".css", ".sql", ".sh", ".ps1", ".rst",
+})
+_ASSOCIATION_PREVIEW_MAX = 2 * 1024 * 1024
+
+
+def _association_metadata(record: dict[str, Any]) -> dict[str, Any]:
+    return {key: record.get(key) for key in (
+        "id", "revision", "kind", "term", "aliases", "explanation", "recall_query", "source_path", "anchor",
+        "file_size", "file_mtime_ns", "created_ms", "updated_ms",
+    )}
+
+
+def _association_changed(info: dict[str, Any]) -> None:
+    record = info.get("record") or {}
+    raise HTTPException(status_code=409, detail={
+        "status": info.get("status", "changed"),
+        "message": "来源文件自建立锚点后已变化。请核对当前版本；只有再次明确打开才会显示它。",
+        "association": _association_metadata(record),
+        "saved": {key: record.get(key) for key in ("file_size", "file_mtime_ns")},
+        "current": info.get("current"),
+    })
+
+
+def _association_open_current(record_id: str, *, accept_changed: bool):
+    """Open by stored id only; associations recheck local-file identity before streaming."""
+    from .. import associations
+
+    try:
+        info = associations.source_snapshot(record_id)
+    except associations.NotFound as exc:
+        raise HTTPException(status_code=404, detail="没有这条联想词。") from exc
+    record = info.get("record") or {}
+    if info.get("status") == "unavailable" or not info.get("path"):
+        raise HTTPException(status_code=409, detail={
+            "status": "unavailable", "message": info.get("detail") or "来源现在不可用。",
+            "association": _association_metadata(record),
+        })
+    changed = info.get("status") == "changed"
+    if changed and not accept_changed:
+        _association_changed(info)
+    try:
+        opened, stream = associations.open_source(record_id, accept_changed=accept_changed)
+        return opened, stream, changed, dict(info.get("current") or {})
+    except associations.SourceChanged as exc:
+        raise HTTPException(status_code=409, detail={
+            "status": "changed", "message": str(exc),
+            "association": _association_metadata(record), "current": info.get("current"),
+        }) from exc
+
+
+@router.get("/context-associations")
+def context_associations_get() -> dict[str, Any]:
+    """主人只读查看模型维护的联想词目录。"""
+    from .. import associations
+
+    _master()
+    try:
+        records = associations.list_records(limit=500)
+        # Compatibility view: legacy Markdown remains editable in Settings but
+        # its entries are now indexed as cards rather than injected wholesale.
+        from .. import persona
+        from ..paths import get_paths
+        records.extend(associations._legacy_keyword_rows(
+            persona.memory_keywords_text(), source_path=str(get_paths().memory_keywords_file)))
+        occupied = {str(term).casefold() for row in records[:500]
+                    for term in (row.get("term"), *(row.get("aliases") or [])) if isinstance(term, str)}
+        records = records[:500] + [row for row in records[500:]
+                                   if str(row.get("term") or "").casefold() not in occupied]
+    except associations.AssociationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "records": [_association_metadata(record) for record in records]}
+
+
+@router.get("/context-associations/{association_id}/source")
+def context_association_source(association_id: str, accept_changed: bool = Query(False)) -> dict[str, Any]:
+    """用户点开词条后，按稳定 id 预览小型纯文本；不接受任意路径。"""
+    _master()
+    record, stream, changed, current = _association_open_current(association_id, accept_changed=accept_changed)
+    try:
+        suffix = Path(str(record.get("source_path") or "")).suffix.lower()
+        base = {
+            "ok": True, "association": _association_metadata(record),
+            "changed": changed, "current_version": current, "download": True,
+        }
+        size = int(current.get("file_size") or 0)
+        if suffix not in _ASSOCIATION_TEXT_SUFFIXES or size > _ASSOCIATION_PREVIEW_MAX:
+            return {**base, "kind": "download", "message": "该来源不适合在页面内预览；可明确下载为附件。"}
+        data = stream.read(_ASSOCIATION_PREVIEW_MAX + 1)
+        if len(data) > _ASSOCIATION_PREVIEW_MAX or len(data) != size:
+            raise HTTPException(status_code=409, detail="来源文件读取期间发生变化或超出预览上限。")
+        try:
+            text = data.decode("utf-8-sig", errors="strict")
+        except UnicodeDecodeError:
+            return {**base, "kind": "download", "message": "来源不是 UTF-8 纯文本；可明确下载为附件。"}
+        return {**base, "kind": "text", "text": text}
+    finally:
+        stream.close()
+
+
+@router.get("/context-associations/{association_id}/source/download")
+def context_association_source_download(
+    association_id: str, accept_changed: bool = Query(False),
+) -> StreamingResponse:
+    """只按已保存的词条 id 下载来源；永不 inline 渲染本机 HTML/SVG 等文件。"""
+    _master()
+    record, stream, changed, current = _association_open_current(association_id, accept_changed=accept_changed)
+    filename = Path(str(record.get("source_path") or "source")).name or "source"
+    headers = {
+        "Content-Disposition": "attachment; filename=source; filename*=UTF-8''" + quote(filename, safe=""),
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "Cache-Control": "no-store",
+        "X-ZB-Source-Changed": "true" if changed else "false",
+        "X-ZB-Source-Size": str(current.get("file_size", "unknown")),
+    }
+
+    def chunks():
+        try:
+            while True:
+                block = stream.read(64 * 1024)
+                if not block:
+                    break
+                yield block
+        finally:
+            stream.close()
+
+    return StreamingResponse(chunks(), media_type="application/octet-stream", headers=headers)
 
 
 @router.post("/context/archive-preference")
