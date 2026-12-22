@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import os
 import json
-import hashlib
-import io
 import re
 import stat
-import threading
 import uuid
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -21,11 +18,8 @@ MAX_ALIASES = 20
 MAX_EXPLANATION = 1600
 MAX_LIST = 500
 MAX_MATCHES = 8
-MAX_LEGACY_LINES = 5000
 KINDS = ("glossary", "memory_index", "source_link")
 _REPARSE_POINT = 0x400
-_LEGACY_ROWS_CACHE: dict[tuple[str, str], tuple[dict[str, Any], ...]] = {}
-_LEGACY_ROWS_LOCK = threading.Lock()
 
 
 class AssociationError(ValueError):
@@ -310,99 +304,9 @@ def match_text(text: Any, limit: int = MAX_MATCHES) -> list[dict[str, Any]]:
     ]
 
 
-def _parse_legacy_keyword_rows(markdown: str, source_path: str) -> tuple[dict[str, Any], ...]:
-    """Read the old Markdown keyword index as transient memory-index cards.
-
-    This is deliberately conservative: only short bullet/colon entries become
-    cards. The original file remains untouched and no body is
-    exposed to the model.
-    """
-    rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for _index, raw in enumerate(io.StringIO(markdown)):
-        if _index >= MAX_LEGACY_LINES:
-            break
-        line = raw.strip()
-        if not line or line.startswith(("```", ">", "|---", "---")):
-            continue
-        # Headings provide old grouping, not a searchable word. Short, explicit
-        # standalone lines remain valid legacy keywords; sentence prose is not.
-        line = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", line)
-        if line.startswith("#"):
-            continue
-        if not line:
-            continue
-        parts = re.split(r"\s*[：:]\s*", line, maxsplit=1)
-        if len(parts) == 2:
-            term, explanation = parts[0].strip(), parts[1].strip()
-        elif len(line) <= MAX_TERM and not any(mark in line for mark in ("。", "！", "？", "! ", "? ", "；", "; ")):
-            term, explanation = line, "旧版记忆索引"
-        else:
-            continue
-        term = term.strip("` []（）(){} ")
-        explanation = re.sub(r"\s+", " ", explanation).strip()[:MAX_EXPLANATION]
-        if not 2 <= len(term) <= MAX_TERM or term.casefold() in seen:
-            continue
-        seen.add(term.casefold())
-        ident = "legacy:" + hashlib.sha1((term + "\n" + explanation).encode("utf-8")).hexdigest()[:20]
-        rows.append({
-            "id": ident, "revision": 0, "kind": "memory_index", "term": term,
-            "aliases": [], "explanation": explanation, "recall_query": term,
-            "source_path": source_path, "anchor": "旧版记忆库关键词",
-        })
-        if len(rows) >= MAX_LIST:
-            break
-    return tuple(rows)
-
-
-def _legacy_keyword_rows(markdown: Any, *, source_path: str = "") -> list[dict[str, Any]]:
-    if not isinstance(markdown, str) or not markdown.strip():
-        return []
-    key = (hashlib.sha256(markdown.encode("utf-8")).hexdigest(), source_path)
-    with _LEGACY_ROWS_LOCK:
-        rows = _LEGACY_ROWS_CACHE.get(key)
-    if rows is None:
-        rows = _parse_legacy_keyword_rows(markdown, source_path)
-        with _LEGACY_ROWS_LOCK:
-            _LEGACY_ROWS_CACHE[key] = rows
-            while len(_LEGACY_ROWS_CACHE) > 4:
-                _LEGACY_ROWS_CACHE.pop(next(iter(_LEGACY_ROWS_CACHE)))
-    return list(rows)
-
-
-def match_legacy_text(text: Any, markdown: Any, *, source_path: str = "", limit: int = MAX_MATCHES) -> list[dict[str, Any]]:
-    """Match the legacy keyword file without loading it into every prompt."""
-    if type(text) is not str or not text or type(limit) is not int or not 1 <= limit <= MAX_MATCHES:
-        return []
-    candidates: list[tuple[int, int, dict[str, Any], str]] = []
-    for record in _legacy_keyword_rows(markdown, source_path=source_path):
-        found = list(_pattern(record["term"]).finditer(text))
-        if found:
-            match = min(found, key=lambda item: (item.start(), -len(item.group(0))))
-            candidates.append((match.start(), -len(match.group(0)), record, match.group(0)))
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]["id"]))
-    return [dict(record, matched=matched) for _, _, record, matched in candidates[:limit]]
-
-
 def source_snapshot(record_id: Any) -> dict[str, Any]:
     """Check a stored source anchor without reading the source file's contents."""
     record = get_record(record_id)
-    if record is None and isinstance(record_id, str) and record_id.startswith("legacy:"):
-        # Legacy memory-index cards are computed from the user's existing file.
-        # The locator is the configured workspace file, never an API parameter.
-        from . import persona
-        from .paths import get_paths
-
-        path = get_paths().memory_keywords_file
-        record = next((row for row in _legacy_keyword_rows(
-            persona.memory_keywords_text(), source_path=str(path)) if row["id"] == record_id), None)
-        if record is not None:
-            try:
-                safe_path, st = _safe_local_file(str(path))
-            except AssociationError as exc:
-                return {"record": record, "path": None, "status": "unavailable", "detail": str(exc)}
-            record = {**record, **_snapshot(st)}
-            return {"record": record, "path": safe_path, "status": "current", "current": _snapshot(st)}
     if record is None:
         raise NotFound("没有这条联想词。")
     if not str(record.get("source_path") or "").strip():

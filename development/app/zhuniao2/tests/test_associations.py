@@ -46,7 +46,7 @@ def test_duplicate_term_is_rejected(zb_db, tmp_path):
         save(path, term="另一个词", aliases=["MODPACK"])
 
 
-def test_memory_index_without_file_and_legacy_keyword_cards(zb_db):
+def test_memory_index_matches_only_formal_database_records(zb_db):
     index = associations.save_record(
         kind="memory_index", term="小明", aliases=["明哥"],
         explanation="和小明有关的人物、共同经历和近期互动。", recall_query="小明 明哥 人物经历",
@@ -55,18 +55,12 @@ def test_memory_index_without_file_and_legacy_keyword_cards(zb_db):
     assert index["recall_query"] == "小明 明哥 人物经历"
     assert [row["id"] for row in associations.match_text("最近提到明哥", 8)] == [index["id"]]
 
-    old = """# 人物
-- 小明：同学，常一起讨论游戏
-人物与素材
-旧的说明文字应该忽略，因为它是完整句子。
-## 项目
-整合包：关注整合包更新与兼容情况
-"""
-    matches = associations.match_legacy_text("小明最近聊到整合包", old)
-    assert [row["term"] for row in matches] == ["小明", "整合包"]
-    assert associations.match_legacy_text("找到人物与素材", old)[0]["term"] == "人物与素材"
-    assert all(row["kind"] == "memory_index" and row["revision"] == 0 for row in matches)
-    assert associations.match_legacy_text("最近提到小林", old) == []
+    # The retired Markdown file has no parser/matcher path. Only explicit DB rows
+    # participate, and no legacy synthetic IDs/revisions are manufactured.
+    assert [row["id"] for row in associations.match_text("小明最近聊到明哥")] == [index["id"]]
+    assert associations.match_text("旧文件里的某个人物") == []
+    assert all(row["id"] != "legacy:memory-keywords" and row["revision"] > 0
+               for row in associations.match_text("最近提到明哥"))
     with pytest.raises(associations.AssociationError, match="source_path"):
         associations.save_record(kind="source_link", term="没来源", explanation="说明")
 

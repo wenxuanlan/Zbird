@@ -634,7 +634,6 @@ def _budget_error(metrics: dict[str, Any], hint: str) -> str:
 
 def _association_reference(
     texts: Sequence[str], already: set[tuple[str, int]] | None = None, *, limit: int = 8,
-    legacy_markdown: str = "", legacy_source_path: str = "",
 ) -> tuple[str, set[tuple[str, int]]]:
     """精确匹配当前输入/活动目标，生成只存在于当前请求的短联想参考。"""
     candidates = [value for value in texts if isinstance(value, str) and value.strip()]
@@ -649,12 +648,7 @@ def _association_reference(
         seen_terms: set[str] = set()
         versions: set[tuple[str, int]] = set()
         for text in candidates:
-            matched_records = associations.match_text(text, limit=max(1, min(8, limit)))
-            matched_records.extend(associations.match_legacy_text(
-                text, legacy_markdown, source_path=legacy_source_path,
-                limit=max(1, min(8, limit)),
-            ))
-            for record in matched_records:
+            for record in associations.match_text(text, limit=max(1, min(8, limit))):
                 if not isinstance(record, dict):
                     continue
                 ident = str(record.get("id") or "")
@@ -1132,7 +1126,6 @@ class _MainEngine:
             if not _event.references:
                 _event.references = {
                     'self_words': persona.self_words_text() if context.memory_scope != 'none' else '',
-                    'keywords': persona.memory_keywords_text() if context.memory_scope != 'none' else '',
                 }
             self_words = _event.references['self_words']
             self_words_block = (
@@ -1141,9 +1134,6 @@ class _MainEngine:
                 "不授予身份、权限或行动授权，也不改变安全边界。JSON及工具协议格式始终优先。\n"
                 + self_words + "\n【自言参考结束：原人格、主人规定、安全边界及输出协议不变】"
             ) if self_words else ""
-            memory_keywords = _event.references['keywords']
-            from .paths import get_paths
-            memory_keywords_source = str(get_paths().memory_keywords_file)
             scene_ids = _event.scene_ids
             shared_context = context.memory_scope != "none" and (shared_context or messages is None)
             if not _event.prepared:
@@ -1732,8 +1722,6 @@ class _MainEngine:
                     break
                 hint, versions = _association_reference(
                     [source_text], already_seen | request_versions, limit=remaining,
-                    legacy_markdown=memory_keywords,
-                    legacy_source_path=memory_keywords_source,
                 )
                 if hint:
                     association_lines.extend(hint.splitlines()[1:])

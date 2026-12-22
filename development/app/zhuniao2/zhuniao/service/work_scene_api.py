@@ -159,16 +159,6 @@ def context_associations_get() -> dict[str, Any]:
     _master()
     try:
         records = associations.list_records(limit=500)
-        # Compatibility view: legacy Markdown remains editable in Settings but
-        # its entries are now indexed as cards rather than injected wholesale.
-        from .. import persona
-        from ..paths import get_paths
-        records.extend(associations._legacy_keyword_rows(
-            persona.memory_keywords_text(), source_path=str(get_paths().memory_keywords_file)))
-        occupied = {str(term).casefold() for row in records[:500]
-                    for term in (row.get("term"), *(row.get("aliases") or [])) if isinstance(term, str)}
-        records = records[:500] + [row for row in records[500:]
-                                   if str(row.get("term") or "").casefold() not in occupied]
     except associations.AssociationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "records": [_association_metadata(record) for record in records]}

@@ -206,7 +206,7 @@ export function downloadFilename(header: string | null): string {
   return safe(value);
 }
 
-export default function ContextLinks() {
+export default function ContextLinks({ mode = 'context' }: { mode?: 'context' | 'index' }) {
   const [messages, setMessages] = useState<ContextMessage[]>([]);
   const [associations, setAssociations] = useState<Association[]>([]);
   const [loading, setLoading] = useState(true);
@@ -224,11 +224,9 @@ export default function ContextLinks() {
     setLoading(true);
     setError('');
     try {
-      const [context, dictionary] = await Promise.all([
-        api.get<Record<string, unknown>>('/work-scene/context'),
-        api.get<unknown>('/work-scene/context-associations'),
-      ]);
-      setMessages(asMessages(context));
+      const dictionary = await api.get<unknown>('/work-scene/context-associations');
+      if (mode === 'index') setMessages([]);
+      else setMessages(asMessages(await api.get<Record<string, unknown>>('/work-scene/context')));
       setAssociations(asAssociations(dictionary));
     } catch (e) {
       setError(errText(e));
@@ -237,7 +235,7 @@ export default function ContextLinks() {
     }
   };
 
-  useEffect(() => { void refresh(); }, []);
+  useEffect(() => { void refresh(); }, [mode]);
   useEffect(() => {
     if (!selected) return;
     const close = (event: KeyboardEvent) => { if (event.key === 'Escape') setSelected(null); };
@@ -288,33 +286,49 @@ export default function ContextLinks() {
   return <section className="context-links-page">
     <header className="context-links-intro">
       <div><p className="eyebrow">竹鸟的词条联想 · 只读抄本</p>
-        <h2>上下文联想</h2>
-        <p>查看持久化的共享对话上下文。临时提示和未写入共享记录的运行时材料不会出现在这里；点击高亮词才查看解释，来源正文仅在再次点击后读取。</p>
+        <h2>{mode === 'index' ? '联想词索引' : '上下文联想'}</h2>
+        <p>{mode === 'index'
+          ? '查看竹鸟维护的术语解释、文件入口和记忆检索索引。记忆索引只提供 recall_memory 线索，不代表已自动读取记忆；点击条目查看解释，来源正文需再主动打开。'
+          : '查看持久化的共享对话上下文。临时提示和未写入共享记录的运行时材料不会出现在这里；点击高亮词才查看解释，来源正文仅在再次点击后读取。'}</p>
       </div>
       <Btn onClick={() => void refresh()} disabled={loading}>刷新</Btn>
     </header>
 
     <div className="context-links-summary" aria-live="polite">
-      <Tag>{messages.length} 条上下文记录</Tag>
+      {mode !== 'index' && <Tag>{messages.length} 条上下文记录</Tag>}
       <Tag>{associations.length} 个词条</Tag>
-      <Tag tone="leaf">{matchCount} 处可点联想</Tag>
+      {mode !== 'index' && <Tag tone="leaf">{matchCount} 处可点联想</Tag>}
     </div>
 
-    {loading ? <Loading what="共享上下文与联想词" /> : error ? <div className="context-links-state" role="alert">
+    {!loading && !error && <section className="context-links-index" aria-label="联想词索引">
+      <header><h3>联想词索引</h3><span>{associations.length} 条</span></header>
+      {associations.length === 0 ? <p className="context-links-state">索引暂时为空。竹鸟可通过 association_words 工具建立术语卡或记忆索引。</p>
+        : <div className="context-links-index-grid">{associations.map(item => <button type="button" className="context-links-index-card" key={item.id}
+          onClick={() => openAssociation(item)}>
+          <span className="context-links-index-kind">{item.kind === 'memory_index' ? '记忆检索索引' : item.kind === 'source_link' ? '原文入口' : '术语解释'}</span>
+          <strong>{item.term}</strong>
+          <span className="context-links-index-explanation">{item.explanation || '没有填写解释。'}</span>
+          {item.aliases.length > 0 && <span className="context-links-index-aliases">别名：{item.aliases.join('、')}</span>}
+        </button>)}</div>}
+    </section>}
+    {mode === 'index' && loading && <Loading what="联想词索引" />}
+    {mode === 'index' && error && <div className="context-links-state" role="alert"><p>读取失败：{error}</p><Btn onClick={() => void refresh()}>重试</Btn></div>}
+
+    {mode !== 'index' && (loading ? <Loading what="共享上下文与联想词" /> : error ? <div className="context-links-state" role="alert">
       <p>读取失败：{error}</p><Btn onClick={() => void refresh()}>重试</Btn>
     </div> : messages.length === 0 ? <div className="context-links-state"><h3>共享上下文为空</h3><p>之后持久化到共享上下文的对话会显示在这里。</p></div> : <div className="context-links-transcript">
       {messages.map((message, index) => <article className={`context-links-message role-${String(message.role ?? 'unknown')}`} key={`${index}:${message.tool_call_id ?? ''}`}>
         <header><strong>{roleLabel(message)}</strong>{message.tool_call_id && <code>{message.tool_call_id}</code>}</header>
         <Content message={message} associations={associations} onSelect={openAssociation} />
       </article>)}
-    </div>}
+    </div>)}
 
     {selected && <div className="context-links-backdrop" role="presentation" onMouseDown={event => {
       if (event.target === event.currentTarget) setSelected(null);
     }}>
       <section className="context-links-dialog" role="dialog" aria-modal="true" aria-labelledby="context-links-dialog-title">
         <header className="context-links-dialog-head">
-          <div><span className="eyebrow">{selected.kind === 'memory_index' ? '记忆检索索引' : '联想词条'} · revision {selected.revision || '旧格式'}</span><h3 id="context-links-dialog-title">{selected.term}</h3></div>
+          <div><span className="eyebrow">{selected.kind === 'memory_index' ? '记忆检索索引' : '联想词条'} · revision {selected.revision}</span><h3 id="context-links-dialog-title">{selected.term}</h3></div>
           <button type="button" className="context-links-close" aria-label="关闭" onClick={() => setSelected(null)}>×</button>
         </header>
         {selected.aliases.length > 0 && <p className="context-links-aliases">别名：{selected.aliases.join('、')}</p>}

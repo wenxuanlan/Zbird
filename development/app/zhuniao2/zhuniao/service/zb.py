@@ -983,8 +983,6 @@ def settings() -> dict[str, Any]:
         人格=persona.persona_text(),
         人格四字段=persona.persona_sections(),
         自言=persona.self_words_text(),
-        记忆库关键词=persona.memory_keywords_text(),
-        记忆库关键词文件=str(get_paths().memory_keywords_file),
         规矩=persona.rules_text(),
         规矩条数=len(persona.active_rules()),
         主人的规矩=persona.active_rules(limit=50),
@@ -998,8 +996,8 @@ def settings() -> dict[str, Any]:
 def settings_put(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if "自言" in body and not isinstance(body["自言"], str):
         raise HTTPException(status_code=400, detail="自言必须是字符串")
-    if "记忆库关键词" in body and not isinstance(body["记忆库关键词"], str):
-        raise HTTPException(status_code=400, detail="记忆库关键词必须是字符串")
+    if "记忆库关键词" in body:
+        raise HTTPException(status_code=400, detail="记忆库关键词已归档；请用 association_words 管理联想词索引")
     changed: list[str] = []
     changes: dict[str, Any] = {}
     cfg_in = body.get("竹鸟配置")
@@ -1026,9 +1024,6 @@ def settings_put(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if "自言" in body:
         persona.save_self_words(body["自言"])
         changed.append("自言")
-    if "记忆库关键词" in body:
-        persona.save_memory_keywords(body["记忆库关键词"])
-        changed.append("记忆库关键词")
     if "人格" in body:
         persona.save_persona(str(body["人格"]))
         changed.append("人格")

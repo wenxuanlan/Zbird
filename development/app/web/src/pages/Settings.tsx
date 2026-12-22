@@ -6,6 +6,7 @@ import { arr, cut, num, ts } from '../lib/format';
 import { serializeWindows, windowsFromJson, windowsJson, windowsProblem } from '../lib/daily-windows';
 import { ModelProfiles } from './ModelProfiles';
 import { EmbeddingSettings } from './EmbeddingSettings';
+import ContextLinks from './ContextLinks';
 
 type 设置 = Record<string, any>;
 
@@ -36,7 +37,6 @@ export default function Settings({ target }: { target?: string } = {}) {
     fallback: String(四['fallback'] || ''),
     规矩: String(d.data?.['规矩'] || ''),
     自言: String(d.data?.['自言'] || ''),
-    记忆库关键词: String(d.data?.['记忆库关键词'] || ''),
   }, d.data);
   const 人格四字段 = 人格.value;
   const { 规矩 } = 人格.value;
@@ -162,7 +162,7 @@ export default function Settings({ target }: { target?: string } = {}) {
       >
         {人格.error ? <Err msg={人格.error} /> : null}
         {人格.conflict ? <p className="text-warn">服务端已更新：{人格.conflicts.join("、")}；保留了这些字段的草稿，保存将覆盖相应字段，或撤回改动以同步。</p> : null}
-        <Tabs value={tab} onChange={setTab} tabs={[{ key: '脾气', label: '人格（四字段）' }, { key: '规矩', label: '规矩（红线）' }, { key: '自言', label: '自言' }, { key: '记忆库关键词', label: '记忆库关键词' }]} />
+        <Tabs value={tab} onChange={setTab} tabs={[{ key: '脾气', label: '人格（四字段）' }, { key: '规矩', label: '规矩（红线）' }, { key: '自言', label: '自言' }, { key: '联想词索引', label: '联想词索引' }]} />
         <div className="mt-2">
           {tab === '脾气' ? (
             <div className="space-y-3">
@@ -199,20 +199,11 @@ export default function Settings({ target }: { target?: string } = {}) {
               rows={20}
               className="w-full resize-y border border-line bg-ink-3 px-2 py-1 font-mono outline-none focus:border-leaf"
             />
-          ) : tab === '记忆库关键词' ? (
-            <div className="space-y-3">
-              <p className="text-mute">旧版全局记忆检索线索的兼容编辑区。保存后不会整份注入模型上下文；简短独立词条（可用列表符号）或“词条：说明”行只在当前内容字面命中时临时提示，普通句子不当作词条，是否调用 recall_memory 由竹鸟决定。新线索可用 association_words(kind="memory_index") 逐条维护。原文件不会自动批量改写；按改动字段保存，只改这里不会改人格四字段、规矩或自言。</p>
-              {s['记忆库关键词文件'] ? <p className="break-all text-sm text-mute">关键词文件：{String(s['记忆库关键词文件'])}</p> : null}
-              <textarea
-                aria-label="记忆库关键词" value={人格.value.记忆库关键词}
-                onChange={e => 人格.change('记忆库关键词', e.target.value)}
-                rows={20}
-                className="w-full resize-y border border-line bg-ink-3 px-2 py-1 font-mono outline-none focus:border-leaf"
-              />
-            </div>
+          ) : tab === '联想词索引' ? (
+            <ContextLinks mode="index" />
           ) : (
             <div className="space-y-3">
-              <p className="text-mute">自言是程序独立保存的风格文件副本，仅作额外风格参考，不替换人格四字段或规矩。可直接编辑或清空；按改动字段保存，只改这里不会改人格四字段、规矩或记忆库关键词。</p>
+              <p className="text-mute">自言是程序独立保存的风格文件副本，仅作额外风格参考，不替换人格四字段或规矩。可直接编辑或清空；按改动字段保存，只改这里不会改人格四字段或规矩。</p>
               <textarea
                 aria-label="自言全文" value={人格.value.自言}
                 onChange={e => 人格.change('自言', e.target.value)}
@@ -224,7 +215,7 @@ export default function Settings({ target }: { target?: string } = {}) {
             </div>
           )}
         </div>
-        <p className="text-mute">四栏按 MaiBot 人格的写法分开管：改哪栏存哪栏（其余不动），存完下一句话就按新的来。规矩、自言与记忆库关键词也按各自改动保存。</p>
+        <p className="text-mute">四栏按 MaiBot 人格的写法分开管：改哪栏存哪栏（其余不动），存完下一句话就按新的来。规矩与自言也按各自改动保存；联想词索引由你和竹鸟通过联想词工具维护。</p>
       </Card>
           </section>
           <section id="settings-chapter-1" aria-label="说话与自由活动" hidden={chapter !== '说话与自由活动'} className="chapter-panel space-y-6">
@@ -1109,11 +1100,11 @@ function useSettingsDraft<T>(server: T, serverVersion: unknown) {
 }
 
 
-const PERSONA_FIELDS = ['personality', 'behavior_style', 'reply_style', 'fallback', '规矩', '自言', '记忆库关键词'] as const;
+const PERSONA_FIELDS = ['personality', 'behavior_style', 'reply_style', 'fallback', '规矩', '自言'] as const;
 type PersonaField = typeof PERSONA_FIELDS[number];
 type PersonaValues = Record<PersonaField, string>;
 const PERSONA_LABELS: Record<PersonaField, string> = {
-  personality: '人格', behavior_style: '行为风格', reply_style: '回复风格', fallback: '备用风格', 规矩: '规矩', 自言: '自言', 记忆库关键词: '记忆库关键词',
+  personality: '人格', behavior_style: '行为风格', reply_style: '回复风格', fallback: '备用风格', 规矩: '规矩', 自言: '自言',
 };
 type PersonaDraftField = { snapshot: string; value: string; dirty: boolean; conflict: boolean; revision: number };
 
@@ -1170,7 +1161,7 @@ function usePersonaDraft(server: PersonaValues, serverVersion: unknown) {
     if (!frozen.length) return;
     const body: 设置 = {};
     for (const { key, value } of frozen) {
-      if (key === '规矩' || key === '自言' || key === '记忆库关键词') body[key] = value;
+      if (key === '规矩' || key === '自言') body[key] = value;
       else (body.人格四字段 ||= {})[key] = value;
     }
     pending.current = true;

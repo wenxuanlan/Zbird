@@ -86,7 +86,7 @@ function buttonByText(tree, value) {
   assert.ok(button, `按钮存在：${value}`);
   return button;
 }
-function render(Page) { cursor = 0; return materialize(Page()); }
+function render(Page, props = {}) { cursor = 0; return materialize(Page(props)); }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 async function main() {
@@ -150,7 +150,9 @@ async function main() {
   await tick();
   await tick();
   tree = render(page.default);
-  assert.deepEqual(apiCalls, ['/work-scene/context', '/work-scene/context-associations']);
+  assert.deepEqual(apiCalls, ['/work-scene/context-associations', '/work-scene/context']);
+  assert.ok(findAll(tree, item => item.type === 'button' && item.props.className === 'context-links-index-card').length >= 1,
+    '联想词索引直接显示可打开的记录');
   assert.ok(findAll(tree, item => item.type === 'button' && item.props.className === 'context-association-hit').length >= 2);
   const termButton = findAll(tree, item => item.type === 'button' && item.props.className === 'context-association-hit')[0];
   termButton.props.onClick();
@@ -170,6 +172,22 @@ async function main() {
   assert.equal(sourceCalls[1], '/api/zb/work-scene/context-associations/term-1/source?accept_changed=true');
   assert.ok(textOf(tree).includes('当前版本正文'), '只有第二次明确点击后展示当前版本');
   assert.ok(textOf(tree).includes('已明确打开当前文件版本'));
+
+  state.length = 0;
+  effects.length = 0;
+  apiCalls.length = 0;
+  tree = render(page.default, { mode: 'index' });
+  for (const effect of effects) effect();
+  await tick(); await tick();
+  tree = render(page.default, { mode: 'index' });
+  assert.deepEqual(apiCalls, ['/work-scene/context-associations'], '索引页不请求聊天正文');
+  assert.ok(textOf(tree).includes('联想词索引'));
+  assert.ok(textOf(tree).includes('记忆检索索引'));
+  assert.ok(textOf(tree).includes('竹鸟协议'));
+  const indexCard = findAll(tree, item => item.type === 'button' && item.props.className === 'context-links-index-card')[0];
+  indexCard.props.onClick();
+  tree = render(page.default, { mode: 'index' });
+  assert.ok(textOf(tree).includes('记忆检索线索：竹鸟协议 相关记忆'));
 
   console.log('ContextLinks.check: all offline assertions passed');
 }
