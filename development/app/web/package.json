@@ -1,9 +1,9 @@
 {
   "name": "zbird-web",
   "private": true,
-  "version": "2.5.0",
+  "version": "2.6.0-dev.0",
   "type": "module",
-  "description": "竹鸟 2.5 Web 界面源码",
+  "description": "竹鸟 2.6 Web 界面源码（开发中）",
   "author": "竹鸟",
   "scripts": {
     "check": "tsc -b",

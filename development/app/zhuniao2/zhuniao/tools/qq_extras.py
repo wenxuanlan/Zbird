@@ -220,7 +220,7 @@ def qq_friend_category(uin: str = "", category_id: Any = None, category_name: st
     "改我自己的个性签名（longNick 原样提交，允许传空串清空，最多 1000 字）。"
     "会公开显示在资料页；结果未知时先查询状态，避免重复操作。",
     [
-        Param("long_nick", "string", "新的个性签名原文（空串=清空，最多 1000 字）", required=True),
+        Param("long_nick", "string", "新的个性签名原文（空串=清空，最多 1000 字）", required=True, allow_empty=True),
     ],
     scope="QQ",
 )
@@ -239,7 +239,7 @@ def qq_longnick(long_nick: Any = None) -> dict[str, Any]:
 @register(
     "qq_inline_button",
     "点当前群里某条消息上的内联键盘按钮——常规操作，但按钮可能触发实际动作。"
-    "仅当前群；结果未知时先查询状态，避免重复操作。",
+    "仅当前群；结果未知时不重试，先查询状态，避免重复操作。",
     [
         Param("group_id", "string", "当前群号", required=True),
         Param("bot_appid", "int", "按钮所属机器人 appid（非负整数）", required=True),

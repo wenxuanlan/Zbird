@@ -287,7 +287,7 @@ def qq_qzone_comment(tid: str = "", content: str = "", target_uin: str = "",
 @register(
     "qq_qzone_like",
     "给一条 QQ 空间说说点赞或取消赞（enable=true 点赞、false 取消）。"
-    "高频会被风控；取消赞接口上游标注未经真机核验；执行结果以本次网关回执为准。",
+    "高频会被风控；取消赞接口上游标注未经真机核验；执行结果以本次网关回执为准，不自动重试。",
     [
         Param("tid", "string", "说说 tid", required=True),
         Param("enable", "bool", "true=点赞，false=取消赞", default=True),
@@ -316,7 +316,7 @@ def qq_qzone_like(tid: str = "", enable: Any = True, target_uin: str = "",
     action = "like_qzone" if enable else "unlike_qzone"
     out = _write(action, payload, "点赞" if enable else "取消赞")
     if out.get("ok") and not enable:
-        out["text"] += "（本次网关已确认取消赞成功；该接口的兼容性尚缺真机覆盖。）"
+        out["text"] += "（本次网关已确认取消赞成功；该接口的兼容性未经真机核验。）"
     return out
 
 

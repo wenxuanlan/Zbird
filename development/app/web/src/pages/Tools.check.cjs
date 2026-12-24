@@ -73,6 +73,8 @@ function load(id) {
   return out;
 }
 const Tools = load('./Tools').default;
+const clearable = { 参数: [{ 名字: 'content', 类型: 'string', 必填: true, 允许空串: true }] };
+assert.deepEqual(JSON.parse(load('./ToolGuide').argumentTemplate(clearable)), {content: null});
 function render(n, key = 'root') {
   if (Array.isArray(n)) return n.map((x, i) => render(x, key + '/' + (x?.key ?? i)));
   if (!n?.props || n.props.hidden) return n?.props ? null : n;

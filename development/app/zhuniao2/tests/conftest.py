@@ -33,7 +33,9 @@ def zb_root(tmp_path):
     old_db = db_mod._DB_OVERRIDE
 
     paths_mod.PATHS = fresh
-    config_mod.set_config(load_config(zb_paths=fresh))
+    # An isolated ZB_ROOT alone does not override an absolute default workspace.
+    config_mod.set_config(load_config(zb_paths=fresh).with_overrides(
+        workspace_dir=str(tmp_path / "workspace"), dsh_workspace=str(tmp_path / "workspace")))
     db_mod.bind_db(fresh.db_file)
 
     try:

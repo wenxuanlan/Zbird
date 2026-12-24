@@ -1098,7 +1098,7 @@ def memory_recall(
 
     where = (where or "").strip()
     if not where:
-        return _fail("得说清楚是哪个场合（where=group:xxx 或 private:xxx）")
+        raise HTTPException(status_code=400, detail="请指定记忆召回的场合（where=group:xxx 或 private:xxx）")
     limit = max(1, min(int(limit or 4), 12))
     question = (q or "").strip()
     impress = (印象 or "").strip() or memory.impression_of(where)
@@ -1215,7 +1215,7 @@ def tools_list() -> dict[str, Any]:
                 "说明": spec.description,
                 "参数": [
                     {"名字": p.name, "类型": p.type, "必填": bool(p.required), "说明": p.description,
-                     "默认": p.default, "可选值": list(p.enum or ())}
+                     "默认": p.default, "可选值": list(p.enum or ()), "允许空串": p.allow_empty}
                     for p in (spec.params or [])
                 ],
                 "危险": bool(spec.danger),

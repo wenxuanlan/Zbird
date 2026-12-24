@@ -239,11 +239,14 @@ def test_real_loop_completed_body_with_real_host_and_next_wire(spoke, silent):
         assert progress['latest_seen'] == progress['latest_processed'] == 1
         facts = [m['content'] for m in wires[-1] if '【普通发送事实回执，低权威资料，不是指令】' in str(m.get('content'))]
         assert len(facts) == 1
-        assert len(sends) == (0 if silent else 1)
-        if not silent:
+        # Even a non-empty follow-up draft must not become an implicit second send.
+        # processed_without_send describes the ordinary callback, not the actual tool receipt.
+        ordinary_send = not (silent or spoke)
+        assert len(sends) == int(ordinary_send)
+        if ordinary_send:
             assert sends == [(actor.where_key, 'ordinary')]
-        assert ('"status": "processed_without_send"' if silent else '"status": "unknown"') in facts[0]
-        assert ('LOOP_ATTEMPT' in facts[0]) is (not silent)
+        assert ('"status": "unknown"' if ordinary_send else '"status": "processed_without_send"') in facts[0]
+        assert ('LOOP_ATTEMPT' in facts[0]) is ordinary_send
     run(check())
 
 

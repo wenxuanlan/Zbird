@@ -172,6 +172,8 @@ class PluginContext:
         from .tools import Param
 
         try:
+            if name == "chat_inbox":
+                raise ValueError("chat_inbox 是主过程保留的动态工具名")
             if not isinstance(params, (list, tuple)) and params is not None:
                 raise ValueError("工具参数必须为列表")
             ps = []

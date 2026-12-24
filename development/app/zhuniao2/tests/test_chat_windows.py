@@ -215,7 +215,7 @@ async def wait_for(predicate):
             await asyncio.sleep(.025)
 
 
-def test_real_loop_notice_open_reply_increment_and_switch(host):
+def test_real_loop_notice_open_reply_increment_and_switch(host, monkeypatch):
     def model(ctx, messages, **kw):
         if ctx.where_key == NOTICE:
             return reply('read', 'group:51')
@@ -224,6 +224,13 @@ def test_real_loop_notice_open_reply_increment_and_switch(host):
     host.model = model
     async def go():
         t = host.turn
+        # This scenario needs a single initial notification snapshot. Don't assume
+        # concurrent storage of the three accepted rows finishes within 350 ms.
+        attend = t._attend
+        async def after_initial_batch():
+            await wait_for(lambda: db.scalar("SELECT COUNT(*) FROM chat_inbox") == 3)
+            await attend()
+        monkeypatch.setattr(t, "_attend", after_initial_batch)
         t.start(OutboundGate('service'))
         try:
             host.send(1, 'SWALLOWED')
@@ -380,6 +387,36 @@ def test_task_owner_survives_group_notice_and_only_original_private_receives(hos
             assert '聊天通知' in str(host.requests[-1][2])
         finally:
             proceed.set()
+            await t.stop()
+    asyncio.run(go())
+
+
+def test_mixed_delivery_does_not_mark_input_fully_processed(host, monkeypatch):
+    from test_daily_impressions_runtime import reply as tools_reply
+
+    def send(where, said, **kw):
+        host.sent.append((where, said))
+        result = loop.SendResult("confirmed" if said == "FIRST" else "rejected")
+        if result.status == "confirmed":
+            result.append(said)
+        return result
+
+    monkeypatch.setattr(loop, "speak_sync", send)
+    host.model = lambda ctx, *a, **kw: (reply("read", "group:51") if ctx.where_key == NOTICE else
+        tools_reply(calls=[("send_message", dict(where="group:51", text="FIRST")),
+                           ("send_message", dict(where="group:51", text="SECOND")), ("no_reply", {})]))
+
+    async def go():
+        t = host.turn
+        t.start(OutboundGate("service"))
+        try:
+            host.send(5, "TEST")
+            await wait_for(lambda: db.scalar("SELECT delivery FROM chat_inbox"))
+            assert host.sent == [("group:51", "FIRST"), ("group:51", "SECOND")]
+            assert db.one("SELECT seen,processed,delivery FROM chat_inbox") == dict(
+                seen=1, processed=0, delivery="partial")
+            assert t.windows.history("group:51", unfinished=True)[0]["delivery"] == "partial"
+        finally:
             await t.stop()
     asyncio.run(go())
 

@@ -4,7 +4,7 @@ import { Btn, Card, Input, Select, Tag } from '../components/ui';
 import './ToolGuide.css';
 
 type Parameter = {
-  名字: string; 类型: string; 说明: string; 必填: boolean; 默认: unknown; 可选值?: string[];
+  名字: string; 类型: string; 说明: string; 必填: boolean; 默认: unknown; 可选值?: string[]; 允许空串?: boolean;
 };
 type Definition = {
   名字: string; 说明: string; 短说明?: string; 来源?: string; 参数: Parameter[]; 危险: boolean;
@@ -37,7 +37,7 @@ function placeholder(type: string) {
   }
 }
 export function argumentTemplate(tool: Tool) {
-  const entries = tool.参数.filter(p => p.必填).map(p => [p.名字, placeholder(p.类型)]);
+  const entries = tool.参数.filter(p => p.必填).map(p => [p.名字, p.允许空串 ? null : placeholder(p.类型)]);
   return JSON.stringify(Object.fromEntries(entries), null, 2);
 }
 
@@ -76,7 +76,7 @@ function DefinitionBody({ tool, busy, fill }: { tool: Tool; busy: boolean; fill:
     </details>}
     <div className="tool-fill">
       <Btn disabled={busy} onClick={() => fill(tool)}>填入执行区</Btn>
-      <span className="text-mute">替换执行区的工具名和参数，不执行。请修改占位值，按动作补齐参数。</span>
+      <span className="text-mute">替换执行区的工具名和参数，不执行。请修改占位值；null 须手动填写，明确清空才填空字符串。</span>
     </div>
   </div>;
 }

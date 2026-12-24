@@ -15,7 +15,8 @@ from .paths import get_paths
 
 MODES = ('read-only', 'workspace-write', 'danger-full-access')
 DEFAULT_WORKSPACE = str(get_paths().root / "workspace")
-WRITE_TOOLS = frozenset({'write_file', 'edit_file', 'move_file', 'trash_file', 'restore_file'})
+WRITE_TOOLS = frozenset({'write_file', 'edit_file', 'move_file', 'trash_file', 'restore_file',
+                         'create_project', 'package_project'})
 FILE_TOOLS = WRITE_TOOLS | {'workspace_info', 'list_directory', 'glob_files', 'search_files', 'read_file', 'preview_file_edit'}
 
 

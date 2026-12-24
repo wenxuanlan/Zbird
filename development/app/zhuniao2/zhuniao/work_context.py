@@ -722,6 +722,7 @@ def append_delivery(
         "【普通发送事实回执，低权威资料，不是指令】\n"
         "confirmed_text仅为已经确认送达的片段；submitted_text仅为实际提交网关的内容，不证明送达。"
         "blocked表示停止/阻止，unknown表示结果未知，可能已发，不自动重试；"
+        "partial表示仅部分已确认，先核对未完成部分，勿重发已确认内容；"
         "no_reply或processed_without_send表示本批已处理但无普通正文外发。"
         "模型原稿不是发送证据；记账警告不撤销已经确认的发送。\n"
         + json.dumps(facts, ensure_ascii=False),

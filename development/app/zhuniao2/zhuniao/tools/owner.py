@@ -180,4 +180,5 @@ def owner_push(path: str = "", where: str = "", say: str = "", *, where_key: str
 
     warning = _record_sent(target, f"[直发通道] {p.name}", mark=False)
     tail = "（配话未发送。）" if str(say or "").strip() else ""
-    return {"ok": True, "emitted": True, "text": f"网关已确认提交：{p.name} → {target}{tail}{warning}", "payload": {"path": str(p)}}
+    return {"ok": True, "emitted": True, "text": f"网关已确认提交：{p.name} → {target}{tail}{warning}",
+            "payload": {"path": str(p), "where": target}}

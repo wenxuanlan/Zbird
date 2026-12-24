@@ -62,6 +62,8 @@ def _page(messages, tid, goal):
 
 
 def test_live_task_page_survives_switch_and_compression_but_not_revision(host, turn, tmp_path):
+    from zhuniao import config
+    config.patch_config({"work_permission_mode": "workspace-write"}, persist=False)
     goal, revised = "制作青竹样例网页并打包", "改成翠鸟主题并打包"
     other = "另一个同窗任务"
     tasks.create(other, who="203", where_key=PRIVATE)

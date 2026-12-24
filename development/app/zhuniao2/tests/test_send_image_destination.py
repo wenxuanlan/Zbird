@@ -83,6 +83,11 @@ def test_group_reply_then_private_image_with_caption(routes):
     result = invoke("send_image", GROUP, where=PRIVATE, where_key=DESKTOP,
                     path=_image(image), say="私下配话")
     assert result["ok"] and result["emitted"], result
+    from zhuniao.brain import Thought
+    thought = Thought(calls=[dict(name="send_image", text=result["text"], raw=result["payload"],
+                                  ok=True, emitted=True)])
+    assert "私下配话" in thought.memory_reply(where=PRIVATE)
+    assert not thought.memory_reply(where=GROUP)
     assert fake.attempts == fake.delivered == [
         (GROUP, "text", "群里回复"), (PRIVATE, "image", image.as_uri()), (PRIVATE, "text", "私下配话")]
     assert _ledger() == [(GROUP, "群里回复"), (PRIVATE, "[图片] bird.png"), (PRIVATE, "私下配话")]
@@ -124,6 +129,7 @@ def test_no_retry_caption_or_fallback_after_failure(routes, failed_segment, resp
         assert fake.delivered == _ledger() == []
     else:
         assert result["emitted"]
+        assert result["payload"]["where"] == PRIVATE
         assert fake.attempts == [image_attempt, (PRIVATE, "text", "只发私聊")]
         assert fake.delivered == [image_attempt]
         assert _ledger() == [(PRIVATE, "[图片] no-fallback.png")]

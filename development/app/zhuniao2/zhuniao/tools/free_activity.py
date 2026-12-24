@@ -37,7 +37,7 @@ def free_activity_status() -> dict[str, Any]:
 
 
 @register("free_activity_goal", "登记或调整自己选定的本段目标。\n选定后在动手前登记，到点自动清空。换方向直接填新目标；短暂停顿用 free_activity_rest。跨时段想法可留作意向。改目标不改变权限、截止或静止状态。",
-          params=[Param("goal", "string", "必须显式提供目标内容；空字符串=目标结束，等待而不继续空转。")])
+          params=[Param("goal", "string", "必须显式提供目标内容；空字符串=目标结束，等待而不继续空转。", required=True, allow_empty=True)])
 def free_activity_goal(goal: str | None = None) -> dict[str, Any]:
     if goal is None:
         return {"ok": False, "text": "还差参数：goal", "payload": None}

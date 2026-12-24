@@ -1,11 +1,8 @@
-"""屏蔽名单工具：她自己的「不接谁的话」。
-
-红线还在：QQ 侧的删好友 / 禁言 / 踢人一个都不开（见 `tools/qq.py`）。
-这里只是**她自己这边不接**——消息照常进库，她不回、不主动搭话。
-"""
+"""本地收件屏蔽，不修改 QQ 群或好友关系。"""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .. import mutes as _mutes
@@ -14,18 +11,21 @@ from . import Param, register
 
 @register(
     "mute",
-    "屏蔽：在这个会话里不再接某个人的话。只给 where 就是整段会话都不接。"
-    "只影响她自己回不回，不影响 QQ 侧（协议层没有拉黑接口）。想恢复用 unmute。",
+    "本地屏蔽明确指定的会话或其中某人，不修改 QQ 侧。只给 where 就是整段会话都不接。想恢复用 unmute。",
     [
-        Param("where", "string", "会话：group:群号 或 private:QQ号；不给就用当前会话"),
+        Param("where", "string", "目标会话：group:群号 或 private:QQ号", required=True),
         Param("qq", "string", "只屏蔽这个人的 QQ 号；不给=整段会话都不接"),
         Param("note", "string", "为什么屏蔽（备注给自己看）"),
     ],
     scope="管理",
 )
 def mute(where: str = "", qq: str = "", note: str = "", *, where_key: str = "", who: str = "") -> dict[str, Any]:
-    target = str(where or "").strip() or where_key
-    got = _mutes.add(target, str(qq or "").strip(), note, by_who=str(who or ""))
+    target = str(where or "").strip()
+    if not re.fullmatch(r"(?:group|private):[1-9][0-9]*", target):
+        return {"ok": False, "text": "请明确指定 group:群号 或 private:QQ号，未屏蔽。"}
+    if qq != "" and not re.fullmatch(r"[1-9][0-9]*", str(qq).strip()):
+        return {"ok": False, "text": "成员 QQ 号无效，未屏蔽。"}
+    got = _mutes.add(target, str(qq).strip(), note, by_who=str(who or ""))
     return {"ok": bool(got.get("ok")), "text": str(got.get("说明") or ""), "payload": got}
 
 

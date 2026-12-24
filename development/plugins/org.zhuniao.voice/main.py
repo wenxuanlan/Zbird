@@ -203,18 +203,17 @@ class Voice:
             gid = qq._strict_id(group_id) if isinstance(group_id, str) else None
             if gid is None:
                 return {"ok": False, "error_code": "invalid_where", "text": "群号无效，本次未提交。"}
-            kind, target_id, where_key, local = "group", gid, f"group:{gid}", False
+            where = f"group:{gid}"
+        where_key, error = media._media_address(where, where_key)
+        if error:
+            return error
+        local = qq.is_local(where_key)
+        if local:
+            # 本地私聊目标：合成后走本地字节通道，不碰 QQ。
+            kind, target_id = "local", None
         else:
-            where_key, error = media._media_address(where, where_key)
-            if error:
-                return error
-            local = qq.is_local(where_key)
-            if local:
-                # 本地私聊目标：合成后走本地字节通道，不碰 QQ。
-                kind, target_id = "local", None
-            else:
-                kind, target = qq.split_where(where_key)
-                target_id = qq._strict_id(target) if kind else None
+            kind, target = qq.split_where(where_key)
+            target_id = qq._strict_id(target) if kind else None
         if target_id is None and not local:
             return {"ok": False, "error_code": "invalid_where", "text": "会话无效，本次未提交。"}
 
@@ -296,7 +295,7 @@ class Voice:
             warning = media._record_sent(where_key, "[语音] " + text)
             seconds = round(duration, 1)
             return {"ok": True, "emitted": True, "text": f"发了 {seconds} 秒语音。" + warning,
-                    "payload": {"seconds": seconds}}
+                    "payload": {"seconds": seconds, "where": where_key}}
 
         segment = {"type": "record",
                    "data": {"file": "base64://" + base64.b64encode(audio).decode("ascii")}}
@@ -308,7 +307,7 @@ class Voice:
         warning = media._record_sent(where_key, "[语音] " + text)
         seconds = round(duration, 1)
         return {"ok": True, "emitted": True, "text": f"发了 {seconds} 秒语音。" + warning,
-                "payload": {"seconds": seconds}}
+                "payload": {"seconds": seconds, "where": where_key}}
 
 
 def create(ctx):

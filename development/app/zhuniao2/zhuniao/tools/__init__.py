@@ -39,6 +39,7 @@ class Param:
     required: bool = False
     default: Any = None
     enum: tuple[str, ...] = ()
+    allow_empty: bool = False  # 必须显式给出，但 "" 表示清空；缺字段和 null 仍拒绝。
 
     def schema(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -364,7 +365,8 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
         for p in spec.params:
             if p.name not in args and p.default is not None:
                 args[p.name] = p.default
-        missing = [p.name for p in spec.params if p.required and args.get(p.name) in (None, "")]
+        missing = [p.name for p in spec.params if p.required and
+                   (args.get(p.name) is None or (args[p.name] == "" and not p.allow_empty))]
         if missing:
             return {"ok": False, "text": f"还差参数：{'、'.join(missing)}", "payload": None}
 
@@ -614,13 +616,13 @@ def names() -> list[str]:
 
 def by_scope() -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
-    for spec in TOOLS.values():
+    for spec in tool_snapshot().values():
         out.setdefault(spec.scope, []).append(spec.name)
     return {k: sorted(v) for k, v in out.items()}
 
 
 def count() -> int:
-    return len(TOOLS)
+    return len(tool_snapshot())
 
 
 # ---- 登记各家的工具（导入即登记）----

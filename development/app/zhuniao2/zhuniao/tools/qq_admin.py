@@ -440,8 +440,6 @@ class _Spec:
     build: Callable[[dict[str, Any]], tuple[dict[str, Any] | None, str]]
     danger: bool = True
     read: bool = False
-    # 不走 Param.required（登记处会把空串当缺参数）但仍必须显式给出的字段
-    needs: tuple[str, ...] = ()
 
 
 _GID = Param("group_id", "string", "群号", required=True)
@@ -503,18 +501,16 @@ _SPECS = (
     _Spec("set_group_admin", f"设置/取消某人的管理员。{_DANGER_NOTE}",
           (_GID, _UID, Param("enable", "bool", "true 设管理员 / false 撤掉", default=True)),
           _b_admin),
-    # 这两个不标 required：登记处会把 required 的空串当“缺参数”（tools/__init__.py:316），
-    # 标了就没法“明确传空串清除”。缺字段由下面的 own 检查按 None 拒，一样不发请求。
     _Spec("set_group_name", f"改群名（要清空就明确传空串）。{_DANGER_NOTE}",
           (_GID, Param("group_name", "string",
-                       f"新群名（≤{_TEXT_MAX} 字，必须给）；明确传空串才会清除群名")),
-          _b_group_name, needs=("group_name",)),
+                       f"新群名（≤{_TEXT_MAX} 字，必须给）；明确传空串才会清除群名", required=True, allow_empty=True)),
+          _b_group_name),
     _Spec("set_group_leave", f"退出这个群（不可撤销）。{_DANGER_NOTE}",
           (_GID,), _b_leave),
     _Spec("set_group_special_title", f"设/撤某个成员的群头衔（要撤就明确传空串）。{_DANGER_NOTE}",
           (_GID, _UID, Param("special_title", "string",
-                             f"头衔（≤{_TEXT_MAX} 字，必须给）；明确传空串才会撤掉")),
-          _b_special_title, needs=("special_title",)),
+                             f"头衔（≤{_TEXT_MAX} 字，必须给）；明确传空串才会撤掉", required=True, allow_empty=True)),
+          _b_special_title),
     _Spec("set_group_portrait", f"换群头像（只收本地真实图片文件）。{_DANGER_NOTE}",
           (_GID, Param("file", "string", "本地图片绝对路径或 file:// URI", required=True)),
           _b_portrait),
@@ -547,7 +543,7 @@ def _make(spec: _Spec) -> Callable[..., dict[str, Any]]:
         if unknown:
             return {"ok": False, "text": "不认这些参数：" + "、".join(unknown) + "。"}
         missing = [p.name for p in spec.params
-                   if (p.required or p.name in spec.needs) and kwargs.get(p.name) is None]
+                   if p.required and kwargs.get(p.name) is None]
         if missing:  # 必填缺了就不发请求——登记处的检查是兜底，不是唯一防线
             return {"ok": False, "text": "还差参数：" + "、".join(missing)}
         payload, why = spec.build(kwargs)

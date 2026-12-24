@@ -118,7 +118,7 @@ def _real_mid(value: Any) -> str:
     "失败不自动重试，先核实。",
     [
         Param("user_id", "string", "好友 QQ 号", required=True),
-        Param("remark", "string", "新备注，最多 1000 字；空字符串=清除（必须给）"),
+        Param("remark", "string", "新备注，最多 1000 字；空字符串=清除（必须给）", required=True, allow_empty=True),
     ],
     scope="QQ",
 )
@@ -145,7 +145,7 @@ def qq_friend_remark(user_id: str = "", remark: Any = None) -> dict[str, Any]:
     "失败不自动重试，先核实。",
     [
         Param("group_id", "string", "群号", required=True),
-        Param("remark", "string", "新群备注，最多 1000 字；空字符串=清除（必须给）"),
+        Param("remark", "string", "新群备注，最多 1000 字；空字符串=清除（必须给）", required=True, allow_empty=True),
     ],
     scope="QQ",
 )
@@ -236,7 +236,7 @@ def qq_input_status(user_id: str = "", event_type: Any = 0) -> dict[str, Any]:
     "emoji_id 只收完整 ID 或 32 位 MD5；失败不自动重试，先核实。",
     [
         Param("emoji_id", "string", "收藏表情 ID（完整 ID 或 32 位 MD5）", required=True),
-        Param("desc", "string", "新描述，最多 1000 字；空字符串=清空（必须给）"),
+        Param("desc", "string", "新描述，最多 1000 字；空字符串=清空（必须给）", required=True, allow_empty=True),
     ],
     scope="QQ",
 )
@@ -316,7 +316,7 @@ def qq_mark_read(message_id: str = "", target_id: str = "", *, where_key: str = 
 
 @register(
     "qq_mark_all_read",
-    "把所有会话标记为已读（只读不了，会清掉全部未读）；失败不自动重试，先核实。",
+    "向 QQ 网关请求将全部会话标为已读，不改变竹鸟收件箱的查阅状态。失败不自动重试，先核实。",
     [],
     scope="QQ",
     danger=True,

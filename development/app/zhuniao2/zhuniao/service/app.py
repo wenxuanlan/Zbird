@@ -310,7 +310,8 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
                     "说明": s.description,
                     "分组": s.scope,
                     "参数": [
-                        {"名字": p.name, "类型": p.type, "说明": p.description, "必填": p.required, "默认": p.default}
+                        {"名字": p.name, "类型": p.type, "说明": p.description, "必填": p.required,
+                         "默认": p.default, "允许空串": p.allow_empty}
                         for p in s.params
                     ],
                     "危险": bool(getattr(s, "danger", False)),

@@ -66,6 +66,31 @@ def _thought_error_code(error: str) -> str:
     return 'unknown'
 
 
+def _transport_status(receipt: Any) -> str:
+    """Both senders request detailed receipts. Truthiness cannot confirm delivery."""
+    if isinstance(receipt, dict):
+        status = receipt.get("status")
+        if receipt.get("ok") is True and status == "confirmed":
+            return "confirmed"
+        if receipt.get("ok") is False and status in ("blocked", "not_sent", "rejected"):
+            return status
+    return "unknown"
+
+
+def _delivery_status(receipts: list[dict]) -> str:
+    """Aggregate only sends to this recipient. A confirmed prefix is not a full reply."""
+    if not receipts:
+        return ""
+    statuses = [r.get("status") or "unknown" for r in receipts]
+    if "unknown" in statuses:
+        return "unknown"
+    if all(s == "confirmed" for s in statuses):
+        return "confirmed"
+    if "confirmed" in statuses or any(r.get("已确认段") for r in receipts):
+        return "partial"
+    return statuses[-1]
+
+
 def _receipt_problem(thought) -> str:
     """回执回合的产出核验：被叫停、出错、没产出都不算送达，给固定原因。"""
     if getattr(thought, 'stopped', False):
@@ -1368,6 +1393,11 @@ class Loop:
             if thought.error:
                 log.warning("想的时候出错（%s）：%s", where, thought.error)
                 self._observe_error(where, 'thought', _thought_error_code(thought.error))
+            # Compatibility delivery only. Inbox reads do not install this callback.
+            # A follow-up draft after a real send is not a second outbound message.
+            if getattr(thought, "spoke", False):
+                thought.text = ""
+                return
             said = "" if thought.reasoned_only else str(thought.text or "").strip()
 
             # ③ 说：按拟人节奏发出去
@@ -1401,11 +1431,7 @@ class Loop:
             # A send receipt belongs to its explicit destination, never to the last read.
             receipts = [c['raw'] for c in thought.calls if c.get('name') == 'send_message'
                         and isinstance(c.get('raw'), dict) and c['raw'].get('where') == where]
-            status = next((r['status'] for r in reversed(receipts) if r.get('status')), '')
-            if any(r.get('status') == 'unknown' for r in receipts):
-                status = 'unknown'
-            elif any(r.get('status') == 'confirmed' for r in receipts):
-                status = 'confirmed'
+            status = _delivery_status(receipts)
             if inbox_ids:
                 if status and items[0].get('read'):
                     await self._tracker.run(self.windows.settle, inbox_ids, delivery=status,
@@ -1437,6 +1463,8 @@ class Loop:
                 # 真实落盘的 assistant id 认账，发去 QQ 的不会进这里。发送链不动。
                 if status == 'confirmed':
                     private_chat.note_status_for_turn(where, turn_ids, 'replied')
+                elif status == 'partial':
+                    private_chat.note_status_for_turn(where, turn_ids, 'send_failed', '仅部分已确认，先核实，勿重发')
                 elif status:
                     private_chat.note_status_for_turn(where, turn_ids, 'send_failed', '发送没有确认，先核实，勿重发')
                 elif thought.error:
@@ -1454,7 +1482,9 @@ class Loop:
                     private_chat.note_status_for_turn(where, turn_ids, 'silent')
             # 工具代说时 said 为空，但执行及配话仍须进入下一轮上下文。
             # memory_reply 只记账，绝不交给 speak，避免重复发送或暴露工具日志。
-            remembered = thought.memory_reply(where=where) if inbox_ids else thought.memory_reply()
+            # Legacy adapters without tool records may still expose a no-argument hook.
+            remembered = (thought.memory_reply(where=where) if inbox_ids or isinstance(thought, brain.Thought)
+                          else thought.memory_reply())
             memory_items = [item for item in items if not item.get('muted')]
             if (remembered and memory_items and not any('合并转发' in item['inc']
                                        or '合并转发' in (item['inc'].get('引用') or {}) for item in items)
@@ -1741,13 +1771,12 @@ class Loop:
                 log.warning("本地私聊发送出错（%s）：%s", where_key, exc)
                 sent.status = "unknown"
                 return sent
-            if not receipt.get("ok"):
-                sent.status = receipt.get("status") or "blocked"
+            sent.status = _transport_status(receipt)
+            if sent.status != "confirmed":
                 if sent.status in {"blocked", "not_sent"}:
                     sent.submitted_text.clear()
                 log.warning("发送停止（%s）：%s", where_key, sent.receipt()["text"])
                 return sent
-            sent.status = "confirmed"
             sent.append(text)
             for record in (self.context.advisor.record_outgoing, self.context.plugins.run_on_outgoing):
                 try:
@@ -1788,10 +1817,10 @@ class Loop:
                 break
             except Exception:
                 ok = False
-            if not ok or isinstance(ok, dict) and not ok.get("ok"):
-                sent.status = ok["status"] if isinstance(ok, dict) else "unknown"
+            sent.status = _transport_status(ok)
+            if sent.status != "confirmed":
                 if isinstance(ok, dict) and ok.get('error_code') == 'qq_reply_invalid':
-                    sent.reply_error = ok['text']
+                    sent.reply_error = str(ok.get('text') or '')
                 if sent.status in {"blocked", "not_sent"}:
                     del sent.submitted_text[submission_count:]
                 log.warning("发送停止（%s）：%s", where_key, sent.receipt()["text"])
@@ -1853,11 +1882,10 @@ def speak_sync(where_key: str, text: str, *, split: bool = True, reply_to: str =
             break
         except Exception:
             ok = False
-        if not isinstance(ok, dict) or ok.get("ok") is not True or ok.get("status") != "confirmed":
-            status = ok.get("status") if isinstance(ok, dict) else None
-            sent.status = status if status in ("blocked", "not_sent", "rejected") else "unknown"
+        sent.status = _transport_status(ok)
+        if sent.status != "confirmed":
             if isinstance(ok, dict) and ok.get('error_code') == 'qq_reply_invalid':
-                sent.reply_error = ok['text']
+                sent.reply_error = str(ok.get('text') or '')
             if sent.status in {"blocked", "not_sent"}:
                 del sent.submitted_text[submission_count:]
             log.warning("发送停止（%s）：%s，已确认 %d 段", where_key, sent.status, len(sent))

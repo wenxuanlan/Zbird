@@ -1,6 +1,8 @@
 # Zbird
 
-> **[竹鸟 2.5.0 源码版](development/README.md)** 位于 `development/`，请先看[发布说明](development/RELEASE-2.5.md)。下文和根目录的 Windows 脚本只适用于历史 2.1 工程，不能用于启动 2.5。
+> **[2.6 开发源码](development/README.md)** · [工具审查](development/docs/竹鸟2.6工具审查.md) · [下载 2.5.0 源码版](https://github.com/wenxuanlan/Zbird/releases/tag/v2.5.0)
+>
+> 当前代码在 `development/`。下文和根目录的 Windows 脚本只适用于历史 2.1 工程，请勿混装。
 
 ## 历史版本 2.1
 

@@ -974,13 +974,13 @@ PACKAGE_SPEC = TOOLS["package_project"]
     "write_file",
     "新建（直接建，不覆盖）或覆盖文本文件；覆盖必须给当前 sha256（先 read_file）。原子写。",
     [Param("path", "string", "相对路径（父目录不存在会安全创建）", required=True),
-     Param("content", "string", "完整新内容（UTF-8，可为空，上限 2MiB）", required=False, default=""),
+     Param("content", "string", "完整新内容（UTF-8，明确传空串可清空，上限 2MiB）", required=True, allow_empty=True),
      Param("expected_sha256", "string", "覆盖时必填：当前文件 sha256；新建留空")],
     scope=_SCOPE,
     danger=True,
 )
 @_guard
-def write_file(path: str, content: str = "", expected_sha256: str = "") -> dict[str, Any]:
+def write_file(path: str, content: str, expected_sha256: str = "") -> dict[str, Any]:
     with _LOCK:
         _tick()  # 等锁期间预算可能到期，拿到锁先确认，别排到了还动手
         if not isinstance(content, str):
@@ -1030,14 +1030,14 @@ def write_file(path: str, content: str = "", expected_sha256: str = "") -> dict[
     "把文件里的一段旧字符串换成新的（默认必须唯一命中）；必须给当前 sha256。原子写。",
     [Param("path", "string", "相对路径", required=True),
      Param("old_string", "string", "要被替换的原文（非空）", required=True),
-     Param("new_string", "string", "替换成什么（可为空，等于删除这段）", required=False, default=""),
+     Param("new_string", "string", "替换成什么（明确传空串删除这段）", required=True, allow_empty=True),
      Param("expected_sha256", "string", "当前文件 sha256（先 read_file）", required=True),
      Param("replace_all", "bool", "为 true 才允许替换全部命中", default=False)],
     scope=_SCOPE,
     danger=True,
 )
 @_guard
-def edit_file(path: str, old_string: str, new_string: str = "", expected_sha256: str = "",
+def edit_file(path: str, old_string: str, new_string: str, expected_sha256: str = "",
               replace_all: bool = False) -> dict[str, Any]:
     with _LOCK:
         _tick()
@@ -1084,14 +1084,14 @@ def _prepare_edit(path: str, old_string: str, new_string: str, expected_sha256: 
     "只读预览字符串替换，与 edit_file 同样校验版本和唯一命中，返回 diff，不写文件。",
     [Param("path", "string", "相对路径", required=True),
      Param("old_string", "string", "要被替换的原文（非空）", required=True),
-     Param("new_string", "string", "替换内容（可为空）", default=""),
+     Param("new_string", "string", "替换内容（明确传空串删除这段）", required=True, allow_empty=True),
      Param("expected_sha256", "string", "当前文件 sha256", required=True),
      Param("replace_all", "bool", "允许替换全部命中", default=False)],
     scope=_SCOPE,
     danger=True,
 )
 @_guard
-def preview_file_edit(path: str, old_string: str, new_string: str = "", expected_sha256: str = "",
+def preview_file_edit(path: str, old_string: str, new_string: str, expected_sha256: str = "",
                       replace_all: bool = False) -> dict[str, Any]:
     with _LOCK:
         _tick()

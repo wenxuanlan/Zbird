@@ -25,7 +25,7 @@ _SOURCES_PARAM = Param(
     "surf 可以没有来源，那就照实说没记来源，不要硬编链接",
 )
 _TITLE_PARAM = Param("title", "string", "标题（≤200 字，可空）")
-_CONTENT_PARAM = Param("content", "string", "内容（必填，≤20000 字）")
+_CONTENT_PARAM = Param("content", "string", "内容（必填，≤20000 字）", required=True)
 
 
 def _when(ms: Any) -> str:

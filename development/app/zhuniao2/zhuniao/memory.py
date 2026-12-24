@@ -679,19 +679,16 @@ def forget(keyword: str, *, where_key: str = "", limit: int = 20) -> int:
     kw = str(keyword or "").strip()
     if len(kw) < 2:
         return 0
-    sql = "SELECT id FROM memories WHERE content LIKE ?"
-    params: list[Any] = [f"%{kw}%"]
+    # Literal text, not a LIKE pattern. Match and delete in a single statement.
+    sql = "SELECT id FROM memories WHERE instr(content, ?) > 0"
+    params: list[Any] = [kw]
     if where_key:
-        sql += " AND (where_key=? OR where_key='')"
+        sql += " AND where_key=?"
         params.append(where_key)
-    sql += " ORDER BY ts_ms DESC LIMIT ?"
+    sql += " ORDER BY ts_ms DESC, id DESC LIMIT ?"
     params.append(max(1, min(100, int(limit))))
-    ids = [int(r["id"]) for r in rows(sql, tuple(params))]
-    if not ids:
-        return 0
-    marks = ",".join("?" for _ in ids)
-    run(f"DELETE FROM memories WHERE id IN ({marks})", tuple(ids))
-    return len(ids)
+    with tx() as conn:
+        return conn.execute(f"DELETE FROM memories WHERE id IN ({sql})", tuple(params)).rowcount
 
 
 _included = ContextVar('automatic_recall_ids', default=None)

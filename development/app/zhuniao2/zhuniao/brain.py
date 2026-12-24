@@ -228,7 +228,7 @@ class Thought:
     # 这一轮模型只吐了思考链、没给正文（正文被 token 预算吃掉了）。
     # 这种文字**不能当她说的话发出去**——里面常是英文自问自答、还带着内部要求。
     reasoned_only: bool = False
-    # 话已经由工具发出去了（send_sticker/send_message 那些）：回合到此为止。
+    # 此输入已有工具外发：避免隐式补发，不影响后续思考和显式操作。
     spoke: bool = False
     # 被 checkpoint 主动叫停（自由活动到点/被喊停）：不是失败，别当成报错去休息。
     stopped: bool = False
@@ -243,11 +243,13 @@ class Thought:
             lines = []
             for call in self.calls:
                 name = str(call.get("name") or "")
-                if where and name == "send_message":
+                if where and name in {"send_message", "send_image", "send_sticker", "send_voice",
+                                      "send_file", "owner_push", "qq_forward"}:
                     # Keep the operation in shared history. Its confirmed body belongs
                     # only to its actual destination, not to the material we were reading.
                     receipt = call.get("raw")
-                    if not isinstance(receipt, dict) or receipt.get("where") != where:
+                    key = "目标" if name == "qq_forward" else "where"
+                    if not isinstance(receipt, dict) or receipt.get(key) != where:
                         continue
                 state = ("已受理" if call.get("video_job_id")
                          else "结果未知，勿重试" if call.get("error_code") == "qq_result_unknown"
@@ -2989,6 +2991,9 @@ class MainSession:
             if (state.complete and not source.notice and not source.kwargs.get('inbox_ids')
                     and not self._inbox and result.text and not result.error and not result.stopped):
                 snapshot = deepcopy(result)
+                # Same input only: an earlier tool round may already have sent.
+                # Never inherit another interrupted input's delivery state.
+                snapshot.spoke = self.receipts[source.id].spoke
                 snapshot.calls = deepcopy(result.calls[len(before.calls):])
                 snapshot.rounds = result.rounds - before.rounds
                 output = MainOutput(source.id, snapshot)

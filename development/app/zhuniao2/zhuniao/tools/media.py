@@ -234,7 +234,8 @@ def send_sticker(emotion: str = "", *, face_id: int | None = None,
     except Exception:
         warning += "（表情使用记账异常，勿重发。）"
     name = truncate(str(picked["summary"]) or Path(str(picked["local_file"])).name, 30)
-    return {"ok": True, "emitted": True, "text": f"发了张「{name}」。{warning}", "payload": {"id": picked["id"]}}
+    return {"ok": True, "emitted": True, "text": f"发了张「{name}」。{warning}",
+            "payload": {"id": picked["id"], "where": where_key}}
 
 
 @register(
@@ -287,8 +288,10 @@ def send_image(path: str, say: str = "", *, where: str = "", where_key: str = ""
         if error:
             error["text"] = "图片已确认；配话：" + error["text"] + warning
             error["emitted"] = True
+            error["payload"] = {**(error.get("payload") or {}), "where": where}
             return error
-    return {"ok": True, "emitted": True, "text": f"发了：{p.name}" + (f"（配：{truncate(say, 40)}）" if say else "") + warning}
+    return {"ok": True, "emitted": True, "payload": {"where": where},
+            "text": f"发了：{p.name}" + (f"（配：{truncate(say, 40)}）" if say else "") + warning}
 
 
 @register(
