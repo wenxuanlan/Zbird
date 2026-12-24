@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from .. import __version__
+
 import json
 import re
 import time
@@ -186,7 +188,7 @@ def system() -> dict[str, Any]:
     """路径、版本、表、脚本、端口 —— 出问题时第一个要看的地方。"""
     p = get_paths()
     return _ok(
-        版本="2.0.0",
+        版本=__version__,
         时间=_now_text(),
         路径={
             "根": str(p.root),
@@ -1915,7 +1917,7 @@ def backup_get(scope: str = Query("轻")) -> Any:
         tables[t] = _rows(f"SELECT {columns} FROM {t}{lim if t in ('messages', 'turns') else ''}")
     data = {
         "竹鸟备份": {
-            "版本": "2.0.0",
+            "版本": __version__,
             "轻重": "全量" if 全 else "轻装",
             "时间": _now_text(),
             **tables,

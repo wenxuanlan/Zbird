@@ -297,6 +297,7 @@ def test_real_main_runtime_only_delivers_current_once(zb_db, monkeypatch):
 
 @pytest.mark.parametrize("change", ["pause", "edit", "self-edit", "other"])
 def test_late_tool_only_runs_on_current_revision(zb_db, monkeypatch, change):
+    from catalog_helpers import directory, schemas_by_name
     from test_daily_impressions_runtime import reply
     enable()
     clock = [at("16T14:00")]
@@ -307,7 +308,11 @@ def test_late_tool_only_runs_on_current_revision(zb_db, monkeypatch, change):
     mark = ("intentions", dict(action="save", expected_revision=0, record={"body": "合成动作"}))
     def model(messages, **kwargs):
         calls.append(messages)
-        if len(calls) > 1:
+        if len(calls) == 1:
+            assert "intentions" in directory(messages)
+            return reply(calls=[("load_tools", {"names": ["intentions"]})])
+        assert "intentions" in schemas_by_name(kwargs["tools"])
+        if len(calls) > 2:
             return reply("结束")
         if change == "self-edit":
             edit = ("intentions", dict(action="save", expected_revision=1,
@@ -328,4 +333,4 @@ def test_late_tool_only_runs_on_current_revision(zb_db, monkeypatch, change):
     assert statuses() == ["seen"] and not autonomy_state.load()["inflight"]
     assert intentions.get(row["id"])["revision"] == (1 if change == "other" else 2)
     assert intentions.listing()["total"] == (3 if change == "other" else 2)
-    assert len(calls) == (2 if change == "other" else 1)
+    assert len(calls) == (3 if change == "other" else 2)

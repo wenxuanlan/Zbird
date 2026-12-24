@@ -163,9 +163,8 @@ def bind_task(tid):
 
 
 @contextmanager
-def notice_selection():
-    # Private to one choose() decision including preview rounds.
-    costs = {}
+def notice_selection(costs):
+    # 同一批通知的预览及工具续轮沿用同一份计量。
     token = _selection.set(costs)
     try:
         yield costs
@@ -190,7 +189,7 @@ def _work_run():
 
 @contextmanager
 def request_scope(request_id=""):
-    """提交的意向页仅关联当前执行来源的第一次 HTTP；准备失败不产生请求事实。"""
+    """提交的意向页仅关联本批意向的第一次 HTTP；准备失败不产生请求事实。"""
     ctx = execution.current()
     link = None
     if ctx is not None and isinstance(request_id, str) and re.fullmatch('[0-9a-f]{32}', request_id):

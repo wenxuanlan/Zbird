@@ -215,7 +215,12 @@ def _video_observation(payload: dict) -> list[dict]:
     if not delegated and (context is None or context.memory_scope != 'session' or token is None):
         raise GateClosed('current inbound operation required for video observation')
 
+    from .video_jobs import BACKGROUND
+    job = BACKGROUND.get()
+
     def check():
+        if job and not context.permits(job.spec):
+            raise GateClosed('background video permission revoked or missing')
         if delegated:
             from .tools import TOOLS
             if not any(context.grants.get(name) is TOOLS.get(name) and

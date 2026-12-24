@@ -382,12 +382,12 @@ def test_real_work_followup_next_step_reaches_wire_before_consumed(monkeypatch):
     run(check())
 
 
-def test_real_explicit_source_selection_continues_task_without_replaying_input(monkeypatch):
+def test_real_interruption_continues_task_without_replaying_input(monkeypatch):
     from zhuniao import work_runs
     async def check():
         host = MainRuntime(); host.start(OutboundGate('service'))
         entered, release = threading.Event(), threading.Event()
-        wires, actions, source_ids = [], [], {}
+        wires, actions = [], []
         spec = ToolSpec('finish_task', '', lambda: None)
         from zhuniao import work_authorization
         from zhuniao.textutil import now_ms
@@ -395,21 +395,14 @@ def test_real_explicit_source_selection_continues_task_without_replaying_input(m
             tools=['finish_task'], expires_ms=now_ms() + 60000)
         task = work_runs.enqueue(owner='owner', session_id='work', goal='continue actual task',
             tid='explicit-task', grant_id=grant['id'])
-        original_submit = host._session.submit
-        def submit(text, **kwargs):
-            identity = original_submit(text, **kwargs)
-            source_ids[kwargs['context'].actor] = identity
-            return identity
-        host._session.submit = submit
         def model(messages, **kwargs):
             wires.append((execution.current().actor, copy.deepcopy(messages)))
             if len(wires) == 1:
                 entered.set(); assert release.wait(5)
                 return reply('obsolete, must not send')
             if len(wires) == 2:
-                value = reply(calls=[('switch', 'select_execution_source')])
-                value['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = __import__('json').dumps({'source_id': source_ids['owner']})
-                return value
+                assert 'select_execution_source' not in str(kwargs['tools'])
+                return reply('收到插话')
             if len(wires) == 3:
                 return reply(calls=[('finish', 'finish_task')])
             return reply('no_reply')
@@ -419,11 +412,14 @@ def test_real_explicit_source_selection_continues_task_without_replaying_input(m
             return {'ok': True, 'text': 'task genuinely completed', 'payload': None}
         rt = autonomous(host, monkeypatch, model)
         monkeypatch.setattr(rt, '_deps', lambda: deps(model, dispatch))
-        one = asyncio.create_task(autonomy_thought(rt, ctx('owner', {'finish_task': spec})))
+        from dataclasses import replace
+        owner = replace(ctx('owner', {'finish_task': spec}), id=task['id'])
+        one = asyncio.create_task(autonomy_thought(rt, owner, purpose='干活'))
         await until(entered.is_set)
         two = asyncio.create_task(host.submit_wait('QQ_INSERT', context=ctx('qq'), dependencies=deps(model)))
         await until(lambda: host.status()['pending'] == 2)
         release.set(); await asyncio.gather(one, two)
+        assert two.result().text == '收到插话' and not one.result().error
         assert [actor for actor, _ in wires] == ['owner', 'qq', 'owner', 'owner']
         assert actions == ['owner'] and work_runs.get(task['id'])['status'] == 'completed'
         # Original task input is one history entry, not a restored current/pending prompt.

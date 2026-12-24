@@ -292,7 +292,7 @@ export function cachePercent(value: unknown): string {
 }
 
 const usageKinds = [
-  ['notice', '选窗与预览'], ['chat', '聊天与工具轮'], ['work', '后台执行'],
+  ['notice', '收件提醒与预览'], ['chat', '聊天与工具轮'], ['work', '后台执行'],
   ['impression', '记忆印象'], ['health', '连通性体检'], ['other', '其他模型请求'],
 ] as const;
 
@@ -370,7 +370,7 @@ function AutonomyDetail({ data }: { data: Row }) {
       {row.event_id && <> · 事件 <code>{row.event_id}</code></>}
     </>)}
     {list('事件与处置', data.events, '没有触发记录', row => <>
-      <strong>{decision(row)}</strong>{row.chat && ' · 聊天窗口'}
+      <strong>{decision(row)}</strong>{row.chat && ' · 聊天记录'}
       {' · 事件 '}<code>{row.event_id}</code> · 条件 <code>{row.condition_id}</code>
       {row.batch_id && <> · 批次 <code>{row.batch_id}</code></>}
       {row.submitted_ms != null && <> · 提交标记 {ts(row.submitted_ms)}{row.submitted_ms < data.cutoff_ms && '（提交时间超出计量范围）'}</>}

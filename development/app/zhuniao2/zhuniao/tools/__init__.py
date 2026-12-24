@@ -389,7 +389,10 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
         reading_skill = spec is skills.SPEC and call_args.get("action") in (
             "find", "read", "test", "history", "guide", "runs", "status")
         reading_space = spec is spaces.SPEC and call_args.get("action") in ("list", "read", "guide")
-        if name not in observed and not (reading_intention or reading_observation
+        reading_video = name in ('video_status', 'video_context', 'video_transcript') and spec.handler is getattr(video, name)
+        reading_history = ((name == 'read_context_archive' and spec.handler is work_context.read_context_archive)
+                           or (name == 'recent_chat' and spec.handler is media.recent_chat))
+        if name not in observed and not (reading_intention or reading_observation or reading_video or reading_history
                                          or reading_skill or reading_space or spec is method_guides.SPEC
                                          or spec is task_tools.PROGRESS_SPEC):
             from .. import task_delivery, task_scene, work_runs

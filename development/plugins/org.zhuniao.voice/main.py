@@ -189,13 +189,15 @@ class Voice:
                     audio.extend(chunk)
         return bytes(audio)
 
-    def send_voice(self, text: str, *, group_id: str = "", where_key: str = "") -> dict:
+    def send_voice(self, text: str, *, group_id: str = "", where: str = "", where_key: str = "") -> dict:
         from zhuniao import execution, qq
         from zhuniao.outbound_gate import GateClosed, current_operation
         from zhuniao.tools import media
 
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
             return {"ok": False, "text": f"语音文本需为 1-{MAX_TEXT} 字，本次未提交。"}
+        if where and group_id != "":
+            return {"ok": False, "error_code": "invalid_where", "text": "where 与 group_id 只指定一个。"}
         if group_id != "":
             # 显式指定群时只认严格数字字符串；目标与记账键都用解析后的规范 id。
             gid = qq._strict_id(group_id) if isinstance(group_id, str) else None
@@ -203,9 +205,12 @@ class Voice:
                 return {"ok": False, "error_code": "invalid_where", "text": "群号无效，本次未提交。"}
             kind, target_id, where_key, local = "group", gid, f"group:{gid}", False
         else:
+            where_key, error = media._media_address(where, where_key)
+            if error:
+                return error
             local = qq.is_local(where_key)
             if local:
-                # 未指定目标且当前会话就是本地私聊：合成后走本地字节通道，不碰 QQ。
+                # 本地私聊目标：合成后走本地字节通道，不碰 QQ。
                 kind, target_id = "local", None
             else:
                 kind, target = qq.split_where(where_key)
@@ -310,18 +315,19 @@ def create(ctx):
     plugin = Voice(ctx)
     ctx.register_tool(
         "send_voice",
-        "把一段话用本机 GPT-SoVITS 固定声音合成语音并发到当前会话；也可用 group_id 从私聊"
-        "指定发到某个群，不填 group_id 就发当前会话。按对话需要选用；"
+        "把一段话用本机 GPT-SoVITS 固定声音合成语音。用 where 明确指定收件人；也可单独用 group_id 指定群号。按对话需要选用；"
         "支持当前桌面私密对话 local:desktop，此时 group_id 留空；须语音插件已启用、配置完整且本机服务可用。"
         "成功后不要重复发送同一正文，结果未知不得重试。",
         [{"name": "text", "type": "string", "required": True,
           "description": f"要读出来的话，1-{MAX_TEXT} 字，原样合成，不截断"},
+         {"name": "where", "type": "string", "required": False,
+          "description": "收件地址 group:群号、private:QQ号 或 local:desktop"},
          {"name": "group_id", "type": "string", "required": False,
-          "description": "可选：要发到的 QQ 群号，纯数字；不填就发当前会话"}],
+          "description": "目标 QQ 群号，纯数字；与 where 二选一"}],
         plugin.send_voice,
         scope="语音",
         # 主人已明确授权把语音发送开放给普通用户：不做危险工具批准，
-        # 发送目标（当前会话 / 显式 group_id）与门禁、预算逻辑都不变。
+        # 发送门禁、预算逻辑不变。
         danger=False,
     )
     return plugin

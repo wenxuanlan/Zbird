@@ -257,7 +257,7 @@ export function Intentions({ target }: { target?: string } = {}) {
       <details className="mb-4 text-sm leading-6">
         <summary className="text-leaf">意向和观察怎么用？</summary>
         <p>想做一本花历，先新增意向。不设条件也能回看，但不会自动到期；答应替人交付时，另到<a href="#tasks">任务现场</a>跟进。</p>
-        <p>想在指定时间再想起，就添加时间条件。人物或语境条件只看打开窗口后展示的新消息。开启意向唤醒后，命中只提供线索，不保证发消息。</p>
+        <p>想在指定时间再想起，就添加时间条件。人物或语境条件只看主动完整查阅的新消息。开启意向唤醒后，命中只提供线索，不保证发消息。</p>
         <p>想等花期表更新，先给意向添加事件并保存，再新增观察，绑定事件、固定来源和间隔。试跑不等于登记。保存后通常在首次成功时建立基线，之后结果改变才提示。</p>
         <p className="flex flex-wrap gap-x-4">工具说明：
           <a href="#tools?name=intentions">保存与修订意向</a>

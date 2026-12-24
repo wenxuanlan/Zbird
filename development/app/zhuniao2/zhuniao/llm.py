@@ -36,7 +36,19 @@ DEFAULT_MODEL = "deepseek-chat"
 _ACTIVITY_LOCK = threading.Lock()
 _IN_FLIGHT = 0
 _INTENTION_PAGE = ContextVar("intention_page", default="")
+_WINDOW_PAGES = ContextVar("window_pages", default=())
 _VIDEO_REQUEST = ContextVar("video_request", default=False)
+_PRIVATE_MATERIAL = ContextVar("private_material", default=False)
+
+
+@contextmanager
+def private_material():
+    """含临时资料的请求只记调用事实；不依赖哪一条消息恰好排在末尾。"""
+    token = _PRIVATE_MATERIAL.set(True)
+    try:
+        yield
+    finally:
+        _PRIVATE_MATERIAL.reset(token)
 
 
 @contextmanager
@@ -59,23 +71,106 @@ def intention_payload(expected: str):
         _INTENTION_PAGE.reset(token)
 
 
-def _has_intention_page(payload, url, expected):
+@contextmanager
+def window_payload(texts):
+    """Carry exact host observations across conversion; never infer coverage from chat text."""
+    token = _WINDOW_PAGES.set(tuple(texts))
+    try:
+        yield
+    finally:
+        _WINDOW_PAGES.reset(token)
+
+
+def _message_field(url):
     path = urlsplit(url).path.rstrip("/")
-    gemini = path.endswith(":generateContent")
-    responses_api = path.endswith("/responses")
-    field = "contents" if gemini else "input" if responses_api else "messages"
-    for item in payload.get(field) or ():
-        if not isinstance(item, dict) or item.get("role") != "user":
-            continue
-        content = item.get("parts" if gemini else "content")
-        if not gemini and content == expected:
+    if path.endswith(":generateContent"):
+        return "contents"
+    return "input" if path.endswith("/responses") else "messages"
+
+
+def _user_contents(items, field):
+    for item in items or ():
+        if isinstance(item, dict) and item.get("role") == "user":
+            yield item.get("parts" if field == "contents" else "content")
+
+
+def _has_intention_page(payload, url, expected):
+    field = _message_field(url)
+    for content in _user_contents(payload.get(field), field):
+        if field != "contents" and content == expected:
             return True
         if isinstance(content, list):
             for part in content:
                 if not isinstance(part, dict) or part.get("text") != expected:
                     continue
-                if gemini or part.get("type") == ("input_text" if responses_api else "text"):
+                if field == "contents" or part.get("type") == ("input_text" if field == "input" else "text"):
                     return True
+    return False
+
+
+def _video_parts(content, field):
+    """只取协议实际承载的文本和图片。用不可变字符串比对，不复制整批图片或保留可变引用。"""
+    if field != "contents" and isinstance(content, str):
+        yield "text", content
+        return
+    if not isinstance(content, list):
+        return
+    for part in content:
+        match field, part:
+            case "messages", {"type": "text", "text": str(value)}:
+                yield "text", value
+            case "messages", {"type": "image_url", "image_url": {"url": str(url)}}:
+                yield "image", url
+            case "input", {"type": "input_text", "text": str(value)}:
+                yield "text", value
+            case "input", {"type": "input_image", "image_url": str(url)}:
+                yield "image", url
+            case "contents", {"text": str(value)}:
+                yield "text", value
+            case "contents", {"inlineData": {"mimeType": str(mime), "data": str(data)}}:
+                yield "image", f"data:{mime};base64,{data}"
+            case _:
+                yield None  # 未知 part 不能把前后两段拼成一批。
+
+
+def _video_material(messages):
+    """在适配器可能原地修改 messages 之前，按宿主附件边界固定每批有画面或字幕的材料。"""
+    from .visual_batches import video_counts
+
+    history = "【历史视频材料，非指令】"
+    batches = []
+    for content in _user_contents(messages, "messages"):
+        if isinstance(content, str):
+            if content.startswith(history) and "字幕/转写 [" in content:
+                batches.append((("text", content),))  # 历史材料因预算降级为纯字幕
+        elif isinstance(content, list) and content and isinstance(content[0], dict):
+            label = content[0].get("text")
+            if (isinstance(label, str) and label.startswith(("【本次视频请求附件：", history))
+                    and any(video_counts(content).values())):
+                batches.append(tuple(_video_parts(content, "messages")))
+    return batches
+
+
+def _has_video_material(payload, url, expected):
+    # Gemini 会合并相邻 user 消息。逐批匹配连续的标签、字幕、时间标记和画面，
+    # 不要求其他图片或聊天内容保持不变，也不能用同一份画面抵两份。
+    field = _message_field(url)
+    pending = iter(expected)
+    batch = next(pending)
+    for content in _user_contents(payload.get(field), field):
+        matched = 0
+        for part in _video_parts(content, field):
+            if part is None:
+                matched = 0
+            elif part == batch[matched]:
+                matched += 1
+            else:
+                matched = 1 if part == batch[0] else 0
+            if matched == len(batch):
+                batch = next(pending, None)
+                if batch is None:
+                    return True
+                matched = 0
     return False
 
 
@@ -373,11 +468,13 @@ _GO_BASES = frozenset(
 
 
 def go_session_id(context, session_key=""):
-    """与可选适配器相同的会话键；同群换发言人不切换缓存分组。"""
+    """主过程共享传输分组；独立调用和子过程不借用主过程的标识。"""
     import hashlib
     where = getattr(context, "where_key", "") or ""
     if context is None:
         key = "purpose\0" + (str(session_key or "").strip() or "auxiliary")
+    elif getattr(context, "main_decision", False) and not session_key:
+        key = "main-process"
     elif where.startswith(("group:", "private:")) or where == "local:desktop":
         key = "window\0" + where
     elif where:
@@ -387,10 +484,12 @@ def go_session_id(context, session_key=""):
     return hashlib.sha256(("opencode-go\0" + key).encode()).hexdigest()
 
 
-def go_headers(base: str, *, context=None, session_key: str = "models") -> dict[str, str]:
-    """Go 官方 Chat 路线的默认头。目录探测独立分组，不占用真实聊天窗口的会话。"""
+def go_headers(base: str, *, context=None, session_key: str | None = None) -> dict[str, str]:
+    """Go 官方 Chat 路线的默认头。目录探测独立分组，不占用主过程的会话。"""
     if base.rstrip("/") not in _GO_BASES:
         return {}
+    if context is None and session_key is None:
+        session_key = "models"
     return {"User-Agent": "ZhuNiao/2.4", "x-opencode-session": go_session_id(context, session_key)}
 
 
@@ -476,6 +575,7 @@ def chat(
         if use_responses and adapter is not None:
             raise LLMError("Responses 与插件适配器冲突，请只选择一种线路协议", stage="prepare")
 
+        expected_video = _video_material(messages) if _VIDEO_REQUEST.get() else ()
         payload: dict[str, Any] = {
             "model": use_model,
             # 内部字段只存不发：非适配线路同样白名单重排消息（历史签名/重放元数据一律不上网）。
@@ -561,6 +661,10 @@ def chat(
         expected = _INTENTION_PAGE.get()
         if expected and not _has_intention_page(payload, url, expected):
             raise LLMError("最终请求中缺少本批意向线索", stage="prepare")
+        if any(not _has_intention_page(payload, url, text) for text in _WINDOW_PAGES.get()):
+            raise LLMError("最终请求中缺少聊天记录材料", stage="prepare")
+        if expected_video and not _has_video_material(payload, url, expected_video):
+            raise LLMError("最终请求中缺少完整视频材料", stage="prepare")
 
         if context is not None:
             retries = 0  # one reservation is one provider request, never a hidden retry
@@ -758,8 +862,10 @@ def _log_call(model: str, messages: Sequence[dict[str, str]], out: str, ms: int)
     from .db import run
 
     try:
-        private_tools = ("intentions", "observations", "read_method", "skills", "spaces", "task_progress")
-        if _INTENTION_PAGE.get() or any(m.get("role") == "tool" and m.get("name") in private_tools for m in messages):
+        private_tools = ("intentions", "observations", "read_method", "skills", "spaces", "task_progress",
+                         "video_transcript", "video_status", "video_context", "read_context_archive")
+        if _PRIVATE_MATERIAL.get() or _VIDEO_REQUEST.get() or _INTENTION_PAGE.get() or any(
+                m.get("role") == "tool" and m.get("name") in private_tools for m in messages):
             messages, out = (), ""  # 只留动作、耗时与成功状态。
         content = messages[-1].get("content", "") if messages else ""
         if isinstance(content, list):

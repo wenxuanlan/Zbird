@@ -78,7 +78,7 @@ def gemini_url(model: str) -> str:
 def go_session_id(context: Any, session_key: str = "") -> str:
     """稳定的 x-opencode-session：sha256 后不可反查，且绝不把 QQ/会话串混在一起。
 
-    真实聊天按窗口稳定分组，其他执行按来源，空 where_key 的子任务用 context.id。
+    主过程共享分组，独立请求按原有上下文，空 where_key 的子任务用 context.id。
     没有上下文：按 purpose（health/advisor/……，默认 auxiliary）分组。
     ponytail: 无上下文的同类调用共用 auxiliary 会话；要更细分就由 chat 传 session_key。
     """
@@ -86,7 +86,9 @@ def go_session_id(context: Any, session_key: str = "") -> str:
     if context is not None:
         actor = str(getattr(context, "actor", "") or "")
         where_key = str(getattr(context, "where_key", "") or "")
-        if where_key.startswith(("group:", "private:")) or where_key == "local:desktop":
+        if getattr(context, "main_decision", False) and not session_key:
+            material = "opencode-go\0main-process"
+        elif where_key.startswith(("group:", "private:")) or where_key == "local:desktop":
             material = f"opencode-go\x00window\x00{where_key}"
         elif where_key:
             material = f"opencode-go\x00context\x00{actor}\x00{where_key}"

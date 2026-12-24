@@ -119,16 +119,14 @@ def test_second_budget_check_still_counts_pending_prompt_and_keeps_identical_use
         session.close()
 
 
-@pytest.mark.parametrize('select_pending', [False, True])
-def test_other_source_cannot_submit_pending_activity_by_preparing_alongside_it(select_pending):
+@pytest.mark.parametrize('next_activity', [False, True])
+def test_other_source_cannot_submit_pending_activity_by_preparing_alongside_it(next_activity):
     session = brain.MainSession()
     prompt = '尚未轮到的活动'
     requests = []
 
     def model(messages, **kwargs):
         requests.append(str(messages))
-        if len(requests) == 1 and select_pending:
-            return reply(calls=[('select_execution_source', {'source_id': 'parked'})])
         return reply('已处理')
 
     try:
@@ -141,8 +139,11 @@ def test_other_source_cannot_submit_pending_activity_by_preparing_alongside_it(s
         assert requests[0].count('来信记忆') == 1
         assert '停放记忆' not in requests[0] and '停放引用' not in requests[0]
         assert prompt not in str(work_context.load_shared())
-        if select_pending:
-            assert not first.idle and session.advance().idle
+        if next_activity:
+            assert first.idle and not session._snapshot()
+            session.submit(prompt, event_id='next-activity', context=activity(), **options(
+                prompt, model, memory_block='停放记忆', reference='停放引用'))
+            assert session.advance().idle
             assert len(requests) == 2 and requests[1].count(prompt) == 1
             assert requests[1].count('停放记忆') == requests[1].count('停放引用') == 1
             assert str(work_context.load_shared()['messages']).count(prompt) == 1

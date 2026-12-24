@@ -625,6 +625,10 @@ class Runtime:
                     return 1.0
             if self._activity_left_s(state) <= _MIN_NEW_TURN_S:
                 return min(1.0, self._activity_left_s(state))
+            # 忙时不为即将退让的定时机会组装提示、开启预算或写活动状态。
+            available = getattr(self._loop.main_runtime, "activity_available", None)
+            if available is not None and not available():
+                return free_activity.TICK_ACTIVE_S
             await self._step(state)
             return free_activity.TICK_ACTIVE_S
 
@@ -799,7 +803,7 @@ class Runtime:
             return ordinary
 
         def on_request_submitted(request: Any) -> None:
-            # 仅本来源实际进入共同模型请求的跟进才消费，与当前执行来源无关。
+            # 跟进确实随原任务进入主会话请求才消费。
             if not work:
                 return
             with self._lock, db.tx():
@@ -841,7 +845,7 @@ class Runtime:
                 run = work_runs.get(context.id) or {}
                 if run.get("origin") in ("chat", "management"):
                     if (run["owner"], run["source_where"]) != (context.actor, context.where_key):
-                        return brain.Thought(error="任务与当前执行来源不符")
+                        return brain.Thought(error="任务与登记的委托人或会话不符")
 
                     def work_brief() -> str:
                         try:
@@ -961,8 +965,7 @@ class Runtime:
         activity_brief.submitted = submitted
         activity_brief.observe = review.observe
 
-        convo = [{"role": "system", "content": self._system_text(state, context)},
-                 {"role": "user", "content": prompt}]
+        convo = self._activity_messages(prompt)
         check = self._checkpoint(stop_at_ms=state.get("deadline_ms"),
                                  session_key=str(state.get("session_key") or ""))
         yield_at = self._monotonic() + _WORK_BUDGET_S
@@ -973,7 +976,7 @@ class Runtime:
                 if stage in ("model", "activity_submit") and self._activity_left_s(self._activity_state()) <= _MIN_NEW_TURN_S:
                     raise brain.ThinkStopped("自由活动即将截止，等待收尾")
                 return True
-            # 只在完整工具组之后交回调度。视频等待仍不占用这段时间。
+            # 只在完整工具组之后交回调度。只排除同步占用的等待；后台视频取材不暂停活动时钟。
             if self._monotonic() >= yield_at + context.budget.suspended_seconds:
                 raise brain.ThinkStopped("自由活动分段交接")
             return True
@@ -1195,20 +1198,12 @@ class Runtime:
     def _work_system(self, run: dict[str, Any], context: execution.ExecutionContext,
                      goal: str) -> str:
         if run.get("origin") in ("chat", "management"):
-            # 主宿主按当前选中的来源组装人格；原任务只补充工作规则，不另造预授权。
+            # 主宿主统一组装人格；原任务只补充工作规则，不另造预授权。
             return ("【干活】沿用原任务归属和当前工具权限，按现行约定推进，已做过的事不重复。\n"
                     "等待时不要忙轮询。模型提交的证据不等于独立机器验证。\n"
                     f"现在 {free_activity.time_text(self._now())}（{free_activity.timezone_name()}）。\n"
                     + _WORK_RULES)
-        extra = _WORK_SYSTEM + self._work_scope(run)
-        try:
-            with execution.bind(context):
-                return brain.compose_system(where_key=str(run.get("session_id") or ""),
-                                            uid=f"{_ACTIVITY_OWNER}:{run.get('owner') or ''}",
-                                            query=goal, include=("身份", "规则", "状态", "风格"),
-                                            purpose="干活", extra=extra)
-        except Exception:  # noqa: BLE001 - 人格组装失败也要能干活
-            return extra
+        return _WORK_SYSTEM + self._work_scope(run)
 
     def _work_prompt(self, run: dict[str, Any]) -> str:
         if run.get("origin") in ("chat", "management"):
@@ -1501,8 +1496,7 @@ class Runtime:
         prompt = ("【自由活动收尾】时间到了。只做收尾，在剩余保护时间内：\n"
                   "仅根据已有上下文总结结果；活动已截止，不再调用任何工具。\n"
                   "最后用一句中文（不超过 40 字）告诉主人这次做了什么。")
-        convo = ([{"role": "system", "content": self._system_text(state, context)}]
-                 + [{"role": "user", "content": prompt}])
+        convo = self._activity_messages(prompt)
         thought = None
         op: asyncio.Task | None = None
         token = self._gate.new_operation() if self._gate is not None else None
@@ -1662,7 +1656,13 @@ class Runtime:
                     brief += "\n" + guide
         return brief
 
+    @staticmethod
+    def _activity_messages(prompt):
+        # MainSession already builds persona, permissions, time and the current purpose.
+        return [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": prompt}]
+
     def _system_text(self, state: dict[str, Any], context: execution.ExecutionContext | None = None) -> str:
+        """独立查看完整提示用。主循环只接收 _activity_messages 中的活动规则。"""
         goal = (state.get("goal") or "").strip()
         try:
             # 绑上这一轮真要用的 context：提示词里「有没有文件工具/怎么用」才是真的，

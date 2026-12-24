@@ -6,6 +6,7 @@ import threading
 from types import SimpleNamespace as NS
 
 import pytest
+from catalog_helpers import capabilities, schemas_by_name
 
 from zhuniao import brain, config, db, execution, face_pool, loop, message_provenance as mp, work_context
 from zhuniao.app_context import legacy_context
@@ -21,12 +22,54 @@ def item(where='group:51', n=1, at=False, text='BODY'):
 
 
 def reply(action='', where='', text=''):
-    calls = [] if not action else [dict(id='w', type='function', function=dict(name='chat_window',
+    calls = [] if not action else [dict(id='w', type='function', function=dict(name='chat_inbox',
         arguments=json.dumps(dict(action=action, where=where))))]
     return {'choices': [{'message': {'content': text, 'tool_calls': calls}}]}
 
 
-def test_metadata_merge_modes_restart_and_unfinished(zb_db):
+def say(where, text):
+    from test_daily_impressions_runtime import reply as tools_reply
+    return tools_reply(calls=[('send_message', dict(where=where, text=text)), ('no_reply', {})])
+
+
+def notice(w, model):
+    session = brain.MainSession()
+    session.windows = w
+    deps = NS(config=config.get_config(), chat=model, dispatch=call_spec,
+              compose=lambda text, **kw: [dict(role='system', content='fixed'), dict(role='user', content=text)])
+    ctx = execution.service_context('window-notice', NOTICE, names={'recent_chat', 'current_time'})
+    try:
+        session.submit('', context=ctx, window_notice=True, automatic_recall=False, dependencies=deps)
+        for _ in range(6):
+            step = session.advance()
+            assert not step.output
+            if step.idle:
+                return step.settled[0].thought
+        pytest.fail('notification did not settle')
+    finally:
+        session.close()
+
+
+def test_notice_is_full_main_request_with_progress_and_no_implicit_speech(zb_db):
+    w = ChatWindows()
+    w.receive([item(n=1, text='OPENED'), item(n=2, text='UNREAD')])
+    w.seen([1])
+    requests = []
+    def model(messages, **kw):
+        requests.append(messages)
+        assert {s['function']['name'] for s in kw['tools']} == {'chat_inbox', 'recent_chat', 'current_time'}
+        if len(requests) == 1:
+            from test_daily_impressions_runtime import reply as tool_reply
+            return tool_reply(calls=[('current_time', {})])
+        return reply('read', 'group:51')
+    result = notice(w, model)
+    assert not result.error and len(requests) == 2
+    assert all('OPENED' in str(req) and 'UNREAD' not in str(req) for req in requests)
+    assert any(m.get('name') == 'current_time' for m in requests[1])
+    assert w.pending_read() == 'group:51' and w.unread()[0]['n'] == 1
+
+
+def test_metadata_merge_one_shot_restart_and_unfinished(zb_db):
     w = ChatWindows()
     w.receive([item(n=i, at=i == 7) for i in range(100)])
     w.receive([item('private:120', n=20)])
@@ -36,11 +79,11 @@ def test_metadata_merge_modes_restart_and_unfinished(zb_db):
     calls = []
     def choose(messages, **kw):
         calls.append(json.dumps(messages))
-        return reply('open', 'group:51')
-    w.choose(choose, lambda: None, brain.Thought())
+        return reply('read', 'group:51')
+    notice(w, choose)
     assert w.costs()['notice']['attempts'] == w.costs()['notice']['missing_cached'] == 1
     assert len(calls) == 1 and 'AUTHOR' not in calls[0] and 'BODY' not in calls[0]
-    assert w.notices() == [] and w.direct(w.unread()) == 'group:51'
+    assert w.notices() == [] and w.pending_read() == 'group:51'
     assert 'BODY' in w.act(dict(action='preview', where='private:120'))
     assert not w.history('private:120')
     w.receive([item('private:120', n=20)])
@@ -52,20 +95,17 @@ def test_metadata_merge_modes_restart_and_unfinished(zb_db):
     w.settle([3], processed=True, delivery='processed_without_send')
     w2 = ChatWindows()
     w2.start(lambda: None, lambda k: True)
-    assert w2.main == 'group:51' and w2.watching == {'private:120'}
+    assert not w2.pending_read() and len(w2.unread()) == 2
     assert w2.take('group:51')[0]['inbox_id'] == 2
     assert all(i['credential'] is None and i['restored'] for i in w2.take('group:51'))
     assert w2.history('group:51', before=4, unfinished=True)[0]['delivery'] == 'unknown'
     assert w2.history('group:51', before=3)[0]['id'] == 1
-    w2.act(dict(action='mode', mode='quiet'))
-    assert not w2.direct(w2.unread()) and not w2.notices()
-    w2.act(dict(action='mode', mode='focus'))
-    assert w2.direct(w2.unread()) == 'group:51' and not w2.notices()
-    w2.act(dict(action='mode', mode='chat'))
-    assert w2.direct(w2.unread()[1:]) == 'private:120'
+    assert w2.notices()[0]['where_key'] == 'private:120'
+    w2.act(dict(action='read', where='private:120'))
+    assert w2.pending_read() == 'private:120'
 
 
-def test_projection_keeps_tool_groups_separate():
+def test_projection_preserves_complete_tool_groups_across_windows():
     messages = []
     for i, where in enumerate(('group:1', 'private:1')):
         source = dict(where_key=where)
@@ -74,8 +114,8 @@ def test_projection_keeps_tool_groups_separate():
                      dict(role='tool', content=where, tool_call_id=str(i)),
                      dict(role='user', content='memory '+where, _transient=True, _window_owner=where)]
     view = list(project(messages, 'group:1', 'event', ''))
-    assert brain._persistable(view) and len(view) == 3 and 'private:1' not in str(view)
-    assert not list(project(messages, 'local:task', 'event', ''))
+    assert brain._persistable(view) and view == messages
+    assert list(project(messages, 'local:task', 'event', '')) == view
 
 
 def test_new_messages_in_flight_and_no_repeated_idle_charge(zb_db):
@@ -85,23 +125,21 @@ def test_new_messages_in_flight_and_no_repeated_idle_charge(zb_db):
     def broken(messages, **kw):
         calls.append(kw)
         raise RuntimeError('offline')
-    with pytest.raises(RuntimeError):
-        w.choose(broken, lambda: None, brain.Thought())
-    w.choose(broken, lambda: None, brain.Thought())
+    assert notice(w, broken).error
+    assert not notice(w, broken).error
     assert len(calls) == 1 and len(w.notices()) == 1
     w.receive([item(n=7)])
     def model(messages, **kw):
         w.receive([item(n=8)])
         return reply(text='略过')
-    w.choose(model, lambda: None, brain.Thought())
+    notice(w, model)
     assert w.notices()[0]['n'] == 3
     w.act(dict(action='mode', mode='quiet'))
-    w.until = 1
     w.expire()
-    assert w.mode == 'normal' and w.notices()
+    assert w.notices() and not w.pending_read()
 
 
-def test_same_main_process_resumes_other_work_without_chat_body(zb_db):
+def test_one_decision_sees_both_ordinary_inputs_across_windows(zb_db):
     session = brain.MainSession()
     session.windows = ChatWindows()
     seen = []
@@ -114,11 +152,11 @@ def test_same_main_process_resumes_other_work_without_chat_body(zb_db):
         session.submit(text, context=execution.service_context('actor', where, names=()),
                        event_id=where, dependencies=deps)
     first = session.advance()
-    assert not first.idle and [s.source_id for s in first.settled] == ['group:1']
-    assert session.advance().idle
-    assert [a for a, _ in seen] == ['group:1', 'local:job']
-    assert 'PENDING_JOB' not in seen[0][1] and 'ONLY_GROUP' not in seen[1][1]
-    assert 'PENDING_JOB' in seen[1][1] and 'ONLY_GROUP' in seen[0][1]
+    assert first.idle and {s.source_id for s in first.settled} == {'group:1', 'local:job'}
+    assert session.advance().idle and len(seen) == 1
+    assert seen[0][0] == 'group:1'
+    assert seen[0][1].count('PENDING_JOB') == seen[0][1].count('ONLY_GROUP') == 1
+    session.close()
 
 
 @pytest.fixture
@@ -143,18 +181,22 @@ def host(zb_db, tmp_path, monkeypatch):
               compose=lambda text, **kw: [dict(role='system', content='STATIC'), dict(role='user', content=text)])
     ctx = replace(legacy_context(), legacy=False, model=deps,
         config={'private_reply_debounce_s': 0, 'auto_recall_enabled': False},
-        grants={n: TOOLS[n] for n in ['recent_chat', 'no_reply', 'start_task']},
+        grants={n: TOOLS[n] for n in ['recent_chat', 'no_reply', 'start_task', 'send_message']},
         plugins=NS(run_on_incoming=incoming, run_on_command=lambda *a: None,
                    run_on_outgoing=lambda *a: None), is_master=lambda uid: False)
     bot.turn = turn = loop.Loop(ctx, windows=ChatWindows())
     bot.requests, bot.sent = requests, sent
-    async def speak(where, said, **kw):
+    def speak_sync(where, said, **kw):
         sent.append((where, said, execution.current().actor))
         result = loop.SendResult('confirmed')
         result.append(said)
         result.submitted_text.append(said)
         return result
+    async def speak(where, said, **kw):
+        return speak_sync(where, said, **kw)
     monkeypatch.setattr(turn, 'speak', speak)
+    bot.real_speak_sync = loop.speak_sync
+    monkeypatch.setattr(loop, 'speak_sync', speak_sync)
     async def delegate(*a, **kw):
         return False
     monkeypatch.setattr(turn, '_delegate', delegate)
@@ -176,8 +218,8 @@ async def wait_for(predicate):
 def test_real_loop_notice_open_reply_increment_and_switch(host):
     def model(ctx, messages, **kw):
         if ctx.where_key == NOTICE:
-            return reply('open', 'group:51')
-        return {**reply(text='OUT_'+ctx.where_key), 'usage': dict(prompt_tokens=40, completion_tokens=6,
+            return reply('read', 'group:51')
+        return {**say(ctx.where_key, 'OUT_'+ctx.where_key), 'usage': dict(prompt_tokens=40, completion_tokens=6,
                                                                 prompt_cache_hit_tokens=25)}
     host.model = model
     async def go():
@@ -193,10 +235,11 @@ def test_real_loop_notice_open_reply_increment_and_switch(host):
             source, actor, first, options = host.requests[0]
             assert source == NOTICE and actor == 'window-notice'
             assert 'ALIAS' not in str(first) and 'PRIVATE_MARK' not in str(first)
-            assert [t['function']['name'] for t in options['tools']] == ['chat_window']
+            assert {x['function']['name'] for x in options['tools']} == set(t.context.grants) | {'chat_inbox'}
+            assert options['tools'] == host.requests[1][3]['tools']
             source, actor, second, options = host.requests[1]
             assert (source, actor) == ('group:51', '102')
-            assert 'chat_window' in [t['function']['name'] for t in options['tools']]
+            assert 'chat_inbox' in [t['function']['name'] for t in options['tools']]
             wire = str(second)
             for excluded in ('SWALLOWED', 'RAW_REWRITE', 'PRIVATE_MARK'):
                 assert excluded not in wire
@@ -204,16 +247,17 @@ def test_real_loop_notice_open_reply_increment_and_switch(host):
             assert host.sent == [('group:51', 'OUT_group:51', '102')]
             host.send(5, 'NEXT')
             await wait_for(lambda: db.scalar('SELECT SUM(processed) FROM chat_inbox') == 3)
-            assert len(host.requests) == 3 and str(host.requests[2][2]).count('CLEAN') == 1
+            assert len(host.requests) == 4 and str(host.requests[3][2]).count('CLEAN') == 1
+            assert host.requests[2][0] == NOTICE and 'NEXT' not in str(host.requests[2][2])
             assert 'NEXT' not in str(work_context.load_shared())
-            t.windows.act(dict(action='open', where='private:203'))
+            t.windows.act(dict(action='read', where='private:203'))
             await wait_for(lambda: db.scalar('SELECT SUM(processed) FROM chat_inbox') == 4)
             assert host.sent[-1] == ('private:203', 'OUT_private:203', '203')
             last = str(host.requests[-1][2])
-            assert 'PRIVATE_MARK' in last and 'CLEAN' not in last and 'OUT_group:51' not in last
+            assert 'PRIVATE_MARK' in last and last.count('CLEAN') == 1 and 'OUT_group:51' in last
             assert db.scalar("SELECT COUNT(*) FROM chat_inbox WHERE delivery='confirmed'") == 4
             cost = t.main_runtime.status()['window_usage']
-            assert cost['notice']['attempts'] == 1 and cost['chat']['attempts'] == 3
+            assert cost['notice']['attempts'] == 2 and cost['chat']['attempts'] == 3
             assert cost['chat']['input'] == 120 and cost['chat']['cached'] == 75 and cost['chat']['output'] == 18
         finally:
             assert (await t.stop())['clean']
@@ -229,7 +273,7 @@ def test_notice_failure_records_safe_cause_once_and_keeps_unread(host, monkeypat
         calls.append(payload)
         assert request.headers.get('x-opencode-session')
         assert 'store' not in payload
-        assert payload['tools'][0]['function']['name'] == 'chat_window'
+        assert {'chat_inbox', 'recent_chat'} <= {s['function']['name'] for s in payload['tools']}
         return httpx.Response(400, json={'error': {'param': 'store', 'message': 'PRIVATE-CANARY'}})
     client_type = httpx.Client
     monkeypatch.setattr(httpx, 'Client', lambda **kw: client_type(transport=httpx.MockTransport(upstream), **kw))
@@ -280,7 +324,7 @@ def test_notice_errors_do_not_expose_response_or_invent_status(zb_db):
 def test_model_failure_unread_no_automatic_retry(host):
     def model(ctx, *a, **kw):
         if ctx.where_key == NOTICE:
-            return reply('open', 'group:51')
+            return reply('read', 'group:51')
         raise RuntimeError('synthetic failure')
     host.model = model
     async def go():
@@ -304,7 +348,7 @@ def test_task_owner_survives_group_notice_and_only_original_private_receives(hos
     started, proceed = threading.Event(), threading.Event()
     def model(ctx, messages, **kw):
         if ctx.where_key == NOTICE:
-            return reply('open', 'private:203')
+            return reply('read', 'private:203')
         if not started.is_set():
             assert execution.trusted_chat_owner()[1] == '41'
             started.set()
@@ -314,7 +358,7 @@ def test_task_owner_survives_group_notice_and_only_original_private_receives(hos
                                                                        'next_step':'核对数据'})))]}}]}
         assert 'GROUP_ONLY' not in str(messages)
         assert execution.trusted_chat_owner()[1] == '41'
-        return reply(text='已经登记，尚未完成。')
+        return say('private:203', '已经登记，尚未完成。')
     host.model = model
     async def go():
         t = host.turn
@@ -340,22 +384,22 @@ def test_task_owner_survives_group_notice_and_only_original_private_receives(hos
     asyncio.run(go())
 
 
-def test_unknown_delivery_is_not_replayed_after_reopen(host):
-    async def unknown(where, said, **kw):
+def test_unknown_delivery_is_not_replayed_after_reopen(host, monkeypatch):
+    def unknown(where, said, **kw):
         host.sent.append((where, said))
         return loop.SendResult('unknown')
-    host.turn.speak = unknown
-    host.model = lambda ctx, *a, **kw: (reply('open', 'group:51') if ctx.where_key == NOTICE
-                                         else reply(text='ONE_ATTEMPT'))
+    monkeypatch.setattr(loop, 'speak_sync', unknown)
+    host.model = lambda ctx, *a, **kw: (reply('read', 'group:51') if ctx.where_key == NOTICE
+                                         else say('group:51','ONE_ATTEMPT'))
     async def go():
         t = host.turn
         t.start(OutboundGate('service'))
         try:
             host.send(5, 'TEST')
-            await wait_for(lambda: db.scalar('SELECT SUM(processed) FROM chat_inbox') == 1)
+            await wait_for(lambda: db.scalar('SELECT delivery FROM chat_inbox') == 'unknown')
             assert db.one('SELECT seen,delivery FROM chat_inbox') == dict(seen=1,delivery='unknown')
             assert t.windows.history('group:51', unfinished=True)[0]['delivery'] == 'unknown'
-            assert 'TEST' in t.windows.act(dict(action='open', where='group:51'))
+            assert 'TEST' in t.windows.act(dict(action='read', where='group:51'))
             await asyncio.sleep(.45)
             assert host.sent == [('group:51','ONE_ATTEMPT')] and len(host.requests) == 2
         finally:
@@ -398,49 +442,29 @@ def test_busy_boundary_only_metadata_and_no_preemption(host):
     asyncio.run(go())
 
 
-def test_window_catalog_permissions_scope_and_cost(zb_db, tmp_path):
-    from zhuniao import context_budget, tool_catalog, tools
+def test_window_full_schema_filter_and_live_revocation(zb_db, tmp_path):
+    from zhuniao import tools
     config.set_config(config.get_config().with_overrides(workspace_dir=str(tmp_path/'workspace')))
     # Measure the real built-ins, no fake repeated documents.
     full = [s.schema() for s in tools.tool_snapshot().values()]
-    compact = tool_catalog.menu(full, set())
-    direct = {s['function']['name']: s['function'] for s in compact.schemas}
+    direct = {s['function']['name']: s['function'] for s in full}
     params = direct['send_message']['parameters']['properties']
     assert params['reply_row']['type'] == 'integer' and params['mentions']['items']['type'] == 'string'
-    restricted = [s for s in full if s['function']['name'] != 'send_message']
-    limited = tool_catalog.menu(restricted, {'send_message'})
-    assert all(s['function']['name'] != 'send_message' for s in limited.schemas)
-    def cost(schemas):
-        return context_budget.estimate_request([], schemas, 512, {})['tools_tokens']
-    prefix = context_budget.estimate_request(compact.prefix(), [], 512, {})
-    assert cost(compact.schemas) + prefix['active_tokens'] + prefix['system_tokens'] < cost(full) * .45
-    assert compact.prefix() == tool_catalog.menu(full, {sorted(compact.deferred)[0]}).prefix()
-    assert len(compact.deferred) > 80
-    assert compact.schemas == tool_catalog.menu(list(reversed(full)), set()).schemas
-    opened = set()
-    assert not compact.expand(['not_a_real_grant'], opened)[0] and not opened
-    assert not compact.expand('bad', opened)[0] and not opened
-    assert compact.expand(sorted(compact.deferred), opened)[0]
-    assert {x['function']['name'] for x in tool_catalog.menu(full, opened).schemas} == {
-        x['function']['name'] for x in full}
-    assert tool_catalog.menu(full[:3], set()).schemas == full[:3]
-
     session = brain.MainSession()
     session.windows = ChatWindows()
     grants = {f'custom_{n}': tools.ToolSpec(f'custom_{n}', 'fixture', lambda: None) for n in range(25)}
     grants.update(recent_chat=TOOLS['recent_chat'], start_task=TOOLS['start_task'])
-    requests, executed, prefixes = [], [], []
+    requests, executed, menus = [], [], []
     revoke = set()
     def model(messages, **kw):
         schemas = kw['tools']
-        requests.append(schemas)
-        prefixes.append(messages[:2])
+        requests.append(schemas_by_name(schemas))
+        menus.append(capabilities(messages, schemas))
         step = len(requests)
-        if step in (1, 2):
+        if step in (1, 2, 3):
             if step == 1:
                 revoke.add('custom_9')
-            name, args = (('load_tools', {'names':['custom_1','custom_9']}) if step == 1
-                          else ('custom_1', {}))
+            name, args = [('custom_9', {}), ('load_tools', {'names':['custom_1']}), ('custom_1', {})][step-1]
             return {'choices':[{'message':{'content':'', 'tool_calls':[
                 {'id':str(step), 'type':'function', 'function':{'name':name,'arguments':json.dumps(args)}}]}}]}
         return reply(text='done')
@@ -459,15 +483,14 @@ def test_window_catalog_permissions_scope_and_cost(zb_db, tmp_path):
             advance = session.advance()
             if advance.idle:
                 break
-        assert advance.idle and advance.output and advance.output.thought.text == 'done'
+        assert advance.idle and advance.output is None and not advance.settled[0].thought.error
     session.close()
-    menus = [{s['function']['name'] for s in req} for req in requests]
-    assert len(menus) == 4
-    assert 'load_tools' in menus[0] and 'custom_1' not in menus[0]
-    assert 'custom_1' in menus[1] and 'custom_1' not in menus[-1]
-    assert all('custom_5 ' not in str(r) for r in prefixes)
-    assert 'custom_9 ' in str(prefixes[0]) and 'custom_9 ' not in str(prefixes[1])
-    assert 'custom_1 ' in str(prefixes[1]) and 'custom_1 ' not in str(work_context.load_shared())
+    assert len(menus) == 5
+    expected = (set(grants) - {'custom_5'}) | {'chat_inbox'}
+    assert menus == [expected, *[expected - {'custom_9'}] * 4]
+    for i, req in enumerate(requests):
+        assert 'load_tools' in req and 'custom_2' not in req
+        assert req.get('custom_1') == (grants['custom_1'].schema() if i in (2, 3) else None)
     assert len(executed) == 1 and executed[0][0] == 'custom_1'
     assert 'custom_2' in executed[0][1] and 'custom_9' not in executed[0][1] and 'custom_5' not in executed[0][1]
 
@@ -527,9 +550,9 @@ def test_review_deadlines_restart_skip_no_poll_or_mark_seen(zb_db, monkeypatch):
     w.receive([item(where='private:2')])
     cases = []
     def model(messages, **kw):
-        cases.append(json.loads(messages[1]['content']))
-        return reply('open', 'group:51')
-    w.choose(model, lambda: None, brain.Thought())
+        cases.append(next(m['content'] for m in messages if '【聊天通知】' in m['content']))
+        return reply('read', 'group:51')
+    notice(w, model)
     w.seen([1])
     assert not w.notices() and w.next_alarm() == 1300
     w = ChatWindows()
@@ -539,12 +562,11 @@ def test_review_deadlines_restart_skip_no_poll_or_mark_seen(zb_db, monkeypatch):
     assert not w.next_alarm()
     assert w.metadata(w.notices()) == [dict(where='private:2',unread=1,at_me=False)]
     w.act(dict(action='mode',mode='quiet'))
-    assert not w.notices()
-    w.act(dict(action='mode',mode='normal'))
-    w.choose(lambda *a, **k: reply('defer','private:2'),lambda:None,brain.Thought())
+    assert w.notices()  # old mode commands cannot suppress a reminder
+    notice(w, lambda *a, **k: reply('defer','private:2'))
     assert w.next_alarm() == 1601 and not w.notices()
     clock[0] = 1602
-    w.choose(lambda *a, **k: reply('skip','private:2'),lambda:None,brain.Thought())
+    notice(w, lambda *a, **k: reply('skip','private:2'))
     assert not w.notices() and not w.next_alarm()
     w.start(lambda: None, lambda k: True)
     assert not w.notices() and w.unread()[0]['n']==1
@@ -566,8 +588,8 @@ def test_idle_reminder_drives_real_loop_without_new_arrivals(host, monkeypatch):
     def model(ctx, messages, **kw):
         if ctx.where_key == NOTICE:
             selections.append(messages)
-            return reply(text='稍后考虑') if len(selections)==1 else reply('open','group:51')
-        return reply(text='REVISITED')
+            return reply(text='稍后考虑') if len(selections)==1 else reply('read','group:51')
+        return say('group:51','REVISITED')
     host.model = model
     async def go():
         t = host.turn
@@ -633,28 +655,28 @@ def test_health_single_flight_and_http_costs_by_purpose(zb_db, monkeypatch):
     assert 'NEVER_LOG' not in str(costs) and 'new-key' not in str(costs)
 
 
-def test_repeated_preview_settles_once_and_skip_respects_watched_window(zb_db):
+def test_preview_settles_once_and_skip_does_not_subscribe(zb_db):
     w = ChatWindows()
     w.receive([item()])
-    w.choose(lambda *a,**k: reply('preview','group:51'), lambda:None, brain.Thought())
+    notice(w, lambda *a,**k: reply('preview','group:51'))
     assert w.costs()['notice']['attempts']==2 and w.next_alarm()
     assert not w.notices() and w.unread()[0]['n']==1
     w.act(dict(action='watch', where='group:51'))
-    assert w.direct(w.unread())=='group:51'
+    assert not w.pending_read()
     w.receive([item(n=2)])
     previous = w.notices()
     w.act(dict(action='skip',where='group:51'), notices=previous)
-    assert not w.direct(w.unread()) and not w.notices() and w.unread()[0]['n']==2
+    assert not w.pending_read() and not w.notices() and w.unread()[0]['n']==2
     w.start(lambda:None,lambda key:True)
-    assert not w.direct(w.unread()) and not w.next_alarm()
+    assert not w.pending_read() and not w.next_alarm()
     w.receive([item(n=3)])
-    assert w.direct(w.unread())=='group:51'
+    assert not w.pending_read() and w.notices()
     w.act(dict(action='defer',where='group:51',minutes=9),notices=w.notices())
     due = w.next_alarm()
     w.acknowledge(previous)
-    assert w.next_alarm()==due and not w.direct(w.unread())
-    w.act(dict(action='open',where='group:51'))
-    assert w.direct(w.unread())=='group:51'
+    assert w.next_alarm()==due and not w.pending_read()
+    w.act(dict(action='read',where='group:51'))
+    assert w.pending_read()=='group:51'
     assert db.scalar('SELECT sum(seen) FROM chat_inbox')==0
 
 
@@ -681,7 +703,7 @@ def test_window_recall_binding_and_cache_prefix(zb_db, monkeypatch):
     assert 'DYNAMIC' not in a.split('【聊天身份边界】')[0]
 
 
-def test_pending_foreign_source_only_selectable_by_handle(zb_db):
+def test_two_presented_messages_no_handle_or_separate_tail(zb_db):
     session = brain.MainSession()
     session.windows=ChatWindows()
     captured=[]
@@ -694,8 +716,8 @@ def test_pending_foreign_source_only_selectable_by_handle(zb_db):
         session.submit(text,context=execution.service_context(actor,key,names=()),
                        dependencies=deps,purpose=text, event_id='handle-'+key)
     session.advance()
-    assert 'handle-private:9' in captured[0] and 'GROUP_SUBJECT' in captured[0]
-    assert 'PRIVATE_SUBJECT' not in captured[0] and 'PRIVATE_ACTOR' not in captured[0]
-    session.advance()
-    assert 'GROUP_SUBJECT' not in captured[1] and 'PRIVATE_SUBJECT' in captured[1]
+    assert '【宿主输入状态' not in captured[0]
+    assert captured[0].count('GROUP_SUBJECT') == captured[0].count('PRIVATE_SUBJECT') == 1
+    assert 'PRIVATE_ACTOR' in captured[0] and 'GROUP_ACTOR' in captured[0]
+    assert session.advance().idle and len(captured) == 1
     session.close()

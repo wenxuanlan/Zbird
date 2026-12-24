@@ -267,7 +267,7 @@ def test_choice_is_temporary_and_only_revised_ideas_can_reappear_in_same_activit
 
 
 @pytest.mark.parametrize('purpose', ['普通聊天', '干活'])
-def test_switching_away_from_choice_hides_ideas_even_with_same_identity(clock, purpose):
+def test_interruption_does_not_forward_activity_ideas_even_with_same_identity(clock, purpose):
     config.patch_config(dict(intention_wake_enabled=True), persist=False)
     assert fa.grant_trusted(5, owner='123', session='private:123')['ok']
     rt = fa.Runtime(turn_loop=_FakeLoop(), now=lambda: clock[0])
@@ -279,12 +279,12 @@ def test_switching_away_from_choice_hides_ideas_even_with_same_identity(clock, p
     def model(messages, **kw):
         requests.append(str(messages))
         if len(requests) == 1:
-            return reply(calls=[('select_execution_source', {'source_id': 'other'})])
+            submit(session, '同窗输入', context(ctx.actor, ctx.where_key, ctx.grants), model,
+                   purpose=purpose, event_id='other', memory_block='', on_request_submitted=callbacks.append)
+            return reply('过时')
         return reply('已处理')
 
     try:
-        submit(session, '同窗输入', context(ctx.actor, ctx.where_key, ctx.grants), model,
-               purpose=purpose, event_id='other', memory_block='', on_request_submitted=callbacks.append)
         submit(session, '本段入口', ctx, model, purpose='自由活动', memory_block='',
                defer_activity_prompt=True, activity_brief=lambda: rt._prompt(state, context=ctx))
         assert not session.advance().idle and session.advance().idle

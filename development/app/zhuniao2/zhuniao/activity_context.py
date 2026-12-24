@@ -48,10 +48,11 @@ def _old_entry(item, event_id):
             or (body.startswith('【自由活动·时段】') and body.endswith('本段安排见实时提示。')))
 
 
-def project(messages, event_id):
+def project(messages, event_id, *, track_history=False):
     """在窗口投影之后处理已有历史。保持归档、工具组顺序和调用 ID 不变。"""
     names = {}
     for item in messages:
+        original = item
         role = item.get('role')
         if role == 'user' and _old_entry(item, event_id):
             # 仅旧宿主的入口；不按关键字清理聊天原话、模型自述或手写摘要。
@@ -67,6 +68,8 @@ def project(messages, event_id):
             name = names.get(item.get('tool_call_id'), item.get('name'))
             if name in TOOLS:
                 item = {**item, 'content': fact(name, item.get('content'))}
+        if track_history and item is not original:
+            item.setdefault('_history_key', id(original))
         yield item
 
 

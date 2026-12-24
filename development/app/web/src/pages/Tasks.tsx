@@ -315,7 +315,7 @@ function DeliveryAction({ task, mode, onAction }: { task: Row; mode: Mode; onAct
   </details>;
 }
 
-const USAGE_LABELS = { notice: '选窗', chat: '正文', work: '后台执行', other: '其他' };
+const USAGE_LABELS = { notice: '收件提醒', chat: '正文', work: '后台执行', other: '其他' };
 function TaskUsage({ usage }: { usage?: Row }) {
   const rows: Row[] = [];
   for (const [key, label] of Object.entries(USAGE_LABELS)) {

@@ -13,7 +13,7 @@ from zhuniao.chat_windows import ChatWindows, NOTICE
 from zhuniao.outbound_gate import OutboundGate
 from zhuniao.tools import TOOLS
 from test_chat_task_continuation import owner_context, receipt, start
-from test_chat_windows import host, item, reply, wait_for
+from test_chat_windows import say, host, item, reply, wait_for, notice as drive_notice
 
 
 @pytest.fixture
@@ -165,17 +165,17 @@ def test_selection_preview_belongs_to_exact_window_and_batch_once(wire):
     w = ChatWindows()
     w.receive([item('private:203')])
     w.receive([item('group:51')])
-    for action in ['preview', 'open']:
+    for action in ['preview', 'read']:
         wire.append(httpx.Response(200, json={**reply(action, 'private:203'), 'usage': {'prompt_tokens': 12}}))
-    w.choose(llm.chat, lambda: None, brain.Thought())
+    assert not drive_notice(w, llm.chat).error
     first, second = w.unread()
     assert not w.take_selection_cost('group:51', second['edge'])
     notice = w.take_selection_cost('private:203', first['edge'])['notice']
     assert notice['attempts'] == 2 and notice['input'] == 24 and notice['missing_output'] == 2
     assert not w.take_selection_cost('private:203', first['edge'])
     w.receive([item('group:51', n=42)])
-    wire.append(httpx.Response(200, json=reply('open', 'group:51')))
-    w.choose(llm.chat, lambda: None, brain.Thought())
+    wire.append(httpx.Response(200, json=reply('read', 'group:51')))
+    assert not drive_notice(w, llm.chat).error
     w.receive([item('group:51', n=43)])
     assert not w.take_selection_cost('group:51', w.unread()[-1]['edge'])
 
@@ -225,8 +225,8 @@ def test_successful_private_resume_counts_only_its_source(host, wire):
     foreign = tasks.create('另一件事', who='456', where_key='private:456')['tid']
     rejected = tool('resume_task', tid=foreign)
     rejected['choices'][0]['message']['tool_calls'][0]['id'] = 'rejected'
-    for body in [reply('open', private), rejected,
-                 tool('resume_task', tid=tid), reply(text='已续办')]:
+    for body in [reply('read', private), rejected,
+                 tool('resume_task', tid=tid), say(private,'已续办')]:
         wire.append(httpx.Response(200, json=body))
     host.model = lambda ctx, messages, **kw: llm.chat(messages, **kw)
     async def go():
@@ -257,7 +257,7 @@ def test_same_request_to_completion(host, wire, monkeypatch, path):
     private, group = 'private:203', 'group:51'
     notices = iter([private, group])
     accepting = iter([tool('start_task', goal='本地核算 3+4', next_step='相加', delivery_file=''),
-                      reply(text='已登记')])
+                      say('private:203','已登记')])
     work_actions = iter((['wait_task'] if path == 'wait' else []) + ['verify_task', 'finish_task'])
 
     def model(ctx, messages, **options):
@@ -271,14 +271,14 @@ def test_same_request_to_completion(host, wire, monkeypatch, path):
             body = tool(action, tid=run['tid'], **args)
         elif ctx.where_key == NOTICE:
             cost = (20, 2, 4)
-            body = reply('open', next(notices))
+            body = reply('read', next(notices))
         elif ctx.where_key == private:
             cost = (40, 4, 8)
             body = next(accepting)
         else:
             assert ctx.where_key == group
             cost = (100, 3, 30)
-            body = reply(text='群里好')
+            body = say('group:51','群里好')
         p, c, cached = cost
         wire.append(httpx.Response(200, json={**body, 'usage': {
             'prompt_tokens': p, 'completion_tokens': c, 'prompt_cache_hit_tokens': cached}}))

@@ -608,7 +608,7 @@ export function ModelProfiles({ 检测 }: { 检测?: ReactNode } = {}) {
         </div>
         {alertAt('service')}
         {isGoChat(draft) && <p className="text-mute" role="status">
-          OpenCode Go：密钥只填在「API 密钥」。竹鸟按聊天窗口自动生成 X-Opencode-Session，新建时「包含请求标头」留空即可。
+          OpenCode Go：密钥只填在「API 密钥」。竹鸟的主过程共用一个 X-Opencode-Session，新建时「包含请求标头」留空即可。
           {savedNames.some(name => name.toLowerCase() === 'x-opencode-session') && ' 当前已保存固定会话标头，留空将沿用该值。'}
         </p>}
         <div className="mp-models">

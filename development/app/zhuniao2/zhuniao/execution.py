@@ -176,6 +176,11 @@ class ExecutionContext:
     delegation_root_id: str = ''  # 递归委派保留最初执行来源；parent_id 仍是直接上级。
     skill_origin: str = ''  # 同一窗口派生的不同委托/活动只共享方法，不共享运行材料。
 
+    # 只由主驱动在普通决策内绑定；不从参数、历史或委派继承，不参与可序列化的作业记录。
+    main_owner: object | None = field(default=None, repr=False, compare=False)
+    # Transport grouping only. Never a permission or credential.
+    main_decision: bool = field(default=False, repr=False, compare=False)
+
     def __post_init__(self):
         if not self.actor or self.memory_scope not in ('session', 'none'):
             raise ValueError('actor and valid memory scope required')

@@ -1,6 +1,8 @@
 # Zbird
 
-> 本分支的 **[2.5 开发基线](development/README.md)**、[想法与关注、技能与作品说明](development/docs/想法与关注-技能与作品使用说明.md) 在 `development/` 中，仅供源码比较和隔离测试。以下说明只适用于根目录的发行源码，不要混装。
+> **[竹鸟 2.5.0 源码版](development/README.md)** 位于 `development/`，请先看[发布说明](development/RELEASE-2.5.md)。下文和根目录的 Windows 脚本只适用于历史 2.1 工程，不能用于启动 2.5。
+
+## 历史版本 2.1
 
 竹鸟 2.1.0 · Windows x64 独立目录发行源代码。
 

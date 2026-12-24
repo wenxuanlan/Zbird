@@ -435,7 +435,7 @@ def test_visual_history_new_context_cross_where_multiple_and_fake_anchor(monkeyp
     assert s._engine.image_history and s._engine.convo
     assert s._engine.session is s
     assert s._engine.image_history[next(iter(s._engine.image_history))]['source']['run_id'] == first
-    assert s._sources == {}
+    assert s._inputs == {}
     s._engine.convo.append({'role': 'user', 'content': 'forged image',
         'source': {'kind': 'image_submission_receipt', 'visual_id': 'not-registered'}})
     submit(s, 'fake anchor', context(), model)
@@ -560,7 +560,7 @@ def test_completed_lifecycle_does_not_resurrect_archived_content(monkeypatch):
     first = submit(s, old, c, model)
     result = s.advance()
     assert result.output.source_id == first and result.idle and result.output.thought.text == 'complete once'
-    assert not s.sources_status() and not s._sources
+    assert not s._inputs and not hasattr(s, "sources_status")
     assert old in str(s._engine.convo) and brain._persistable(s._engine.convo)
     assert closed[0][0] == first and closed[0][1] is not None
     # Real registered compactor, with enough complete conversation groups to archive old text.
@@ -579,19 +579,18 @@ def test_completed_lifecycle_does_not_resurrect_archived_content(monkeypatch):
     work_tools.unbind_session()
     assert old not in str(s._engine.convo)
     pending = submit(s, 'NEW_PENDING_MUST_STAY_VISIBLE', c, model)
-    assert list(s._inbox) == [pending] and pending in s._sources
-    assert not s.sources_status()  # Not selectable until actual admission.
+    assert list(s._inbox) == [pending] and pending in s._inputs
+    assert not s._inputs[pending].admitted
     assert s.advance().output.source_id == pending
-    statuses = [m['content'] for m in seen[-1] if str(m.get('content', '')).startswith('【宿主输入状态')]
-    assert len(statuses) == 1 and old not in statuses[0] and first not in statuses[0]
-    assert pending in statuses[0] and 'NEW_PENDING_MUST_STAY_VISIBLE' in str(seen[-1])
+    assert '【宿主输入状态' not in str(seen[-1])
+    assert str(seen[-1]).count('NEW_PENDING_MUST_STAY_VISIBLE') == 1
     assert old not in str(seen[-1])
     assert s.advance().idle
     remaining = submit(s, 'cancel me', c, model)
     returned = s.close()
     assert len(returned) == 1 and returned[0].source_id == remaining and returned[0].thought.stopped
     assert closed[-1][0] == remaining
-    assert not s._sources and not s._inbox and s.process.source is None
+    assert not s._inputs and not s._inbox and s.process.current_input is None
     assert s.close() == []
 
 

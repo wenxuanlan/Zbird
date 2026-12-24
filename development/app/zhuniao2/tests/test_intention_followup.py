@@ -125,24 +125,24 @@ def test_withdraw_followup_without_interrupting_chat(events, runtime, monkeypatc
     if cause.startswith("budget"):
         monkeypatch.setattr(context_budget, "estimate_request", limited)
     result = opened(runtime, "group:51", model, on_request_submitted=notify)
-    assert not result.error and result.text == "聊完了" and status() == ["seen"]
+    assert not result.error and not result.text and not result.stopped and status() == ["seen"]
     assert len(wire) == 2 and INITIAL in wire[0] and BASIS not in wire[1]
     assert db.scalar("SELECT batch_id FROM intention_events") not in wire[1]
 
 
 @pytest.mark.parametrize("where", ["group:51", "private:102"])
-def test_only_selected_source_sees_basis_not_neighbors_or_callbacks(events, runtime, where):
+def test_shared_decision_sees_basis_without_forwarding_it_to_callbacks(events, runtime, where):
     chat(runtime)
     callbacks, local, other = [], [], []
 
     def neighbor(messages, **kwargs):
         other.append(str(messages))
-        return reply(calls=[("select_execution_source", {"source_id": "1"})])
+        return reply("不应另起决策")
 
     def model(messages, **kwargs):
         local.append(str(messages))
         if len(local) == 1:
-            return reply(calls=[("select_execution_source", {"source_id": "other"})])
+            return reply(calls=[("current_time", {})])
         llm._log_call("fixture", messages, "完成", 1)
         return reply("完成")
 
@@ -150,7 +150,7 @@ def test_only_selected_source_sees_basis_not_neighbors_or_callbacks(events, runt
                            event_id="other", dependencies=runtime.dependencies(neighbor),
                            on_request_submitted=callbacks.append)
     assert not opened(runtime, "group:51", model).error
-    assert len(other) == 1 and BASIS not in other[0]
+    assert not other and "另一来源" in local[0]
     assert len(local) == 2 and BASIS in local[1]
     assert callbacks and BASIS not in str(callbacks) and INITIAL not in str(callbacks)
     assert BASIS not in str(db.rows("SELECT args,result FROM tool_calls"))

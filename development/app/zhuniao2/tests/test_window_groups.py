@@ -1,0 +1,274 @@
+"""分窗展示和查阅位置；临时库、合成收件与实际发言记录，不连接网关。"""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from test_chat_windows import item, reply
+from test_daily_impressions_runtime import reply as tools_reply
+from test_window_continuity import desk, drive, state, tool_context
+from zhuniao import db
+from zhuniao.chat_windows import ChatWindows, RecentViews, project
+from zhuniao.tools import TOOLS, call_spec
+
+
+A, B, C = "private:101", "group:52", "group:53"
+SPEC = TOOLS["recent_chat"]
+
+
+def receive(w, where, stamp, text):
+    row = item(where, stamp, text=text)
+    row["inc"].update(ts_ms=stamp, text="RAW_NOT_FOR_DISPLAY")
+    w.receive([row])
+
+
+def sent(where, stamp, text):
+    db.run("INSERT INTO messages(ts_ms,where_key,is_bot,text,dedup) VALUES(?,?,1,?,?)",
+           (stamp, where, text, str(stamp)))
+
+
+def attach(w, views, where=A, *, covered=(), fits=lambda _: True, **options):
+    args = {"where": where, **options}
+    result = call_spec(SPEC, args, context=tool_context())
+    assert result["ok"] and views.remember(SPEC, args, result, ())
+    request = []
+    shown = views.attach(SPEC, w, request, fits, covered=covered)
+    return shown, request
+
+
+def finish(w, views, shown, request):
+    try:
+        views.finish(w, shown, request)
+    finally:
+        w.release_recent()
+
+
+def read(w, views, where=A, **options):
+    shown, request = attach(w, views, where, **options)
+    assert len(shown) == len(request) == 1
+    finish(w, views, shown, request)
+    return request[0]["content"].split("\n", 1)[1]
+
+
+def test_shared_tail_is_one_message_with_ordered_blocks_and_no_unopened_body(zb_db):
+    w = ChatWindows()
+    receive(w, A, 10, "SAME")
+    receive(w, B, 20, "GROUP")
+    receive(w, A, 30, "SAME")
+    receive(w, C, 40, "CLOSED")
+    w.seen([1, 2, 3])
+    sent(B, 25, "BOT_B")
+    sent(A, 15, "BOT_A")
+    assert w.metadata(w.notices()) == [dict(where=C, unread=1, at_me=False)]
+    message = w.shared_tail(set())
+    assert message["role"] == "user"
+    assert "CLOSED" not in message["content"] and "RAW_NOT_FOR_DISPLAY" not in message["content"]
+    blocks = json.loads(message["content"].split("\n", 1)[1])
+    assert [block["where"] for block in blocks] == [A, B]
+    assert [[r["content"] for r in block["records"]] for block in blocks] == [
+        ["SAME", "BOT_A", "SAME"], ["GROUP", "BOT_B"]]
+    assert [r.get("id") for r in blocks[0]["records"]] == [1, None, 3]
+    assert blocks[0]["records"][1]["sent_id"] == 2
+    assert "BOT_A" not in w.shared_tail({A})["content"]
+    assert w.shared_tail({A, B}) is None
+
+
+def test_shared_tail_preserves_inbox_order_for_timestamp_ties(zb_db):
+    w = ChatWindows()
+    w.receive([item(A, 1), item(A, 2)])
+    w.seen([1, 2])
+    block, = json.loads(w.shared_tail(set())["content"].split("\n", 1)[1])
+    assert [row["id"] for row in block["records"]] == [1, 2]
+
+
+def test_projection_omits_only_unverified_legacy_chat_not_cross_window_progress():
+    bare = [dict(role="user", source=dict(where_key=where), content="UNVERIFIED") for where in (A, B)]
+    progress = [
+        dict(role="user", source=dict(where_key=B), content="TEMP", _transient=True),
+        dict(role="user", source=dict(where_key=B), content="ARCHIVE", archive_ref="a1"),
+        dict(role="user", source=dict(where_key=B), content="PENDING", _unsubmitted=True),
+        dict(role="user", source=dict(where_key=B, kind="task_progress"), content="STATUS"),
+        dict(role="user", source=dict(where_key=A, input_event_id="event"), content="EVENT"),
+        dict(role="user", source=dict(where_key="local:task"), content="WORK"),
+        dict(role="assistant", source=dict(where_key=B), content="", tool_calls=[dict(id="tool")]),
+        dict(role="tool", source=dict(where_key=B), content="RESULT", tool_call_id="tool"),
+    ]
+    for where in (A, "local:task"):
+        assert list(project(bare + progress, where, "event", "")) == progress
+
+
+def test_overview_groups_filtered_rows_but_does_not_advance_directed_view(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    receive(w, A, 10, "FIRST")
+    receive(w, B, 20, "GROUP")
+    receive(w, A, 30, "LAST")
+    receive(w, C, 40, "REVOKED")
+    sent(A, 15, "REAL")
+    w.available = lambda where: where != C
+    text = read(w, views, "")
+    assert "REVOKED" not in text and "RAW_NOT_FOR_DISPLAY" not in text
+    blocks = json.loads(text)
+    assert [block["where"] for block in blocks] == [A, B]
+    assert [r["content"] for r in blocks[0]["records"]] == ["FIRST", "REAL", "LAST"]
+    assert state() == [(0, 0, "")] * 4
+    page = read(w, views, delta=True)
+    assert all(body in page for body in ("FIRST", "REAL", "LAST"))
+    assert state() == [(1, 0, ""), (0, 0, ""), (1, 0, ""), (0, 0, "")]
+
+
+def test_opened_coalesces_events_and_deduplicates_by_inbox_and_actual_send_id(zb_db):
+    w, views = ChatWindows(), RecentViews()
+
+    def event(where, n, seen=False):
+        return SimpleNamespace(id=str(n), context=SimpleNamespace(where_key=where), seen=seen,
+                               kwargs={"inbox_ids": [n]}, user_text=w.render(where, w.take(where)))
+
+    receive(w, A, 10, "SAME")
+    first = event(A, 1, seen=True)
+    w.seen([1])
+    receive(w, B, 20, "OTHER")
+    second = event(B, 2)
+    sent(A, 15, "ANSWER")
+    receive(w, A, 30, "SAME")
+    third = event(A, 3)
+    texts, covered = w.opened([first, second, third])
+    assert set(texts) == {"1", "2", "3"} and texts["1"] is texts["3"]
+    assert "OTHER" not in texts["1"] and "OTHER" in texts["2"]
+    scene = json.loads(texts["1"].split("\n", 1)[1])
+    assert scene["new_ids"] == [3] and scene["continuing_ids"] == [1]
+    assert [r["content"] for r in scene["records"]] == ["SAME", "ANSWER", "SAME"]
+    assert covered == {1, 2, 3, ("sent", 1)}
+    sent(A, 35, "ANSWER")
+    shown, request = attach(w, views, covered=covered)
+    assert "SAME" not in str(request) and str(request).count("ANSWER") == 1
+    assert '"sent_id":2' in str(request)
+    finish(w, views, shown, request)
+    views.confirm_opened(set(texts.values()))
+    assert state() == [(1, 0, ""), (0, 0, ""), (0, 0, "")]  # 只有开窗回调能确认后两条
+    w.seen([2, 3])
+    assert "没有新增" in read(w, views, delta=True)
+
+
+def test_delta_keeps_holes_and_concurrent_arrivals_and_tracks_receipt_changes(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    receive(w, A, 10, "HOLE")
+    receive(w, A, 20, "TAIL")
+    shown, request = attach(w, views, limit=1)
+    assert "TAIL" in str(request) and "HOLE" not in str(request)
+    receive(w, A, 30, "LATER")
+    finish(w, views, shown, request)
+    assert state() == [(0, 0, ""), (1, 0, ""), (0, 0, "")]
+    page = read(w, views, delta=True)
+    assert "HOLE" in page and "LATER" in page and "TAIL" not in page
+    assert state() == [(1, 0, "")] * 3
+    w.settle([2], processed=True, delivery="confirmed")
+    changed = read(w, views, delta=True)
+    assert "confirmed" in changed and all(body not in changed for body in ("HOLE", "TAIL", "LATER"))
+    assert "没有新增" in read(w, views, delta=True)
+    assert views.tail is None and not w.pending_read()
+    assert "TAIL" in read(w, views)  # 显式重读仍是完整页
+    assert "HOLE" in read(w, RecentViews(), delta=True)  # 不把 seen 当会话游标
+
+
+def test_limited_delta_discloses_older_gap_and_only_claims_the_inspected_range(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    receive(w, A, 10, "EARLY")
+    receive(w, A, 20, "LATEST")
+    first = read(w, views, delta=True, limit=1)
+    assert "LATEST" in first and "EARLY" not in first and "limit" in first
+    next_page = read(w, views, delta=True, limit=1)
+    assert "没有新增" in next_page and "limit" in next_page and "LATEST" not in next_page
+    assert state() == [(0, 0, ""), (1, 0, "")]
+    assert "EARLY" in read(w, views, delta=True, limit=2)
+
+
+@pytest.mark.parametrize("failure", ["invalid", "dropped", "edited", "budget", "revoked"])
+def test_unconfirmed_snapshot_reappears_on_delta(zb_db, failure):
+    w, views = ChatWindows(), RecentViews()
+    receive(w, A, 10, "UNCONFIRMED")
+    sent(A, 20, "RETRY_SEND")
+    shown, request = attach(w, views, delta=True, fits=lambda _: failure != "budget")
+    if failure == "invalid":
+        shown = []  # 主循环无有效返回
+    elif failure == "dropped":
+        request.clear()
+    elif failure == "edited":
+        request[0]["content"] = request[0]["content"][:-1]
+    elif failure == "revoked":
+        w.available = lambda _: False
+    finish(w, views, shown, request)
+    assert state() == [(0, 0, "")]
+    w.available = lambda _: True
+    retry = read(w, views, delta=True)
+    assert "UNCONFIRMED" in retry and "RETRY_SEND" in retry
+    assert state() == [(1, 0, "")]
+    assert "没有新增" in read(w, views, delta=True)
+
+
+def test_delta_recovers_page_overflow_but_does_not_confirm_previews(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    for i in range(12):
+        receive(w, A, i + 1, f"ROW_{i:02d}_" + "x" * 1100)
+    receive(w, A, 13, "CLIPPED_" + "z" * 2000)
+    attachment = item(A, 14, text="ATTACHMENT")
+    attachment["inc"]["图片"] = ["fixture.png"]
+    w.receive([attachment])
+    first = read(w, views)
+    assert "ROW_00_" not in first and "ROW_11_" in first
+    assert "缺口" in first
+    assert state()[0][0] == 0
+    second = read(w, views, delta=True)
+    assert "ROW_00_" in second and "ROW_11_" not in second
+    assert "CLIPPED_" not in second and "ATTACHMENT" not in second and "预览" in second
+    assert state() == [(1, 0, "")] * 12 + [(0, 0, "")] * 2
+
+
+def test_excerpt_is_not_a_read_and_does_not_repeat_on_delta(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    receive(w, A, 10, "INCOMPLETE_" + "z" * 1600)
+    sent(A, 20, "LONG_SEND_" + "x" * 1800)
+    shown, request = attach(w, views, delta=True)
+    finish(w, views, [], request)  # 失败也不能消耗节选
+    page = read(w, views, delta=True)
+    assert "INCOMPLETE_" in page and "LONG_SEND_" in page
+    followup = []
+    views.attach(SPEC, w, followup, lambda _: True)
+    assert "INCOMPLETE_" not in str(followup) and "LONG_SEND_" not in str(followup)
+    receipt = read(w, views, delta=True)
+    assert "没有新增" in receipt and "预览" in receipt
+    assert "INCOMPLETE_" not in receipt and "LONG_SEND_" not in receipt and views.tail is None
+    assert "INCOMPLETE_" in read(w, views)
+    assert state() == [(0, 0, "")]
+    assert "INCOMPLETE_" in w.render(A, w.take(A))
+
+
+def test_directed_delta_on_wire_distinguishes_outgoing_only_and_no_change(desk):
+    w = desk.windows
+    receive(w, A, 10, "BODY_731")
+    sent(A, 20, "ACTUAL_731")
+    wires = []
+
+    def model(messages, **kw):
+        wires.append(str(messages))
+        if len(wires) == 2:
+            sent(A, 30, "ACTUAL_731")
+        if len(wires) <= 4:
+            return tools_reply(calls=[("recent_chat", dict(where=A, delta=len(wires) in (2, 3)))])
+        return reply(text="done")
+
+    assert not drive(desk, model).error
+    assert len(wires) == 5
+    assert wires[1].count("BODY_731") == wires[1].count("ACTUAL_731") == 1
+    assert wires[2].count("ACTUAL_731") == 1 and "BODY_731" not in wires[2]
+    assert "没有新增" in wires[3] and "BODY_731" not in wires[3] and "ACTUAL_731" not in wires[3]
+    assert wires[4].count("BODY_731") == 1 and wires[4].count("ACTUAL_731") == 2
+    assert state() == [(1, 0, "")]
+
+
+def test_delta_requires_a_named_qq_window(zb_db):
+    properties = SPEC.schema()["function"]["parameters"]["properties"]
+    assert properties.get("delta", {}).get("type") == "boolean"
+    receive(ChatWindows(), C, 10, "NO_ACCIDENTAL_OVERVIEW")
+    for where in ("", "local:desktop"):
+        result = call_spec(SPEC, dict(where=where, delta=True), context=tool_context())
+        assert not result["ok"] and "NO_ACCIDENTAL_OVERVIEW" not in result["text"]

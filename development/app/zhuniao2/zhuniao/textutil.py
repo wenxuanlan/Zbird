@@ -240,6 +240,23 @@ def tool_record(name: str, record: dict[str, Any]) -> dict[str, Any]:
     from . import activity_context
 
     out = dict(record)
+    if name in {"video_transcript", "video_status", "video_context"}:
+        for key in ("args", "raw", "payload"):
+            if key in out:
+                out[key] = None
+        for key in ("text", "result", "error"):
+            if out.get(key):
+                out[key] = "视频查阅仅记录操作状态。"
+        return out
+    if name in {"recent_chat", "qq_history"}:
+        # Keep the lookup scope and outcome, not another copy of the conversation.
+        for key in ("raw", "payload"):
+            if key in out:
+                out[key] = None
+        for key in ("text", "result"):
+            if out.get(key):
+                out[key] = "聊天查阅仅记录操作状态。"
+        return out
     if name in activity_context.TOOLS:
         for key in ("args", "raw", "payload"):
             if key in out:

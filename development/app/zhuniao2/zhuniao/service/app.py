@@ -29,7 +29,7 @@ from ..textutil import now_ms, ts_text
 from ..execution import management_context
 
 log = get_logger("service")
-VERSION = "2.0.0"
+from .. import __version__ as VERSION
 
 
 def _mask(cfg: Any) -> dict[str, Any]:
@@ -72,7 +72,7 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
     app = FastAPI(
         title="竹鸟",
         version=VERSION,
-        description="竹鸟 2.0 的驾驶舱后端（记忆 / 人格 / 工具 / 任务）",
+        description="竹鸟的驾驶舱后端（记忆 / 人格 / 工具 / 任务）",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
     )
@@ -109,8 +109,8 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
     from .. import plugins, qq, schedule
     from ..loop import Loop
 
-    from ..chat_windows import ChatWindows
-    turn_loop = Loop(windows=ChatWindows())
+    from ..chat_windows import ChatInbox
+    turn_loop = Loop(windows=ChatInbox())
     app.state.turn_loop = turn_loop  # 本地私聊接口要把消息交给同一个 loop 排队
     from ..free_activity_runtime import Runtime as FreeActivityRuntime
 

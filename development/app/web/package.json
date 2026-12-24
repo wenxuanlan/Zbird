@@ -1,9 +1,9 @@
 {
   "name": "zbird-web",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.5.0",
   "type": "module",
-  "description": "竹鸟 2.0 软件界面（翠竹植物学 · 纸本与竹墨双主题）",
+  "description": "竹鸟 2.5 Web 界面源码",
   "author": "竹鸟",
   "scripts": {
     "check": "tsc -b",

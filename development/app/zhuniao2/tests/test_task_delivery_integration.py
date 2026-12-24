@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 
-from test_chat_windows import host, reply, wait_for
+from test_chat_windows import say, host, reply, wait_for
 from zhuniao import db, execution, free_activity_runtime, llm, model_usage, qq, task_scene, tasks, work_runs
 from zhuniao.chat_windows import NOTICE
 from zhuniao.outbound_gate import OutboundGate
@@ -135,10 +135,11 @@ def test_private_report_from_window_to_completion(host, tmp_path, monkeypatch, p
         wire = str(messages)
         requests.append((ctx.where_key, ctx.actor, ctx.id, wire))
         if ctx.where_key == NOTICE:
-            where = json.loads(messages[1]["content"])[0]["where"]
-            response = reply("open", where)
+            page, = [m["content"] for m in messages if m["content"].startswith("【聊天通知】")]
+            where = json.loads(page.removeprefix("【聊天通知】"))[0]["where"]
+            response = reply("read", where)
         elif ctx.where_key == GROUP:
-            response = _tool("no_reply") if path == "silent" else reply(text="我去。")
+            response = _tool("no_reply") if path == "silent" else say(GROUP, "我去。")
         elif task := re.search(r"任务编号：([^；]+)；", wire):
             # 不从测试数据库给模型补题，必须在真实后台请求中找得到任务号和数据。
             tid = task[1]
@@ -151,7 +152,9 @@ def test_private_report_from_window_to_completion(host, tmp_path, monkeypatch, p
                 response = _tool(action, path="demo/web/index.html")
             elif action == "edit_file":
                 old, new = next(revisions)
-                read = next(m["content"] for m in reversed(messages) if m["role"] == "tool")
+                read, = [m["content"] for m in messages if m["role"] == "user"
+                         and "【本轮新读的文件材料" in m["content"]]
+                assert old not in next(m["content"] for m in reversed(messages) if m["role"] == "tool")
                 assert old in read
                 response = _tool(action, path="demo/web/index.html", old_string=old, new_string=new,
                                  expected_sha256=re.search(r"sha256=([0-9a-f]{64})", read)[1])
@@ -169,7 +172,7 @@ def test_private_report_from_window_to_completion(host, tmp_path, monkeypatch, p
             else:
                 response = _tool(action, tid=tid, result="网关已接受提交" if remote else "仅本地整理")
         elif any(m["role"] == "tool" for m in messages):
-            response = reply(text=ACK)
+            response = say(ctx.where_key, ACK)
         else:
             response = _tool("start_task", goal=goal, next_step="创建网页与说明" if project else "相加后写入报告",
                              delivery_file=filename if remote else "",
@@ -232,7 +235,7 @@ def test_private_report_from_window_to_completion(host, tmp_path, monkeypatch, p
                     expected_speech.append((GROUP, "我去。", "101"))
                 assert host.sent == expected_speech and not submissions
                 assert db.scalar("SELECT seen FROM chat_inbox WHERE where_key=?", (GROUP,)) == 1
-                assert t.windows.main == GROUP
+                assert not t.windows.pending_read() and not t.windows.unread()
                 if project:
                     assert not (workspace / "files" / filename).exists()
                     (workspace / "ready.flag").touch()
@@ -292,15 +295,22 @@ def test_private_report_from_window_to_completion(host, tmp_path, monkeypatch, p
     else:
         assert not scene.get("delivery")
     events = db.rows("SELECT run_id,tool,status FROM work_events WHERE kind='tool_result' ORDER BY id")
-    assert [e["tool"] for e in events] == ["start_task"] + (["no_reply"] if path == "silent" else []) + steps
+    communication = ["start_task", "send_message", "no_reply"]
+    before = steps.index("wait_task") + 1 if project else 0
+    group_tools = (["no_reply"] if path == "silent" else ["send_message", "no_reply"]) if interrupted else []
+    assert [e["tool"] for e in events] == communication + steps[:before] + group_tools + steps[before:]
     assert all(e["status"] == "ok" for e in events)
-    assert all(e["run_id"] == run["id"] for e in events[-len(steps):])
+    assert [e["tool"] for e in events if e["run_id"] == run["id"]] == steps
     assert requests[1][:2] == (PRIVATE, "203") and goal in requests[1][3]
+    group_seen = False
     for where, actor, run_id, wire in requests:
         if where == GROUP:
-            assert GROUP_TEXT in wire and SAMPLES not in wire
+            group_seen = True
+            assert GROUP_TEXT in wire and SAMPLES in wire and "任务编号：" not in wire
+            assert "start_task" in wire and "已看过" in wire
         if run_id == run["id"]:
-            assert (where, actor) == (PRIVATE, "203") and GROUP_TEXT not in wire
+            assert (where, actor) == (PRIVATE, "203")
+            assert (GROUP_TEXT in wire) == group_seen
 
     # 插话增加两次整段开销，不计入原私聊任务。等待仅增加一次发起等待的调用。
     assert len(requests) == 3 + 2 * interrupted + len(steps)

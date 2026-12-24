@@ -13,7 +13,7 @@ from typing import Any
 
 from .. import faces, file_url, gallery, humanize
 from ..config import get_config
-from ..db import bump_stat, rows
+from ..db import bump_stat
 from ..paths import get_paths, media_file
 from ..textutil import now_ms, truncate
 from . import Param, register
@@ -161,22 +161,46 @@ def save_to_gallery(path: str, reason: str = "", kind: str = "图") -> dict[str,
     return {"text": f"存进图库了（#{gid}）。", "payload": {"id": gid}}
 
 
+def _media_address(where, source):
+    """Addressing is independent of the source; preserve the local attachment boundary."""
+    from .. import qq
+
+    if not isinstance(where, str) or not where:
+        return "", {"ok": False, "error_code": "invalid_where", "text": "必须明确指定收件会话 where，本次未提交。"}
+    if qq.is_local(where) != qq.is_local(source):
+        return "", {"ok": False, "error_code": "desktop_boundary", "text": "桌面附件只能发回桌面。"}
+    if qq.is_local(where):
+        return where, None
+    kind, target = qq.split_where(where)
+    try:
+        ident = qq._strict_id(target) if kind else None
+    except ValueError:
+        ident = None
+    if ident is None:
+        return "", {"ok": False, "error_code": "invalid_where", "text": "请指定 group:群号 或 private:QQ号。"}
+    return f"{kind}:{ident}", None
+
+
 @register(
     "send_sticker",
     "发一张表情包——它是你的语气，不是内容：高兴、无语、累了、得意、委屈都有对应的一张。"
     "心情到位就发，别硬凑；同一轮最多一张；本工具只发表情包。"
     "要发 see_faces 里指定的一张，传 face_id=该本地编号（不是 QQ 编号）。"
     "发指定表情请调用本工具并传 face_id；不指定编号时仍可按 emotion 选择。"
-    "正文不要用 [编号] 代替调用。支持当前 QQ 会话或桌面私密对话 local:desktop；须已开启表情且库中有可用文件。",
-    [Param("emotion", "string", "想要什么情绪：开心｜无语｜疑惑｜生气｜委屈｜得意｜害羞｜打招呼｜累了｜认真｜吃饭｜爱心"),
+    "正文不要用 [编号] 代替调用。明确指定 QQ 会话或当前本地回合的 local:desktop；须已开启表情且库中有可用文件。",
+    [Param("where", "string", "明确的收件地址 group:群号、private:QQ号 或 local:desktop", required=True),
+     Param("emotion", "string", "想要什么情绪：开心｜无语｜疑惑｜生气｜委屈｜得意｜害羞｜打招呼｜累了｜认真｜吃饭｜爱心"),
      Param("face_id", "integer",
            "see_faces 返回的本地表情库编号（#编号）；不是 QQ 表情编号。传了就优先发这一张。")],
     scope="表情",
 )
 def send_sticker(emotion: str = "", *, face_id: int | None = None,
-                 where_key: str = "") -> dict[str, Any]:
+                 where: str = "", where_key: str = "") -> dict[str, Any]:
     from .. import qq
 
+    where_key, error = _media_address(where, where_key)
+    if error:
+        return error
     kind, target_id = qq.split_where(where_key)
     if not (kind and target_id.isdigit()) and not qq.is_local(where_key):
         return {"ok": False, "text": "会话无效，本次未提交。"}
@@ -338,22 +362,28 @@ def download_file(url: str, name: str = "") -> dict[str, Any]:
 @register(
     "send_file",
     "发送本地文件或受控下载的HTTP(S)直链文件；name与url二选一，直链必须给display_name。"
-    "支持当前 QQ 会话或桌面私密对话 local:desktop；本地文件须在受控目录内，音视频也用本工具发送，播放取决于客户端格式支持。",
-    [Param("name", "string", "本地文件名或路径（旧语义不变）"),
+    "明确指定 QQ 会话或当前本地回合的 local:desktop；本地文件须在受控目录内，音视频也用本工具发送，播放取决于客户端格式支持。",
+    [Param("where", "string", "指定 group:群号、private:QQ号 或 local:desktop；已绑定的任务交付按原约定，不另指定"),
+     Param("name", "string", "本地文件名或路径（旧语义不变）"),
      Param("say", "string", "兼容参数；文件上传不另发配话"),
      Param("url", "string", "HTTP(S)直链；不可同时给name"),
      Param("display_name", "string", "直链必填的单文件展示名；不可含路径")],
     scope="文件",
 )
-def send_file(name: str = "", say: str = "", *, url: str = "", display_name: str = "", where_key: str = "") -> dict[str, Any]:
+def send_file(name: str = "", say: str = "", *, url: str = "", display_name: str = "",
+              where: str = "", where_key: str = "") -> dict[str, Any]:
     from .. import execution, task_delivery
     if run := task_delivery.bound(execution.current()):
+        if where and where != where_key:
+            return {"ok": False, "error_code": "invalid_where", "text": "不能改变约定的任务交付目标。"}
         return task_delivery.submit(run, name, where_key, remote=bool(url or display_name))
+    source = where_key
+    where_key, error = _media_address(where, source)
+    if error:
+        return error
     if url != "" or display_name != "":
-        return _send_url_file(name, say, url, display_name, where_key)
+        return _send_url_file(name, say, url, display_name, where_key, source)
 
-    if not where_key:
-        return {"ok": False, "text": "不知道往哪儿发。", "error_code": "missing_where"}
     if not isinstance(name, str) or not name or not isinstance(say, str):
         return {"ok": False, "text": "文件名和配话必须是字符串，且文件名不能为空。", "error_code": "invalid_file_arguments"}
     if name.lower().startswith(("http://", "https://")):
@@ -393,7 +423,7 @@ def send_file(name: str = "", say: str = "", *, url: str = "", display_name: str
     return {"ok": True, "emitted": True, "text": f"网关已接受文件提交：{p.name}" + warning}
 
 
-def _send_url_file(name, say, url, display_name, where_key):
+def _send_url_file(name, say, url, display_name, where_key, source):
     from .. import execution, file_url, outbound_gate, qq
     from . import TOOLS
 
@@ -409,7 +439,7 @@ def _send_url_file(name, say, url, display_name, where_key):
     submitted = False
     try:
         # An unbound direct Python call is not permission to initiate a download.
-        if (context is None or context.where_key != where_key
+        if (context is None or context.where_key != source
                 or not context.permits(TOOLS["send_file"]) or not qq.can_speak(where_key)):
             return {"ok": False, "status": "blocked", "text": "权限或发送策略阻断，未下载或提交。"}
         with outbound_gate.operation_scope() as token:
@@ -492,26 +522,22 @@ def face_stats() -> dict[str, Any]:
 
 @register(
     "recent_chat",
-    "翻最近的聊天流水（谁在什么时候说了什么）。",
+    "查看最近聊天，默认完整回看。指定 QQ 会话可用 delta=true 只看本次工作中未展示的行、实际发言和处理状态变化。"
+    "完整读到的定向文字才记为已看，不等于已处理，不改变发言目标。跨会话总览只作预览。需附件或登记委托时优先用 chat_inbox.read 取完整来信；unfinished 查未结算。",
     [Param("where", "string", "哪个会话（空=全部）"),
-     Param("limit", "int", "看几条", default=20)],
+     Param("limit", "int", "最近几条（1–80）", default=20),
+     Param("delta", "bool", "仅指定 private: 或 group: 会话时可取增量，默认 false", default=False)],
     scope="通用",
 )
-def recent_chat(where: str = "", limit: int = 20) -> dict[str, Any]:
+def recent_chat(where: str = "", limit: int = 20, delta: bool = False) -> dict[str, Any]:
+    from ..chat_windows import recent_page
+
+    where = str(where or "")
+    if type(delta) is not bool or (delta and not where.startswith(("private:", "group:"))):
+        return {"ok": False, "text": "delta 请用布尔值；取增量时请指定 QQ 私聊或群聊。"}
     n = max(1, min(80, int(limit or 20)))
-    if where:
-        out = rows("SELECT * FROM messages WHERE where_key=? ORDER BY ts_ms DESC LIMIT ?", (str(where), n))
-    else:
-        out = rows("SELECT * FROM messages ORDER BY ts_ms DESC LIMIT ?", (n,))
-    if not out:
-        return "还没有聊天记录。"
-    out.reverse()
-    lines = []
-    for m in out:
-        who = str(m["who_name"] or m["who_id"] or "?")
-        flag = "(我)" if m["is_bot"] else ""
-        lines.append(f"[{str(m['ts_ms'])[-8:-3]}] {who}{flag}：{truncate(str(m['text']), 80)}")
-    return "\n".join(lines)
+    page = recent_page(where, n, delta=delta)
+    return {"text": page.text, "payload": page}
 
 
 _OMITTED = object()
@@ -541,7 +567,7 @@ def _message_row(where, row_id):
 
 
 def _message_receipt(where, result, reference, mentions):
-    """模型看到短回执；已确认的实际正文交给原有回合记忆和目标窗口。"""
+    """模型看到短回执；已确认的实际正文交给原有回合记忆和目标会话。"""
     status = result.get("status")
     confirmed = status == "confirmed" and result.get("ok") is True
     if not confirmed and (status not in ("blocked", "not_sent", "rejected", "unknown")
@@ -576,10 +602,10 @@ def _message_receipt(where, result, reference, mentions):
 @register(
     "send_message",
     "向一个会话发文字。默认整条发送，保留换行。引用和群内点名可一起用，仅在首段生效。"
-    "发送后可继续做事，后续普通回复仍回本轮来源；说完可用 no_reply 收尾。local:desktop 仅当前本地回合可用。",
-    [Param("where", "string", "current 指本轮聊天；也可指定 group:群号、private:QQ号、local:desktop。后台请写明目标", required=True),
+    "普通正文不外发，发送后可继续做事或用 no_reply 收尾。local:desktop 仅当前本地回合可用。",
+    [Param("where", "string", "必须明确指定 group:群号、private:QQ号、local:desktop，不使用 current", required=True),
      Param("text", "string", "正文；真正点名用 mentions", required=True),
-     Param("reply_row", "integer", "引用目标 QQ 窗口已读记录的 id，与 reply_to 二选一"),
+     Param("reply_row", "integer", "引用目标 QQ 会话已读记录的 id，与 reply_to 二选一"),
      Param("reply_to", "string", "同会话的 QQ message_id（可为负）或桌面消息 id，不是 history_id"),
      Param("mentions", "array", "群内要 @ 的成员 QQ 号列表"),
      Param("split", "bool", "按聊天习惯拆句，默认否", default=False),
@@ -596,8 +622,6 @@ def send_message(where: str, text: str, split: bool = False, reply_to: str = "",
         return _message_blocked("invalid_arguments", "请核对参数：where、text、reply_row、reply_to、mentions、split、polish。")
     ctx = execution.current()
     source = ctx.where_key if ctx is not None else loop_mod.current_where()
-    if where == "current":
-        where = source
     if not isinstance(where, str):
         return _message_blocked("invalid_where", "请指定目标会话。")
     local = qq.is_local(where)
@@ -625,10 +649,10 @@ def send_message(where: str, text: str, split: bool = False, reply_to: str = "",
         return _message_blocked("invalid_mentions", "请提供有效的群成员 QQ 号。")
     if reply_row is not _OMITTED:
         if local or reply_to != "":
-            return _message_blocked("qq_reply_invalid", "QQ 窗口行号和消息编号只选一项。")
+            return _message_blocked("qq_reply_invalid", "QQ 会话行号和消息编号只选一项。")
         reply_to = _message_row(where, reply_row)
         if not reply_to:
-            return _message_blocked("qq_reply_invalid", "在目标窗口的已读行中找不到可引用的消息。")
+            return _message_blocked("qq_reply_invalid", "在目标会话的已读行中找不到可引用的消息。")
     if reply_to != "":
         if local:
             from .. import private_chat

@@ -81,11 +81,6 @@ def test_live_task_page_survives_switch_and_compression_but_not_revision(host, t
         sequence.append(ctx.where_key)
         if ctx.where_key == GROUP:
             groups.append(messages)
-            if len(groups) == 1:
-                state = next(m["content"] for m in messages if m["content"].startswith("【宿主输入状态"))
-                sources = json.loads(state.split("\n", 1)[1])
-                source = next(s["source_id"] for s in sources if s["where_key"] == PRIVATE)
-                return _tool("select_execution_source", source_id=source)
             return reply(text="散步好。")
         assert (ctx.where_key, ctx.actor, ctx.id) == (PRIVATE, "203", run_id)
         work.append(messages)
@@ -129,10 +124,12 @@ def test_live_task_page_survives_switch_and_compression_but_not_revision(host, t
             return verified["sha256"][:8]
 
     digest = asyncio.run(go())
-    assert sequence == [PRIVATE, PRIVATE, GROUP, PRIVATE, PRIVATE, PRIVATE, PRIVATE, GROUP, PRIVATE]
+    assert sequence == [PRIVATE, PRIVATE, GROUP, PRIVATE, PRIVATE, PRIVATE, PRIVATE, PRIVATE]
     assert GROUP_TEXT in str(groups[0])
-    assert all(text not in str(groups) for text in (goal, "任务编号：", "bamboo.zip", digest))
-    assert all(text not in str(work) for text in (GROUP_TEXT, other, "这句因插话过时"))
+    assert "package_project" in str(groups) and "bamboo.zip" in str(groups)
+    assert all(text not in str(groups) for text in (goal, "任务编号："))
+    assert GROUP_TEXT in str(work[2])
+    assert all(text not in str(work) for text in (other, "这句因插话过时"))
     pages = [_page(m, tid, goal) for m in work[:-1]]
     assert all("约定 v1" in page and "bamboo.zip" in page for page in pages)
     assert all("未核验" in page and digest in page for page in pages[1:-1])

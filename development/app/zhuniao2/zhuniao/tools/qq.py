@@ -455,7 +455,7 @@ def qq_group_honor(group_id: str = "", 类型: str = "all") -> dict[str, Any]:
 
 @register(
     "qq_history",
-    "翻某个人/某个群最近说过的话（群里给群号，私聊给 QQ 号）。",
+    "翻查 QQ 网关历史节选（群里给群号，私聊给 QQ 号）。不代表新消息，不改变窗口未读。",
     [
         Param("group_id", "string", "群号（翻群记录时给）"),
         Param("uid", "string", "QQ 号（翻私聊记录时给）"),
@@ -491,15 +491,15 @@ def qq_history(group_id: str = "", uid: str = "", limit: int = 20) -> dict[str, 
         编号 = str(m.get("message_id") or m.get("real_id") or "").strip() or "未知"
         # 编号要留在正文里：模型只看得到 text，reaction 那类工具得靠这个号去指消息。
         out.append(f"- [编号 {编号}] {名字}：{truncate(str(文本), 80)}")
-    return {"text": f"{谁} 最近 {len(out)} 条{tail}：\n" + _lines(out), "payload": msgs[-n:]}
+    return {"text": f"【QQ 历史节选，不是新消息】{谁} 最近 {len(out)} 条{tail}：\n" + _lines(out), "payload": msgs[-n:]}
 
 
 @register(
     "qq_forward",
     "把最近的一段聊天记录做成一条「合并转发」发到群或私聊（转给谁就看谁，不用一句句重打）。参数：where=发到哪、source=从哪取记录、count=取几条、note=附一句话。仅支持 QQ 目标，不支持 local:desktop。",
     [
-        Param("where", "string", "发到哪：group:群号 / private:QQ号；不给就发回当前会话"),
-        Param("source", "string", "从哪个会话取记录：group:群号 / private:QQ号；不给就用当前会话"),
+        Param("where", "string", "发到哪：group:群号 / private:QQ号", required=True),
+        Param("source", "string", "从哪个会话取记录：group:群号 / private:QQ号", required=True),
         Param("count", "int", "取最近多少条（1~50）", default=20),
         Param("note", "string", "转发时附在上面的一句说明（可选）"),
     ],
@@ -512,8 +512,8 @@ def qq_forward(where: str = "", source: str = "", count: int = 20, note: str = "
     from ..config import get_config
 
     cfg = get_config()
-    target = (where or where_key or "").strip()
-    source = (source or where_key or "").strip()
+    target = (where or "").strip()
+    source = (source or "").strip()
     kind, target_id = _where_parts(target)
     if kind not in ("group", "private") or not target_id:
         return {"ok": False, "text": "得说清发到哪：group:群号 或 private:QQ号。"}

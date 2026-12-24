@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from catalog_helpers import directory
 
 from zhuniao import (brain, config, context_budget, execution, free_activity_runtime as fa,
                      intention_events, intentions, llm, paths, plugins, tools, work_context)
@@ -90,6 +91,7 @@ def menu(request):
 def test_actual_request_reads_only_the_selected_section(wire, source):
     before, after = wire.run(source, reply(calls=[READ]), reply("结束"))
     assert "read_method" in menu(before)
+    # This fixture deliberately grants only two tools outside the chat case.
     assert ("load_tools" in menu(before)) == (source == "chat")
     assert OLD not in str(before) and "先 phone_dump" not in str(before)
     assert "先 phone_dump" not in str(after) and "其它章节标记" not in str(after)
@@ -181,10 +183,9 @@ def test_plugin_with_the_same_name_does_not_get_builtin_guide(wire):
     assert "重新读取" not in str(after)
 
 
-def test_load_tools_cannot_grant_a_filtered_method(wire):
-    reqs = wire.run("chat", reply(calls=[("load_tools", dict(names=["read_method"]))]),
-                    reply(calls=[READ]), reply("结束"), tool_filter=lambda n: n != "read_method")
-    assert "load_tools" in menu(reqs[0])
+def test_full_tools_cannot_grant_a_filtered_method(wire):
+    reqs = wire.run("chat", reply(calls=[READ]), reply("结束"), tool_filter=lambda n: n != "read_method")
+    assert "current_time" in menu(reqs[0])
     assert all("read_method" not in menu(req) and OLD not in str(req) for req in reqs)
 
 
@@ -217,9 +218,9 @@ def test_only_short_entry_for_ordinary_chat(wire):
     assert "要联系主人" not in fa._SYSTEM and "给主人发一句消息" not in fa._SYSTEM
 
 
-def test_catalog_indexes_first_sentence_then_expands_only_current_grants(wire):
-    # 同名插件不是内置技能。目录不能拼进第二句/下一行，展开后才给完整定义。
-    extra = "完整步骤只在展开后读"
+def test_full_plugin_definition_and_live_revocation_are_independent_of_admin_titles(wire):
+    from zhuniao.tool_catalog import short_description
+    extra = "完整步骤与参数"
     plugin = tools.ToolSpec("skills", f"查询花历。{extra}\n另有附注", lambda: pytest.fail("查目录不能调用工具"),
                             (tools.Param("mode", required=True, enum=("week", "season")),), source="garden")
     multiline = replace(plugin, name="garden_log", description=f"列出养护记录\n{extra}")
@@ -233,21 +234,18 @@ def test_catalog_indexes_first_sentence_then_expands_only_current_grants(wire):
         revoked.add("skills")
         return reply(calls=[("current_time", {})])
 
-    before, opened, after = wire.run("chat", reply(calls=[("load_tools", {"names": ["skills"]})]),
-                                     revoke, reply("结束"), ctx=ctx)
-
-    def directory(req):
-        block, = (m["content"] for m in req["messages"] if str(m.get("content")).startswith("【可查的工具目录"))
-        return dict(line.split(" ", 1) for line in block.splitlines()[1:])
-
-    first = directory(before)
-    assert first["skills"] == "查询花历。" and "列出养护记录" in first["garden_log"]
-    assert first["garden_day"].endswith("…")
-    assert extra not in str(before) and "skills" not in menu(before)
-    assert all(0 < len(hint) <= 22 for hint in first.values())
-    assert directory(opened) == first
-    assert plugin.schema() in opened["tools"] and "garden_log" not in menu(opened)
-    assert "skills" not in directory(after) and "skills" not in menu(after) and extra not in str(after)
+    load = reply(calls=[("load_tools", {"names": ["skills", "garden_log"]})])
+    before, opened, after = wire.run("chat", load, revoke, reply("结束"), ctx=ctx)
+    assert short_description(plugin.description) == "查询花历。"
+    assert short_description(multiline.description) == "列出养护记录"
+    assert short_description(long.description).endswith("…")
+    assert all(0 < len(short_description(x.description)) <= 22 for x in ctx.grants.values())
+    titles = directory(before["messages"])
+    assert titles["skills"] == "查询花历。" and titles["garden_log"] == "列出养护记录"
+    assert extra not in str(before) and not {"skills", "garden_log"} & menu(before)
+    assert plugin.schema() in opened["tools"] and multiline.schema() in opened["tools"]
+    assert "skills" not in directory(after["messages"])
+    assert "skills" not in menu(after) and multiline.schema() in after["tools"]
 
 
 def test_management_catalog_includes_registered_options_and_provider(zb_db, monkeypatch):
@@ -277,9 +275,10 @@ def test_management_catalog_includes_registered_options_and_provider(zb_db, monk
     ("skills", "skills", "trial.answers"),
     ("spaces", "spaces", "window.zbird.save"),
 ])
-def test_guide_example_in_expanded_tool_is_callable(wire, name, target, marker):
+def test_guide_example_discoverable_then_callable(wire, name, target, marker):
     before, opened = wire.run("chat", reply(calls=[("load_tools", {"names": [name]})]), reply("结束"))
-    assert name not in menu(before) and target in menu(opened) and marker not in str([before, opened])
+    assert name in directory(before["messages"]) and name not in menu(before) and marker not in str(before)
+    assert {name, target} <= menu(opened) and marker not in str(opened)
     entries = {s["function"]["name"]: s["function"] for s in opened["tools"]}
     description = entries[name]["description"]
     start = description.find("{")

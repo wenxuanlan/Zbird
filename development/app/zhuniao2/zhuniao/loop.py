@@ -921,8 +921,29 @@ class Loop:
         return (not (where.startswith('group:') and where[6:] in self.context.config.get('qq_disabled_groups', []))
                 and not self.context.storage.is_muted(where, ''))
 
+    def _main_busy(self):
+        status = self.main_runtime.status()
+        return status['pending'] > status.get('video_waiting', 0)
+
+    def _present_read(self, items, token):
+        # Normally wait for settlement. A parked video releases only the read
+        # reservation; this task retains the original operation until settlement.
+        released = items[0]['video_wait'] = asyncio.Event()
+        task = asyncio.create_task(self._present(items, None), name='zb-chat-read')
+        self._tasks.add(task)
+
+        def finished(done):
+            self._tasks.discard(done)
+            self._gate.revoke(token)
+            if not done.cancelled() and done.exception() and released.is_set():
+                log.warning("视频等待后的材料处理失败（%s）", type(done.exception()).__name__)
+            released.set()
+
+        task.add_done_callback(finished)
+        return task, released
+
     async def _attend(self):
-        """One owner for opening windows. Ordinary arrivals do not submit while busy."""
+        """Present only explicitly requested batches. Idle notifications never interrupt work."""
         from .chat_windows import NOTICE, NOTICE_ERRORS
         windows = self.windows
         while self._queue.snapshot().accepting:
@@ -937,58 +958,57 @@ class Loop:
             self._attention.clear()
             if not self._queue.snapshot().accepting:
                 break
-            # Debounce already runs per chat. Merge simultaneously ready windows as well.
-            await asyncio.sleep(.35 if windows.mode != 'chat' else .05)
+            # Debounce already runs per chat. Merge simultaneous reminders as well.
+            await asyncio.sleep(.35)
             if not self._queue.snapshot().accepting:
                 break
             token = None
-            where = ''
+            items = []
             try:
                 await self._tracker.run(windows.expire)
-                if self.main_runtime.status()['pending'] and windows.mode != 'chat':
+                if self._main_busy():
                     continue
-                rows = await self._tracker.run(windows.unread)
-                where = windows.direct(rows)
+                where = windows.pending_read()
                 if not where:
+                    rows = await self._tracker.run(windows.unread)
                     edges = tuple(r['edge'] for r in windows.notices(rows))
                     if not edges or edges == windows.failed_notice:
                         continue
                 token = self._gate.new_operation()
                 with bind_operation(token):
                     if not where:
-                        if self.main_runtime.status()['pending']:
+                        if self._main_busy():
                             continue
-                        context = execution.service_context('window-notice', NOTICE, names=(),
-                            budget=execution.ContinuousBudget(seconds=None))
+                        context = self.context.permission('window-notice', NOTICE)
                         result = await self._think('', context=context, window_notice=True, automatic_recall=False)
                         if result.error:
                             code = result.error if result.error in NOTICE_ERRORS else 'selection_local'
                             self._observe_error(NOTICE, 'window_notice', code)
                         continue
-                    items = await self._tracker.run(windows.take, where)
+                    items = await self._tracker.run(windows.claim, where)
                     if not items or not self._available(where):
+                        self._attention.set()  # consumed an empty snapshot; check the next request
                         continue
-                    if self.main_runtime.status()['pending'] and windows.mode != 'chat':
-                        continue
-                    windows.explicit.discard(where)
-                    windows.reading = where
                     for item in items:
                         if self.context.storage.is_muted(where, item['uid']):
                             item.update(muted=True, keep=False, credential=None)
                             item['ask'] = '【已屏蔽，仅作背景】' + item['ask']
-                    await self._present(items, None)
+                    task, released = self._present_read(items, token)
+                    token = None  # task owns revocation even after the read yields
+                    await released.wait()
+                    if task.done():
+                        task.result()
                     if items[0].get('deferred'):
+                        windows.postpone(where, items)
                         continue
                     if not items[0].get('read'):
-                        windows.paused.add(where)
-                    else:
-                        self._attention.set()
+                        windows.pause_failed(items)
+                    self._attention.set()
             except Exception as exc:
-                if where:
-                    windows.paused.add(where)
-                log.warning("聊天窗口推进失败（%s）", type(exc).__name__)
+                windows.pause_failed(items)
+                log.warning("主动查阅失败（%s）", type(exc).__name__)
             finally:
-                windows.reading = ''
+                windows.release()
                 if token is not None:
                     self._gate.revoke(token)
 
@@ -996,9 +1016,8 @@ class Loop:
         await self._tracker.run(self._recall_batch, items)
         last = items[-1]
         context = self._batch_context(items)
-        if leases is None and any(i.get('restored') for i in items):
-            # A recovered packet has display provenance but no live action grant.
-            context = context.narrow({'no_reply', 'recent_chat'})
+        # 恢复的是过滤过的来信，不是上次的操作凭证。普通工具来自本体当前策略；
+        # 需要原消息证明的操作仍在下面绑定真实 credential，恢复包不会伪造它。
         where_reset = _cv_where.set(last['where'])
         uid_reset = _cv_uid.set(context.actor)
         trig_reset = _cv_trigger.set(last['trigger']) if last.get('trigger') is not None else None
@@ -1330,7 +1349,7 @@ class Loop:
         poke_ids = [item['trigger']['seq'] for item in items
                     if (item.get('trigger') or {}).get('poke') and item.get('keep')
                     and item['text'] == item['trigger']['text']]
-        # 窗口线路在含正文的模型请求正常返回后推进；准备/排队/通知/召回不算。
+        # 主动查阅在含正文的模型请求正常返回后推进；准备/排队/通知/召回不算。
         seen_ids: set[int] = set()
         def on_seen(message_ids):
             if inbox_ids:
@@ -1353,11 +1372,7 @@ class Loop:
 
             # ③ 说：按拟人节奏发出去
             if said:
-                if inbox_ids:
-                    await self._tracker.run(self.windows.settle, inbox_ids, delivery='unknown')
                 sent = await self.speak(where, said, is_group=is_group, mentioned=mentioned, polish=True)
-                if inbox_ids:
-                    await self._tracker.run(self.windows.settle, inbox_ids, delivery=sent.status)
                 thought.text = "\n".join(sent)
                 if sent.status != "confirmed" or sent.ledger_warning:
                     thought.text += "\n[发送回执] " + sent.receipt()["text"]
@@ -1383,23 +1398,34 @@ class Loop:
                 if turn.tids and turn.costs:
                     await self._tracker.run(turn.commit)
             stopped = getattr(thought, 'stopped', False)
-            if inbox_ids and thought.error and not any(c.get('error_code') == 'qq_result_unknown' for c in thought.calls):
-                await self._tracker.run(self.windows.settle, inbox_ids, delivery='processing_failed')
-            elif inbox_ids and items[0].get('read'):
-                if any(c.get('error_code') == 'qq_result_unknown' for c in thought.calls):
-                    await self._tracker.run(self.windows.settle, inbox_ids, delivery='unknown')
-                elif not (thought.error or stopped or thought.reasoned_only):
+            # A send receipt belongs to its explicit destination, never to the last read.
+            receipts = [c['raw'] for c in thought.calls if c.get('name') == 'send_message'
+                        and isinstance(c.get('raw'), dict) and c['raw'].get('where') == where]
+            status = next((r['status'] for r in reversed(receipts) if r.get('status')), '')
+            if any(r.get('status') == 'unknown' for r in receipts):
+                status = 'unknown'
+            elif any(r.get('status') == 'confirmed' for r in receipts):
+                status = 'confirmed'
+            if inbox_ids:
+                if status and items[0].get('read'):
+                    await self._tracker.run(self.windows.settle, inbox_ids, delivery=status,
+                                            processed=status == 'confirmed')
+                elif thought.error:
+                    await self._tracker.run(self.windows.settle, inbox_ids, delivery='processing_failed')
+                elif items[0].get('read') and not (stopped or thought.reasoned_only):
                     silent = not thought.spoke and any(c.get('name') == 'no_reply' and c.get('ok') is True
-                                                       for c in thought.calls)
+                                                       and not c.get('video_pause') for c in thought.calls)
                     await self._tracker.run(self.windows.settle, inbox_ids, processed=True,
-                        delivery='' if sent is not None else 'no_reply' if silent else 'processed_without_send')
-            if sent is None and not thought.error and not stopped and seen_ids:
+                        delivery='no_reply' if silent else 'processed_without_send')
+            if sent is None and seen_ids and (status or (not thought.error and not stopped)):
                 from . import work_context
                 try:
                     await self._tracker.run(
                         work_context.append_delivery, event_id='chat-delivery:' + uuid.uuid4().hex,
-                        where_key=where, message_ids=sorted(seen_ids), text='', return_state=False,
-                        status='processed_without_send', ledger_warning=False, submitted_text='')
+                        where_key=where, message_ids=sorted(seen_ids), return_state=False,
+                        text="\n".join(part for r in receipts for part in r.get('已确认段', ())),
+                        status=status or 'processed_without_send',
+                        ledger_warning=any(r.get('记账异常') for r in receipts), submitted_text='')
                 except Exception:
                     log.warning("输入处理事实入共享经历失败（%s）", where, exc_info=True)
             said = output_text
@@ -1409,7 +1435,11 @@ class Loop:
                 # 只更新本会话这条用户消息的状态：界面看得见结果，失败不自动重发。
                 # 工具代发（直接发图/语音）时 said 为空，但那是真发出去了：靠本轮容器里
                 # 真实落盘的 assistant id 认账，发去 QQ 的不会进这里。发送链不动。
-                if thought.error:
+                if status == 'confirmed':
+                    private_chat.note_status_for_turn(where, turn_ids, 'replied')
+                elif status:
+                    private_chat.note_status_for_turn(where, turn_ids, 'send_failed', '发送没有确认，先核实，勿重发')
+                elif thought.error:
                     private_chat.note_status_for_turn(where, turn_ids, 'error', thought.error)
                 elif stopped:
                     private_chat.note_status_for_turn(where, turn_ids, 'error', '本来源已停止')
@@ -1424,7 +1454,7 @@ class Loop:
                     private_chat.note_status_for_turn(where, turn_ids, 'silent')
             # 工具代说时 said 为空，但执行及配话仍须进入下一轮上下文。
             # memory_reply 只记账，绝不交给 speak，避免重复发送或暴露工具日志。
-            remembered = thought.memory_reply()
+            remembered = thought.memory_reply(where=where) if inbox_ids else thought.memory_reply()
             memory_items = [item for item in items if not item.get('muted')]
             if (remembered and memory_items and not any('合并转发' in item['inc']
                                        or '合并转发' in (item['inc'].get('引用') or {}) for item in items)
@@ -1446,7 +1476,7 @@ class Loop:
 
         # A background job may have started during recall/render. No await between the
         # last check and MainRuntime.submit_wait registering this source on this loop.
-        if inbox_ids and self.windows.mode != 'chat' and self.main_runtime.status()['pending']:
+        if inbox_ids and self._main_busy():
             items[0]['deferred'] = True
             return
         notice = self.windows.take_selection_cost(where, inbox_ids[-1]) if inbox_ids else None
@@ -1468,8 +1498,8 @@ class Loop:
                 scene_message_ids=scene_ids,
                 **({'poke_message_ids': poke_ids} if poke_ids else {}),
                 on_messages_seen=on_seen,
-                **({'inbox_ids': inbox_ids} if inbox_ids else {}),
-                on_output=output,
+                **({'inbox_ids': inbox_ids, 'video_wait': items[0].get('video_wait')} if inbox_ids else {}),
+                on_output=None if inbox_ids else output,
                 on_complete=completed,
                 **({'participation_hint': participation_hint} if is_group else {}),
             )

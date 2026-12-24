@@ -4,6 +4,7 @@ from contextlib import contextmanager
 
 import pytest
 
+from catalog_helpers import directory
 from test_daily_impressions_runtime import reply, runtime
 from test_method_guides import menu, wire
 from test_observation_api import client, rule
@@ -103,7 +104,7 @@ def test_flow_real_dispatch_duplicate_and_read_only_history(studio, client):
         assert detail["runs"][0]["run_id"] == run_id and MARK not in json.dumps(detail["runs"])
 
 
-def test_chat_menu_opens_on_demand_and_returns_judgement_to_current_model(wire, runtime):
+def test_expand_then_start_skill_and_receive_judgement(wire, runtime):
     ctx = execution.service_context("101", "group:51")
     args = start(ctx, [{"id": "judge", "ask": "是否记下？", "data": {"$ref": "input.prompt"}},
                        {"id": "done", "tool": "current_time"}])
@@ -114,9 +115,10 @@ def test_chat_menu_opens_on_demand_and_returns_judgement_to_current_model(wire, 
         return reply(calls=[("skills", dict(action="resume", run_id=row["run_id"],
                                              request_id="continue", answer={"decided": True}))])
 
-    before, opened, waiting, done = wire.run("chat", reply(calls=[("load_tools", {"names": ["skills"]})]),
-                                             reply(calls=[("skills", args)]), answer, reply("已完成"), ctx=ctx)
-    assert "skills" not in menu(before) and "skills" in menu(opened)
+    load = reply(calls=[("load_tools", {"names": ["skills"]})])
+    initial, before, waiting, done = wire.run("chat", load, reply(calls=[("skills", args)]), answer, reply("已完成"), ctx=ctx)
+    assert "skills" in directory(initial["messages"]) and "skills" not in menu(initial)
+    assert "skills" in menu(before)
     assert "是否记下" not in str(before) and "是否记下" in str(waiting)
     assert MARK in str(waiting) and "completed" in str(done)
     assert MARK not in str(work_context.load_shared())

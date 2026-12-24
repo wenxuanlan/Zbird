@@ -50,7 +50,7 @@ def test_same_version_unions_overlaps_without_filling_gaps(desk):
     stored = work_context.load_shared()["messages"]
     assert "second731" not in str(stored) and len([m for m in stored if m["role"] == "tool"]) == 5
     fresh, = _event(session, replace(ctx, id="another"), reply("其他输入"))
-    assert "second731" not in _plain(fresh)
+    assert _plain(fresh).count("second731") == 1 and "上次已读" in _plain(fresh)
     records = [e["details"] for e in work_events.list_events()["events"]
                if e["details"].get("phase") == "file_material"]
     assert any(r["merged_lines"] == 5 and r["shown_lines"] == 4 for r in records)
@@ -58,12 +58,12 @@ def test_same_version_unions_overlaps_without_filling_gaps(desk):
                if e["details"].get("phase") == "file_material")
 
 
-def test_search_body_is_a_single_turn_snapshot(desk):
+def test_search_body_continues_without_polluting_shared_history(desk):
     session, ctx, _ = desk
     _, found, later = _event(session, ctx, reply(calls=[("search_files", {"query": "731"})]),
                              reply(calls=[("current_time", {})]), reply("完成"))
     assert "notes.md:2" in _plain(found) and "second731" in _plain(found)
-    assert "second731" not in _plain(later) and "second731" not in str(work_context.load_shared())
+    assert _plain(later).count("second731") == 1 and "second731" not in str(work_context.load_shared())
 
 
 @pytest.mark.parametrize("change", ["edit", "revoke", "workspace", "archive", "idle"])
@@ -87,8 +87,8 @@ def test_revalidate_visible_receipt_and_source(desk, change):
             return reply(calls=[read(1, 3)])
         if len(seen) == 2:
             update()
-        if change == "archive" and len(seen) == 2:
-            return reply(calls=[("compress_context", {"summary": "合成摘要", "keep_last": 0})])
+        if change == "archive" and len(seen) == 3:
+            return reply(calls=[("compress_context", {"summary": "", "keep_last": 2, "release_tokens": 500})])
         if change == "edit" and len(seen) == 3:
             return reply(calls=[read(1, 3)])
         return reply(calls=[("current_time", {})]) if len(seen) < 5 else reply("结束")
@@ -100,8 +100,11 @@ def test_revalidate_visible_receipt_and_source(desk, change):
         if step.idle:
             break
     assert step.idle and not step.settled[0].thought.error
-    assert "second731" in seen[1] and "second731" not in seen[4]
-    if change != "idle":
+    assert "second731" in seen[1] and ("second731" in seen[4]) == (change == "idle")
+    if change == "archive":
+        assert work_context.load_shared()["archives"]
+        assert "second731" in seen[2] and "second731" not in seen[3]
+    elif change != "idle":
         assert "second731" not in seen[2]
     if change == "edit":
         assert "replacement731" not in seen[2] and "replacement731" in seen[3]
@@ -120,3 +123,34 @@ def test_old_successful_pages_fold_only_on_wire(desk):
     assert "second731" not in str(projected) and "正整数" in str(projected), projected
     assert "second731" in str(work_context.load_shared())
     assert [m["tool_call_id"] for m in projected if m["role"] == "tool"] == ["0", "1", "2"]
+
+def test_last_page_follows_open_main_across_windows_but_expires_with_its_grant(desk):
+    session, ctx, _ = desk
+    live = [True]
+    original = replace(ctx, approval_source="open:tool-policy", skill_origin="activity:fixture",
+                       permission_check=lambda name: live[0] or name != "search_files")
+    _event(session, original, reply(calls=[("search_files", {"query": "731"})]), reply("done"))
+    later = replace(ctx, approval_source="open:tool-policy", actor="peer", where_key="private:9")
+    restricted = replace(later, skill_origin="task:another")
+    assert "second731" not in _plain(_event(session, restricted, reply("work"))[0])
+    assert "second731" in _plain(_event(session, later, reply("continue"))[0])
+    live[0] = False
+    assert "second731" not in _plain(_event(session, later, reply("revoked"))[0])
+    live[0] = True
+    assert "second731" not in _plain(_event(session, later, reply("still revoked"))[0])
+
+
+def test_last_page_is_optional_under_budget_pressure(desk, monkeypatch):
+    from zhuniao import context_budget
+    session, ctx, _ = desk
+    _event(session, ctx, reply(calls=[read(1, 2)]), reply("done"))
+    real = context_budget.estimate_request
+    def limited(messages, *a, **kw):
+        result = real(messages, *a, **kw)
+        if "second731" in _plain(messages):
+            result["occupancy"] = 2
+        return result
+    with monkeypatch.context() as m:
+        m.setattr(context_budget, "estimate_request", limited)
+        assert "second731" not in _plain(_event(session, ctx, reply("tight"))[0])
+    assert "second731" in _plain(_event(session, ctx, reply("room"))[0])

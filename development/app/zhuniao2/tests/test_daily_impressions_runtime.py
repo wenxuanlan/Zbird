@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from catalog_helpers import directory, schemas_by_name
 
 from zhuniao import brain, config, daily_impressions as daily, db, execution, main_runtime
 from zhuniao import impression_provenance as ip, message_cold as cold, message_provenance as mp
@@ -50,6 +51,8 @@ def runtime(monkeypatch, zb_db, tmp_path):
         def __init__(self):
             self.session = brain.MainSession()
             self.results = []
+            self.submissions = []
+            self.ordinary_outputs = []
             self.counter = 0
             self.model = None
 
@@ -65,10 +68,15 @@ def runtime(monkeypatch, zb_db, tmp_path):
         def submit_wait_sync(self, text, *, context, **kwargs):
             self.counter += 1
             key = str(self.counter)
+            if context.actor == daily.ACTOR:
+                kwargs.setdefault('on_request_submitted', self.submissions.append)
             self.session.submit(text, context=context, event_id=key, dependencies=self.dependencies(self.model), **kwargs)
             for _ in range(20):
                 item = self.session.advance()
                 for settled in item.settled:
+                    if settled.source_id != key and context.actor == daily.ACTOR:
+                        assert not settled.thought.error
+                        self.ordinary_outputs.append(settled.thought.text)
                     if settled.source_id == key:
                         self.thought = settled.thought
                         return settled.thought
@@ -82,6 +90,18 @@ def runtime(monkeypatch, zb_db, tmp_path):
 
 def add(rids, *, uid='101', content='喜欢跑步'):
     return ADD, dict(uid=uid, content=content, section=pe.PROFILE_SECTIONS[0], message_ids=list(map(str, rids)))
+
+
+def study_model(model, *names):
+    """Simulate one explicit, read-only schema request before the study steps."""
+    def respond(messages, **kw):
+        visible = schemas_by_name(kw['tools'])
+        if PAGE not in visible:
+            assert 'load_tools' in visible and {PAGE, *names} <= directory(messages).keys()
+            return reply(calls=[('load_tools', dict(names=[PAGE, *names]))])
+        assert {PAGE, *names} <= visible.keys()
+        return model(messages, **kw)
+    return respond
 
 
 def test_hot_cold_pagination_verified_write_and_private_wire(runtime):
@@ -122,18 +142,25 @@ def test_hot_cold_pagination_verified_write_and_private_wire(runtime):
         return reply(calls=[('no_reply', {})])
 
     ordinary_requests = []
+    def ordinary_model(messages, **kwargs):
+        assert i == 0 and execution.current().actor == '102'
+        return reply('ordinary answer')
     runtime.session.submit('OVERLAPPING ORDINARY SOURCE',
                            context=execution.service_context('102', 'private:102'),
-                           event_id='ordinary', dependencies=runtime.dependencies(model),
+                           event_id='ordinary', dependencies=runtime.dependencies(ordinary_model),
                            on_request_submitted=ordinary_requests.append)
-    runtime.model = model
+    runtime.model = study_model(model, ADD)
     result = daily.run()
     assert {key: result[key] for key in ('ok', '新增', '为什么', 'until_ms')} == {
         'ok': True, '新增': 1, '为什么': '本次整理已结束。', 'until_ms': NOW}, (runtime.thought.error, runtime.results)
-    assert len(ordinary_requests) == i == 5
+    # 普通输入先完成；一次展开和五次整理提交的回调仍不能看见临时页。
+    assert runtime.ordinary_outputs == ['ordinary answer']
+    assert len(ordinary_requests) == 1 and runtime.submissions[:1] == ordinary_requests
+    assert len(runtime.submissions[1:]) == i + 1 == 6
+    assert runtime.session.advance().idle
     assert 'OVERLAPPING ORDINARY SOURCE' in str(ordinary_requests[-1])
     assert all('临时资料' not in str(request) and 'LONG TAIL MARKER' not in str(request)
-               for request in ordinary_requests)
+               for request in ordinary_requests + runtime.submissions)
     assert [result['ok'] for key, result in runtime.results if key == ADD] == [False, False, False, False, True, True]
     assert db.scalar('SELECT count(*) FROM impressions') == 1
     assert db.scalar('SELECT count(*) FROM impression_sources') == 1
@@ -150,8 +177,10 @@ def test_manual_filters_old_and_ordinary_source_never_gets_page(runtime):
         message(conn, 921, NOW, uid='102', text='OTHER PERSON RAW')
     normal = execution.service_context('102', 'private:102')
     phase = 0
+    ordinary_calls = []
 
     def ordinary_model(messages, **kwargs):
+        ordinary_calls.append(phase)
         assert 'MANUAL ONLY RAW' not in str(messages)
         assert 'OTHER PERSON RAW' not in str(messages)
         assert not call_spec(TOOLS[PAGE], {}, context=normal, audit=lambda *a, **k: None)['ok']
@@ -163,17 +192,23 @@ def test_manual_filters_old_and_ordinary_source_never_gets_page(runtime):
         phase += 1
         if phase == 1:
             return reply(calls=[(PAGE, {'uid': '102'}), (PAGE, {})])
-        rows = material(messages)['消息']
-        assert [(r['uid'], r['id']) for r in rows] == [('101', old)]
         if phase == 2:
+            rows = material(messages)['消息']
+            assert [(r['uid'], r['id']) for r in rows] == [('101', old)]
             return reply(calls=[add([old])])  # No optional schemas, legacy still writes.
-        runtime.session.submit('ordinary input', context=normal, bindings=Context(),
-                               dependencies=runtime.dependencies(ordinary_model))
-        return reply('draft superseded by ordinary input')
+        if phase == 3:
+            runtime.session.submit('ordinary input', context=normal, bindings=Context(),
+                                   dependencies=runtime.dependencies(ordinary_model))
+            return reply('draft superseded by ordinary input')
+        assert 'MANUAL ONLY RAW' not in str(messages)
+        return reply('study finished')
 
-    runtime.model = model
+    runtime.model = study_model(model, ADD)
     out = daily.run('101')
-    assert not out['ok'] and out['新增'] == 1
+    assert out['ok'] and out['新增'] == 1
+    assert runtime.ordinary_outputs == ['ordinary']
+    assert phase == 4 and ordinary_calls == [3] and runtime.thought.text == 'study finished'
+    assert [key for key, _ in runtime.results].count(ADD) == 1
     assert db.scalar('SELECT count(*) FROM impressions') == 1
     assert 'MANUAL ONLY RAW' not in str(work_context.load_shared())
 
@@ -181,8 +216,8 @@ def test_manual_filters_old_and_ordinary_source_never_gets_page(runtime):
 def test_zero_success_and_unprocessed_failure(runtime):
     runtime.model = lambda *a, **k: reply('never inspected')
     assert daily.run(since_ms=NOW - 10)['ok'] is False
-    runtime.model = lambda msgs, **kw: (reply('nothing worth noting')
-        if any('【本印象整理来源的临时资料' in str(m.get('content')) for m in msgs) else reply(calls=[(PAGE, {})]))
+    runtime.model = study_model(lambda msgs, **kw: (reply('nothing worth noting')
+        if any('【本印象整理来源的临时资料' in str(m.get('content')) for m in msgs) else reply(calls=[(PAGE, {})])))
     out = daily.run(since_ms=NOW - 10)
     assert out['ok'] and out['新增'] == 0 and out['until_ms'] == NOW
 
@@ -200,7 +235,7 @@ def test_daily_preserves_two_unseen_at_same_millisecond(runtime, monkeypatch):
             return reply(calls=[(PAGE, {})])
         pages.append([r['id'] for r in material(messages)['消息']])
         return reply('这页不写。')
-    runtime.model = model
+    runtime.model = study_model(model)
     first = schedule.do_daily_impressions()
     assert first['status'] == 'partial' and first['remaining'] == 2
     assert not db.meta_get(schedule.KEY_IMPRESSION_SUCCESS_MS)
@@ -223,14 +258,14 @@ def test_daily_filter_fragment_failure_and_explicit_skip(runtime):
         if not any('【本印象整理来源的临时资料' in m.get('content', '') for m in messages):
             return reply(calls=[(PAGE, {'uid': '101'})])
         return reply('只看第一片')
-    runtime.model = first
+    runtime.model = study_model(first)
     assert daily.run(since_ms=NOW-10)['remaining'] == 2
     saved = db.meta_get(daily.KEY_COVERAGE)
     def fail(messages, **kw):
         if any('【本印象整理来源的临时资料' in m.get('content', '') for m in messages):
             raise RuntimeError('synthetic failure')
         return reply(calls=[(PAGE, {})])
-    runtime.model = fail
+    runtime.model = study_model(fail)
     assert not daily.run(since_ms=NOW-10)['ok']
     assert db.meta_get(daily.KEY_COVERAGE) == saved
     seq = 0
@@ -245,7 +280,7 @@ def test_daily_filter_fragment_failure_and_explicit_skip(runtime):
             return reply(calls=[(PAGE, {'message_id': str(mid), 'skip_tail': True})])
         assert not any('【本印象整理来源的临时资料' in m.get('content', '') for m in messages)
         return reply('跳过最后一片。')
-    runtime.model = rest
+    runtime.model = study_model(rest)
     result = daily.run(since_ms=NOW-10)
     assert result['ok'] and json.loads(db.meta_get(daily.KEY_COVERAGE))['progress'][str(mid)][1] == -2
 
@@ -267,7 +302,7 @@ def test_dedicated_history_floor_applies_to_manual_and_daily(runtime, monkeypatc
                 return reply(calls=[(PAGE, {})])
             assert [r['id'] for r in material(messages)['消息']] == expected
             return reply('nothing worth adding')
-        runtime.model = model
+        runtime.model = study_model(model)
         out = daily.run(*args, **kwargs)
         assert out['ok'] and out['新增'] == 0, (out, runtime.thought.error)
 
@@ -328,7 +363,7 @@ def test_daily_products_real_source_skip_detail_and_md(runtime, monkeypatch):
                                 ('write_file', md_args)])
         return reply('done')
 
-    runtime.model = ordinary_next
+    runtime.model = study_model(ordinary_next, ADD, 'daily_study_add_product', 'write_file')
     out = daily.run()
     assert out['ok'], (out, runtime.thought.error, runtime.results)
     assert out['新增'] == 1 and out['分类新增'] == {'印象': 1, '档案': 1, '记住': 1, '事件': 1, '知识': None, '说法': 1}
@@ -347,7 +382,7 @@ def test_daily_products_real_source_skip_detail_and_md(runtime, monkeypatch):
     monkeypatch.setattr(execution, 'service_context', lambda *a, **k: replace(real_context(*a, **k), file_policy=work_grants.Selection()))
     refused = {'path': '知识库/refused.md', 'content': text}
     steps = iter([reply(calls=[(PAGE, {})]), reply(calls=[('write_file', refused)]), reply('done')])
-    runtime.model = lambda *a, **k: next(steps)
+    runtime.model = study_model(lambda *a, **k: next(steps))
     out = daily.run()
     assert out['ok'] and not out['文件写入成功'] and out['分类新增']['知识'] is None
     assert not (Path(config.get_config().get('workspace_dir')) / refused['path']).exists()
@@ -357,7 +392,7 @@ def test_daily_products_real_source_skip_detail_and_md(runtime, monkeypatch):
             assert [r['id'] for r in material(messages)['消息']] == [other, group]
         return next(steps)
     steps = iter([reply(calls=[(PAGE, {})]), reply(calls=edits[1:]), reply('manual done')])
-    runtime.model = manual_model
+    runtime.model = study_model(manual_model, 'daily_study_add_product')
     out = daily.run('101')
     assert out['ok'] and '分类新增' not in out
     assert all(not got['ok'] for _, got in runtime.results[-4:])
@@ -371,7 +406,7 @@ def test_revoked_correction_cannot_be_relearned(runtime):
         rid = message(conn, 930, NOW)
         pe.change(conn, '101', 'impression', '喜欢跑步', actor='fixture-editor', action='revoked')
     calls = iter([reply(calls=[(PAGE, {})]), reply(calls=[add([rid])]), reply('already corrected')])
-    runtime.model = lambda *a, **k: next(calls)
+    runtime.model = study_model(lambda *a, **k: next(calls), ADD)
     assert daily.run()['新增'] == 0
     assert runtime.results[-1][0] == ADD and not runtime.results[-1][1]['ok']
     assert db.scalar('SELECT count(*) FROM impressions') == 0

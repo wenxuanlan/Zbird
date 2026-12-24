@@ -18,7 +18,7 @@ import sys
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock, Thread
 from typing import Any, Callable
@@ -457,6 +457,12 @@ class _Job:
     reader: Any = None          # 输出线程；必须 join 成功才敢关读句柄
     watcher: Any = None         # 看门狗线程：作业收尾的唯一所有者
     file_policy: work_grants.Selection | None = None
+    main_owner: object | None = field(default=None, repr=False)
+
+    def belongs_to(self, actor, where_key):
+        if self.main_owner is not None:
+            return self.main_owner is _main_owner(actor, where_key)
+        return (self.actor, self.where_key) == (actor, where_key)
 
 
 def _live_count() -> int:
@@ -852,6 +858,16 @@ def _start_impl(job: _Job, cwd: Path) -> None:
 # ---------------------------------------------------------------- 对外 API
 
 
+def _main_owner(actor, where_key):
+    from .execution import current
+    ctx = current()
+    if (ctx is not None and not ctx.depth and not ctx.parent_id
+            and ctx.approval_source == 'open:tool-policy'
+            and (ctx.actor, ctx.where_key) == (actor, where_key)):
+        return ctx.main_owner
+    return None
+
+
 def _current_file_policy() -> work_grants.Selection:
     from .execution import current
     context = current()
@@ -951,7 +967,7 @@ def decide(token: str, approve: bool, *, actor: str, where_key: str,
 
     job = _Job(jid=uuid.uuid4().hex[:16], actor=actor, where_key=where_key, command=prop.command,
                cwd=str(cwd), timeout_s=prop.timeout_s, started_at=_now(), started_wall=time.time(),
-               file_policy=prop.file_policy)
+               file_policy=prop.file_policy, main_owner=_main_owner(actor, where_key))
     job.starting = True  # 注册那一刻就算「启动中」：shutdown 只取消、绝不碰启动句柄
     with _LOCK:
         if not _ADMISSION:
@@ -1125,7 +1141,7 @@ def status(jid: str, *, actor: str, where_key: str) -> dict[str, Any]:
         job = _JOBS.get(jid)
         if job is None:
             return _fail("jid_unknown", "没有这个作业（可能还在跑但编号不对，或已超出保留上限）。")
-        if job.actor != actor or job.where_key != where_key:
+        if not job.belongs_to(actor, where_key):
             return _fail("jid_foreign", "这个作业不属于当前会话。")
         view = _view(job)
     tail = view["output_tail"]
@@ -1158,7 +1174,7 @@ def cancel(jid: str, *, actor: str, where_key: str) -> dict[str, Any]:
         job = _JOBS.get(jid)
         if job is None:
             return _fail("jid_unknown", "没有这个作业。")
-        if job.actor != actor or job.where_key != where_key:
+        if not job.belongs_to(actor, where_key):
             return _fail("jid_foreign", "这个作业不属于当前会话。")
         if job.status != RUNNING:
             if not job.cleaned:

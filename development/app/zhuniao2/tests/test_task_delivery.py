@@ -309,17 +309,18 @@ def test_chat_and_alternate_tool_cannot_duplicate_bound_file(case, monkeypatch):
         return {"ok": True, "status": "confirmed"}
     monkeypatch.setattr(qq, "call_sync", transport)
     with mp.bind(cred()):
-        assert not send(ctx)["ok"]
+        assert not call_tool("send_file", {"name": "report.md", "where": ctx.where_key}, context=ctx)["ok"]
     assert not call_tool("owner_push", {"path": str(path), "where": "group:51"}, context=worker)["ok"]
     assert not sent
     assert verify(worker, tid)["ok"] and send(worker)["emitted"]
     assert finish(worker, tid)["ok"]
     with mp.bind(cred()):
-        assert not send(ctx, str(path))["emitted"]
+        assert not call_tool("send_file", {"name": str(path), "where": ctx.where_key}, context=ctx)["emitted"]
     assert sent == ["upload_private_file"]
     # Other requests retain existing direct-send semantics.
     with mp.bind(cred("m5")):
-        assert send(ctx)["emitted"]
+        assert not send(ctx)["ok"]
+        assert call_tool("send_file", {"name": "report.md", "where": ctx.where_key}, context=ctx)["emitted"]
 
 
 def test_job_and_time_wait_and_recovery(case, monkeypatch):

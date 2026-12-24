@@ -145,13 +145,13 @@ def owner_fetch(url: str = "", keyword: str = "", name: str = "", *, who: str = 
     "只做技术校验（文件在不在、大小、会话写法），不经过模型判断。仅支持 QQ 目标，不支持 local:desktop。",
     [
         Param("path", "string", "文件路径，或 gallery:编号", required=True),
-        Param("where", "string", "发到哪（group:群号 / private:QQ号，空=当前会话）"),
+        Param("where", "string", "明确指定 group:群号 / private:QQ号", required=True),
         Param("say", "string", "配一句话（可空）"),
     ],
     scope="通用",
 )
 def owner_push(path: str = "", where: str = "", say: str = "", *, where_key: str = "", who: str = "") -> dict[str, Any] | str:
-    target = str(where or where_key).strip()
+    target = str(where or '').strip()
     kind, tid = qq.split_where(target)
     if not kind or not tid.isdigit():
         return {"ok": False, "text": "会话无效，本次未提交。"}

@@ -20,7 +20,7 @@ def _window_batch(where, records):
         JOIN intentions USING(id,revision)
         WHERE state='active' AND (kind='context' OR
             (kind='person' AND json_extract(spec,'$.uid') IN ({marks})))""", tuple(users))
-    # 同一窗口行的多个条件共用一个发生键。匹配只看开窗后的显示文本，不取原始包。
+    # 同一收件行的多个条件共用一个发生键。匹配只看主动查阅后的显示文本，不取原始包。
     signals = [(r["id"], str(r["uid"]), norm_text(r.get("content"))) for r in records]
     matches = []
     for row in candidates:
