@@ -7,8 +7,8 @@ const path = require('node:path');
 const readline = require('node:readline');
 
 const check = process.argv.includes('--verify-install');
-const home = check ? fs.mkdtempSync(path.join(app.getPath('temp'), 'Zbird-check-'))
-                   : path.join(app.getPath('appData'), 'Zbird', '2.6');
+const home = check ? fs.mkdtempSync(path.join(app.getPath('temp'), 'Zbird-check-2.7-'))
+                   : path.join(app.getPath('appData'), 'Zbird', '2.7');
 const logs = path.join(home, 'logs');
 const install = path.resolve(process.resourcesPath, '..', '..');
 const icon = path.join(install, 'icon.ico');
@@ -17,7 +17,7 @@ fs.mkdirSync(logs, { recursive: true });
 fs.mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
 app.setPath('sessionData', profile);
-app.setAppUserModelId('org.zbird.desktop.26');
+app.setAppUserModelId('org.zbird.desktop.27');
 if (check) app.disableHardwareAcceleration();
 let backend, origin, main, chat, tray, stopping = false;
 const key = randomBytes(32).toString('hex');
@@ -145,7 +145,7 @@ async function openChat() {
 }
 async function verify() {
   if ((await fetch(origin + '/api/health')).status !== 403) throw Error('unauthorized access');
-  const passed = await main.webContents.executeJavaScript('(' + (async () => {
+  const routines = await main.webContents.executeJavaScript('(' + (async () => {
     const get = async name => {
       const res = await fetch('/api/' + name);
       if (!res.ok) throw Error(name + ':' + res.status);
@@ -155,12 +155,27 @@ async function verify() {
     const overview = await get('zb/overview');
     const settings = (await get('zb/settings'))['竹鸟配置'];
     const plugins = await get('zb/plugins');
-    return document.querySelector('#root')?.innerText.length > 10 && !!window.zhuniao &&
-      (await window.zhuniao.版本()) === '2.6.0' && health['版本'] === '2.6.0' &&
+    const valid = document.querySelector('#root')?.innerText.length > 10 && !!window.zhuniao &&
+      (await window.zhuniao.版本()) === '2.7.2' && health['版本'] === '2.7.2' &&
       overview['她']['在跑'] && settings.qq_enabled === false && !settings.llm_api_key &&
       settings.work_permission_mode === 'read-only' && plugins['总数'] === 8;
+    if (!valid) throw Error('UI or defaults');
+
+    // Check registration only. Never enable a worker or start a maintenance run.
+    const study = await get('zb/study/report');
+    if (study.ok !== true || typeof study.worker_enabled !== 'boolean' ||
+        study.worker_enabled !== settings.worker_enabled) throw Error('worker setting');
+    const rows = study.routines ?? [];
+    if (!Array.isArray(rows)) throw Error('routine report');
+    if (!study.worker_enabled && !rows.length) return 'disabled';
+    if (rows.length !== 2 || rows[0].id === rows[1].id ||
+        !['memory', 'associations'].every(topic => rows.some(row =>
+          row.routine === topic && /^[0-9a-f]{32}$/.test(row.id)))) throw Error('built-in routines');
+    return 'verified';
   }).toString() + ')()');
-  if (!passed) throw Error('UI or defaults');
+  if (routines === 'verified') report('PASS routines: memory + associations');
+  else if (routines === 'disabled') report('SKIP routines: worker_enabled=false');
+  else throw Error('routine verification incomplete');
   await openChat();
   await new Promise(r => setTimeout(r, 800));
   if (!(await chat.webContents.executeJavaScript("!!document.querySelector('.private-chat-standalone')")))
@@ -178,7 +193,7 @@ async function boot() {
   main = makeWindow(false);
   if (!check) {
     tray = new Tray(icon);
-    tray.setToolTip('竹鸟 2.6');
+    tray.setToolTip('竹鸟 2.7');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: '打开竹鸟', click: () => show(main) },
       { label: '私密对话', click: () => openChat().catch(() => fail('chat')) },

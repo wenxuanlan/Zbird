@@ -1,4 +1,4 @@
-"""Assemble ONLY the v2.6.0 tag, locked upstream inputs and this Windows adapter."""
+"""Assemble ONLY the v2.7.2 tag, locked upstream inputs and this Windows adapter."""
 import hashlib
 import io
 import json
@@ -11,15 +11,15 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-COMMIT = "da0583acc628884820fb873b774947b544e18e87"
+COMMIT = "98efda5370144642f2a2ff12d3ace566f4a60c82"
 PYTHON = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"
 ELECTRON = "10a89447ef64ac5cb9f782af48ffd83734a40ae91681259d1048ca3c9e6c5da4"
 WEB = {
     "bamboo-study.svg": "0e3304e192089ce8da84b46dc63dd9b4381c904d4c310d723686d19d348a37c1",
-    "index.html": "8ad922840a097ac798bf728ec7f84517fdb755a7ea0ad5d5a1a3711e075d322c",
+    "index.html": "1614456460281bd60f744d438c8d9a6cae2650177e9cd7e61c83000abfec497c",
     "zbird.svg": "348faf5ac324368903dfc819bab239d81b3bc67a1d56bd5473ab60b14e993153",
-    "assets/index-CEGkPZJG.css": "3c050505924ea09ca9f43f27e2c13de8f56a6fd151050dafc6b58f44ad8546b5",
-    "assets/index-CgEvZmO0.js": "04a0035ee1e6fe6f45391b86d0d1cc7865decab65814b5328ab3b279ece4c383",
+    "assets/index-DzPolfez.css": "f098626b0eb18244be374efdcb34f06d387144a003d031444ca5824567998596",
+    "assets/index-ENypyGMB.js": "aa9132610c1044c96cdee064398e9607ca1077a673c55477f94bb57fdbcb0d7a",
 }
 
 
@@ -54,10 +54,10 @@ def assemble(cache, dist, build):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(ROOT), *args])
 
-    require(git("rev-parse", "v2.6.0^{commit}").decode().strip() == COMMIT, "unexpected tag")
+    require(git("rev-parse", "v2.7.2^{commit}").decode().strip() == COMMIT, "unexpected tag")
     include = ["development/app/zhuniao2/zhuniao", "development/plugins", "LICENSE",
                "THIRD_PARTY_NOTICES.md", "docs/licenses/dsh-free-search.txt", "app/web/build/icon.ico"]
-    with zipfile.ZipFile(io.BytesIO(git("archive", "--format=zip", COMMIT, *include))) as src:
+    with zipfile.ZipFile(io.BytesIO(git("archive", "--format=zip", "-0", COMMIT, *include))) as src:
         for item in src.infolist():
             if item.is_dir():
                 continue
@@ -101,7 +101,7 @@ def assemble(cache, dist, build):
                 continue
             name = {"electron.exe": "Zbird.exe", "LICENSE": "LICENSE.electron.txt"}.get(item.filename, item.filename)
             put("desktop/" + name, el.read(item))
-    info = dict(name="zbird-desktop", productName="竹鸟", version="2.6.0", main="main.cjs")
+    info = dict(name="zbird-desktop", productName="竹鸟", version="2.7.2", main="main.cjs")
     put("desktop/resources/app/package.json", json.dumps(info).encode())
     for name in ("main.cjs", "preload.cjs"):
         put("desktop/resources/app/" + name, (HERE / name).read_bytes())
