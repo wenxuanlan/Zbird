@@ -6,12 +6,43 @@
 
 **已有关注先查，别另建一份。** intentions 的 list → get 看想法和 event 条件；observations 的 list 加意向 id 看有没有规则。已有规则用 get 看当前来源和版本。也可以用 skills 的 find 找现成方法。
 
+- 已经约好持续回看或汇报节奏，读「日历与约定」；RSS 和 Atom 读「订阅清单」。
 - 只想回头再想，读「意向与前瞻记忆」「怎么选」。没有稳定来源，也能约一次回看。
 - 固定网页查上新，读「网页清单」；JSON 版本号读「先用样本试跑」；文本列表读「筛行后截取」。
 - 先做 test（给合成文本），再做 preview（读一次真实来源），都不登记。核对目标后 save 一次，等正式运行建立基线。不能把工具调用成功当成完成了委托。
 - 取数条件看「来源与时效」，参数看「登记与展开」，失败看「故障定位」。有复用价值时看「复用个人技能」。
 
 只查一节的例子：read_method {"name":"attention","section":"网页清单"}。章节可以直接跳读，不必为了找参数反复翻全文。
+
+## 日历与约定
+
+你可以接下、拒绝、再想想，也可以只留下自己的念头。约定是你选择记住的事实，不是强制任务。已经谈妥每天回看、每次都想听到结果，但还没约在哪儿说，例如用 intentions（把首次时间换成实际约定）：
+
+```json
+{"action":"save","expected_revision":0,"record":{"body":"每天上午九点回顾我的花历","commitment":{"report":"each","to":""},"conditions":[{"kind":"time","spec":{"at":"2027-01-15T09:00:00+08:00","repeat":"daily","zone":"Asia/Shanghai"}}]}}
+```
+
+repeat 可用 daily、weekly、monthly 或 month_end，按 zone 当地日历重复；每月看原日期，短月取最后一天，每月末则首次就选月底。停机错过的连续几期合为一次机会。没有 repeat 和 zone 时沿用单次或 interval_ms 固定间隔。time 不会替你抓取网页。自动比对用「登记与展开」的 event 和独立观察间隔；不要为了“每天”同时建两份提醒。
+
+不填 commitment 就是普通想法；修订时省略保留原约定，明确传 null 解除，不关闭观察。report 为 changes 时通常有变化才给线索；each 在每次成功检查后给你线索，首检建立基线不算上新。持续同一种故障不重复唤起，恢复有 recovered 标记。to 留空不推断收件人，明确约定后才填 local:desktop、private:数字 或 group:数字。保存没有发言效果，也不会扩大权限。
+
+本次线索的 event_id 是一次反馈的关联编号，不是 run_id、意向 id 或 batch_id。决定汇报时可以用 send_message，把那一条的 event_id、约好的 where 和你想说的 text 一起传。已见、已决定、已确认发送、对方已读是不同的事。编号与这次呈现和版本绑定，如要说明再暂停，可先说明；改约后不凭旧线索发。结果未知或部分发送时先核对，不反复提交。无需为看过线索而发言。
+
+## 订阅清单
+
+站点若提供无需登录的公开 RSS 2.0 或 Atom 1.0，可以在工作区写 feed.json：
+
+```json
+{"steps":[{"op":"feed_ids"},{"op":"sort"}]}
+```
+
+用 observations 验证一个合成样本：
+
+```json
+{"action":"test","script_path":"feed.json","text":"<rss version=\"2.0\"><channel><item><guid>B</guid></item><item><guid>A</guid></item><item><guid>B</guid></item></channel></rss>"}
+```
+
+应得 ["A","B"]。RSS 优先 guid，否则 link；Atom 优先 id，否则默认或 alternate 链接的 href。不打开链接，不读取外部实体；条目最多 8192，缺标识的会跳过，全缺不算有效清单。确认订阅范围、条目是否近似完整、编号是否稳定。按「网页清单」用真实已确认地址试 preview，再选择是否登记 semantic。可按「复用个人技能」固定验证通过的方法版本。新增编号在 result 的 diff.added；只有移除、换序不算上新。
 
 ## 网页清单
 
@@ -53,11 +84,11 @@ html_links 从原始 HTML 的 a 标签取 href，按前缀区分大小写，按�
 {"action":"save","expected_revision":0,"rule":{"id":"意向编号","revision":1,"condition_id":"条件编号","source_ref":"https://example.invalid/catalog","script_path":"entries.json","mode":"semantic","interval_ms":86400000,"initial":false}}
 ```
 
-外层 expected_revision 是**观察规则**版本，新建为 0；rule.revision 是**意向**版本。不是同一个数。interval_ms 是毫秒：一天 86400000，六小时 21600000。固定间隔不是指定时刻；要定首检可传 next_due_ms（毫秒时间戳）。initial 为 false 时首次只建基线，为 true 时首份结果也给你一条线索，不代表刚刚上新。
+外层 expected_revision 是**观察规则**版本，新建为 0；rule.revision 是**意向**版本。不是同一个数。interval_ms 是毫秒：一天 86400000，六小时 21600000。固定间隔不是指定时刻；要定首检可传 next_due_ms（毫秒时间戳）。initial 为 false 时首次通常只建基线，为 true 时首份结果也给你一条线索。each 或首次恢复同样会提示，都不代表刚刚上新。
 
 保存后的核对：observations 用 list 加意向 id，或 get 加 observation_id。看意向和规则是否启用、来源和下一次检查。意向唤醒需开启。runs 查运行摘要；result 加 run_id 才是该次结果和差异。未读完按回执续读。尚未首检可以说“已登记，待首检”，不必连续轮询。
 
-fact 比较事实前后值；semantic 比较列表项或文本行，给 diff.added 和 removed_count，不调用模型做语义分析。只有移除也可能产生变化线索，不代表新增。比较的是前后两份成功快照，不是永久去重；离开列表再出现也可能算新增。只读一页不能保证覆盖两次检查之间所有短暂出现的条目。
+fact 比较事实前后值；semantic 比较列表项或文本行，给 diff.added 和 removed_count，不调用模型做语义分析。只有移除也可能产生变化线索，不代表新增。比较的是前后两份成功快照，不是永久去重；离开列表再出现也可能算新增。只读一页不能保证覆盖两次检查之间所有短暂出现的条目。多页分别登记时，各有自己的基线；从上一页移到下一页的旧条目也会出现在该页的 added 中。先把各页编号与上次各页的并集核对，再判断哪些是新收录；缺页时不能保证完整。
 
 修订：get 读 rule_revision，用作外层 expected_revision，rule 内填 observation_id 和改动项。改文件不会自动替换已登记程序，需重新传 script_path。来源、程序或模式变化会重建基线。暂停填 state:"paused"，恢复填 active。暂停竹鸟的观察不等于停止外部任务。
 
@@ -86,6 +117,7 @@ max_age_ms 放在 steps 同级，只给本地文件用，正整数毫秒。读�
 | test 准备失败 | 核对相对路径、JSON 格式、steps 数组、字段拼写。试跑没开始不等于脚本输出空。 |
 | 第 N 步类型不符 | 看前一步输出。把程序暂时截到第 N−1 步，用同一份小样本验证中间值；修复后恢复完整步骤。列表不能直接交给文本操作。 |
 | test 通过、preview 失败 | 检查实际来源、授权、时效与网页原文。真实页面可能使用绝对链接、不同前缀或动态加载；继续调合成样本不能解决来源问题。 |
+| http_403、http_429 | 来源拒绝访问或限流，无法判断有无新增。仍启用时系统会退避；可以保留现状、降低频率、另找允许的公开来源，或暂停。 |
 | source_denied、http_status、unsupported_encoding、timeout | 分别核对地址是否仍被确认、响应状态、正文编码和服务可达性。不把取数失败当成无变化。 |
 | stale_source、file_unavailable | 分别检查最后一次实际写入、文件路径与权限。别靠修改时间戳把旧数据变新。 |
 | save 失败 | rule 放规则字段，expected_revision 放外层；get 核对意向、event 条件与观察三种编号。冲突先重读，别重复新建。 |

@@ -103,6 +103,50 @@ def test_never_opened_window_cannot_lend_identity_or_body(events, runtime):
     assert "想聊月光" not in requests[-1] and len(status()) == 2
 
 
+@pytest.mark.parametrize("new_match", [False, True])
+def test_window_backlog_keeps_its_original_evidence_on_both_pages(events, runtime, monkeypatch, new_match):
+    windows = runtime.session.windows
+    where = "group:51"
+    old = write("先前话题", dict(kind="person", spec={"uid": "101"}))
+    fresh = write("新话题", dict(kind="person", spec={"uid": "102"}))
+    windows.receive([item(where, n=1)])
+    estimate = context_budget.estimate_request
+
+    def limited(messages, *args):
+        result = estimate(messages, *args)
+        if old["body"] in str(messages):
+            result["occupancy"] = 1.1
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(context_budget, "estimate_request", limited)
+        assert not opened(runtime, where, lambda *a, **kw: reply("结束")).error
+    assert status() == ["pending"]
+    old_line = db.scalar("SELECT id FROM chat_inbox")
+    windows.receive([item(where, n=2 if new_match else 3)])
+    pages = []
+
+    def model(messages, **kw):
+        first = not pages
+        for msg in messages:
+            text = msg.get("content")
+            if isinstance(text, str) and text.startswith(("【自己的意向线索", "【本次意向依据")):
+                pages.append(json.loads(text.split("\n", 1)[1])["条目"])
+        return reply(calls=[("intentions", {"action": "list"})]) if first and pages else reply("结束")
+
+    assert not opened(runtime, where, model).error
+    assert len(pages) == 2 and status() == ["seen"] * (1 + new_match)
+    for cards in pages:
+        by_id = {card["id"]: card for card in cards}
+        previous = by_id[old["id"]]
+        assert "此前查阅时留下的线索，非本次命中" in str(previous)
+        assert json.loads(previous["依据"][0][1]) == {"窗口行": old_line}
+        if new_match:
+            current = by_id[fresh["id"]]
+            assert "非本次命中" not in str(current)
+            assert json.loads(current["依据"][0][1]) == {"窗口行": db.scalar("SELECT max(id) FROM chat_inbox")}
+
+
 def test_recheck_title_between_assembly_and_submission(events, runtime):
     batch, (row,) = due(events)
     def edit(_):

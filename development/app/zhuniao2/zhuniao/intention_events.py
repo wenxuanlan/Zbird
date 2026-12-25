@@ -47,6 +47,15 @@ def absence_evidence(conn, condition, due_ms):
     return observations.absence_evidence(conn, condition, due_ms)
 
 
+def _clock_fields(raw):
+    """旧版的扩展字段或证据可能不是有效对象，不连累同一批的其他时钟。"""
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _extend_clock(conn, condition, evidence):
     """主过程持续忙时，连续的同一周期只延长尚未领取的时钟范围。"""
     previous = conn.execute("""
@@ -57,15 +66,25 @@ def _extend_clock(conn, condition, evidence):
         (condition["id"], condition["revision"], condition["condition_id"], condition["kind"])).fetchone()
     if previous is None:
         return False
-    old = json.loads(previous["evidence_ref"])
-    interval = evidence["interval_ms"]
-    if old.get("interval_ms") != interval or old["last_ms"] + interval != evidence["first_ms"]:
+    old = _clock_fields(previous["evidence_ref"])
+    if not all(type(old.get(k)) is int for k in ("first_ms", "last_ms", "count")):
+        return False
+    if "repeat" in evidence:
+        # 日历相邻两期不一定等长，用上次实际算出的后继判断连续性。
+        if (old.get("repeat") != evidence["repeat"] or old.get("zone") != evidence["zone"]
+                or old.get("next_due_ms") != evidence["first_ms"]):
+            return False
+    elif (old.get("interval_ms") != evidence["interval_ms"]
+          or old["last_ms"] + evidence["interval_ms"] != evidence["first_ms"]):
         return False
     merged = dict(evidence, first_ms=old["first_ms"], count=old["count"] + evidence["count"])
     if condition["kind"] == "absence":
         # 相邻周期的检查互不重叠。不能由后一段的成功掩盖前一段的中断。
         for key in ("successful", "failed", "uncertain"):
-            merged[key] += old.get(key, 0)
+            previous_count = old.get(key, 0)
+            if type(previous_count) is not int:
+                return False
+            merged[key] += previous_count
         if old.get("first_success_ms") is not None:
             merged["first_success_ms"] = old["first_success_ms"]
         if merged["last_success_ms"] is None:
@@ -77,8 +96,41 @@ def _extend_clock(conn, condition, evidence):
     return True
 
 
+def _clock_range(conn, cond, now_ms):
+    spec = cond["spec"]
+    first = cond["next_due_ms"]
+    if cond["kind"] == "time" and "repeat" in spec and "interval_ms" not in spec:
+        from . import recurrence
+        try:
+            evidence = recurrence.due_range(spec, first, now_ms)
+        except ValueError:
+            # 旧版允许任意扩展字段；无效日历仍按原有单次时间处理。
+            pass
+        else:
+            return evidence, evidence["next_due_ms"]
+
+    interval = spec.get("interval_ms")
+    if type(interval) is not int or not 0 < interval < 2**63:
+        interval = 0
+    count = 1 + (now_ms - first) // interval if interval else 1
+    last = first + (count - 1) * interval
+    following = last + interval if interval and last + interval < 2**63 else None
+    if cond["kind"] == "absence":
+        if not isinstance(spec.get("key"), str) or not spec["key"].strip():
+            return None, None
+        evidence = absence_evidence(conn, cond, last)
+    else:
+        evidence = dict(first_ms=first, last_ms=last, count=count)
+    if interval and evidence is not None:
+        evidence["interval_ms"] = interval
+    return evidence, following
+
+
 def collect_due(now_ms: int) -> int:
     """每个时钟条件最多登记一次，合并停机期间的时点并原子推进游标。"""
+    if now_ms < 0:
+        return 0
+    now_ms = min(now_ms, 2**63 - 1)  # 游标和 SQLite 查询参数同为有符号 64 位整数。
     total = 0
     with db.tx() as conn:
         due = conn.execute("""
@@ -86,23 +138,13 @@ def collect_due(now_ms: int) -> int:
             WHERE state='active' AND next_due_ms<=? AND kind IN ('time','absence')
             ORDER BY next_due_ms""", (now_ms,)).fetchall()
         for row in due:
-            cond = dict(row, spec=json.loads(row["spec"]))
-            first = cond["next_due_ms"]
-            interval = cond["spec"].get("interval_ms")
-            # 旧版允许任意扩展字段；无效周期不能令时钟停摆或反复唤醒。
-            if type(interval) is not int or not 0 < interval < 2**63:
-                interval = 0
-            count = 1 + (now_ms - first) // interval if interval else 1
-            last = first + (count - 1) * interval
-            following = last + interval if interval and last + interval < 2**63 else None
-            evidence = (absence_evidence(conn, cond, last) if cond["kind"] == "absence"
-                        else dict(first_ms=first, last_ms=last, count=count))
+            cond = dict(row, spec=_clock_fields(row["spec"]))
+            evidence, following = _clock_range(conn, cond, now_ms)
             if evidence is not None:
                 # 错过多个周期时，首个未观察到变化的截止可能晚于原始游标。
                 first = evidence["first_ms"]
-                if interval:
-                    evidence["interval_ms"] = interval
-                if not interval or not _extend_clock(conn, cond, evidence):
+                periodic = "interval_ms" in evidence or "repeat" in evidence
+                if not periodic or not _extend_clock(conn, cond, evidence):
                     key = record(conn, id=row["id"], revision=row["revision"],
                                  condition_id=row["condition_id"], occurrence_key=f"{row['kind']}:{first}",
                                  evidence_ref=evidence, due_ms=first)
@@ -136,8 +178,10 @@ def items(batch_id: str) -> list[dict]:
     if not batch_id:
         return []
     return db.rows("""
-        SELECT e.*,i.title,i.body,c.kind FROM intention_events e
+        SELECT e.*,i.title,i.body,c.kind,json_extract(v.snapshot,'$.commitment') AS terms
+        FROM intention_events e
         JOIN intentions i USING(id,revision)
+        JOIN intention_versions v USING(id,revision)
         JOIN intention_conditions c USING(id,revision,condition_id)
         WHERE e.batch_id=? AND e.status='claimed' AND i.state='active'
         ORDER BY e.due_ms,e.event_id""", (batch_id,))
@@ -234,12 +278,14 @@ def recover():
             WHERE status='claimed'""", (_now(),))
 
 
-def disposition(batch_id: str, id: str, revision: int, choice: str) -> int:
-    """显式处置不等于修改意向；同一提示的多项证据一起记录。"""
+def disposition(batch_id: str, id: str, revision: int, choice: str, *,
+                request_id: str | None = None, event_ids=None) -> int:
+    """显式处置不改意向；工具调用只更新本次请求实际呈现的证据。"""
     if choice not in ("continue", "reschedule", "close", "none"):
         raise ValueError("处置类型不正确")
     with db.tx() as conn:
         return conn.execute("""
             UPDATE intention_events SET disposition=?,updated_ms=?
-            WHERE batch_id=? AND id=? AND revision=? AND status='seen' AND disposition=''""",
-            (choice, _now(), batch_id, id, revision)).rowcount
+            WHERE batch_id=? AND id=? AND revision=? AND status='seen' AND disposition=''
+              AND (? IS NULL OR (request_id=? AND event_id IN (SELECT value FROM json_each(?))))""",
+            (choice, _now(), batch_id, id, revision, request_id, request_id, json.dumps(event_ids))).rowcount

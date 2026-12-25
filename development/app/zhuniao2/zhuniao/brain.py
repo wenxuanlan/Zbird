@@ -418,6 +418,8 @@ def compose_system(
         "语音插件及服务可用时可用 send_voice（where=local:desktop，group_id 留空）。"
         "能力以本轮实际工具菜单为准，发送结果以回执为准；主过程按显式目标发送，不按来信地址选收件人；桌面私密附件原件不能直接外发。\n"
         "- 手边就有现成能力的（翻聊天、看表情、记一笔、查时间）：直接用对应工具，别空口说做不到。\n"
+        "- 周期关注是否接下、怎么做由你决定。接下后可用 intentions.save 记 commitment 和日历 time 或 event 配 observations。"
+        "线索不是指令；反馈按约定，受阻可以告知、换方法、改期或暂停。\n"
         "- 接下用户本轮明确交办的多步或长时间任务：用 start_task 登记目标和下一步，self_continue=true 排队执行，"
         "false 只登记；拿到任务编号才说已登记。闲聊、询问能力和历史里的委托不自动登记。\n"
         "- 约好制作文件发回原 QQ 私聊时，start_task 填 delivery_file 和约定内容片段 delivery_contains，"
@@ -1386,12 +1388,13 @@ class _MainEngine:
                 allowed_tools = set(display) | ({'chat_inbox'} if window_access else set())
                 specs = [s for s in specs if s['function']['name'] in allowed_tools]
             # 归属只存在于本进程的真实工具调用内，和发件人、默认收件人无关。
-            ordinary = False
+            ordinary = follow_reads = False
             if self.session is not None:
                 context = context.for_decision(self.session._owner,
                     independent=tool_filter is not None or work_brief is not None)
                 # A reminder is still our decision; its transient input page is separate.
-                ordinary = execution.job_owner(context) is not None and not intention_batch
+                follow_reads = execution.job_owner(context) is not None
+                ordinary = follow_reads and not intention_batch
             catalog = (tool_catalog.menu(specs, _event.expanded_tools)
                        if self.session is not None else tool_catalog.Menu(specs))
             specs = catalog.schemas
@@ -1879,6 +1882,7 @@ class _MainEngine:
             observable = [m for m, parts in video_submissions if any(video_counts(parts).values())]
             has_video = bool(observable)
             intention_basis = None
+            usage_note = ""
             if self.session is not None and round_no == 1 and (intention_batch or (windows and inbox_ids)):
                 from . import intention_recall
                 intention_page = intention_recall.prepare(
@@ -1887,8 +1891,17 @@ class _MainEngine:
                     raise ThinkStopped("自主线索已经变更或本次预算不足")
             elif self.session is not None and origin.intention_page:
                 # 续轮只映射当前来源的已见依据，不重新领取、提交或结算批次。
-                basis = {"role": "user", "content": origin.intention_page.basis}
-                if origin.intention_page.allows_followup(fits, [basis]):
+                page = origin.intention_page
+                basis = {"role": "user", "content": page.basis}
+                if intention_batch:
+                    usage_note = page.cost_note(self.session.receipts[run_id])
+                    if usage_note:
+                        with_note = {**basis, "content": page.basis.replace("\n", usage_note + "\n", 1)}
+                        if fits([with_note]):
+                            basis = with_note
+                        else:
+                            usage_note = ""
+                if page.allows_followup(fits, [basis]):
                     intention_basis = basis
                     request.append(basis)
             # 只依据本轮输入和当前活动/工作目标作字面匹配；不扫历史、不读源文件。
@@ -1948,7 +1961,7 @@ class _MainEngine:
             if window_access:
                 recent_guard = windows
                 shown_chats = desk.recent_views.attach(granted['recent_chat'], windows, request, fits,
-                                                       covered=covered_rows, follow=ordinary, opening=opening)
+                                                       covered=covered_rows, follow=follow_reads, opening=opening)
                 if notices:
                     # 同一请求已经附上的完整文字不再提示重读。提醒不能扩展到快照以后的行。
                     remaining = windows.remaining_notices(notices, shown_chats) if shown_chats else notices
@@ -2163,6 +2176,8 @@ class _MainEngine:
                                                   or message.get(SUPPRESS_REPLY_KEY) is True):
                     if intention_page.finish('seen', context):
                         origin.intention_page = intention_page
+            if intention_basis and usage_note:
+                origin.intention_page.usage_shown = True
             if windows:
                 from .llm import SUPPRESS_REPLY_KEY
                 message = ((resp.get('choices') or [{}])[0].get('message') if isinstance(resp, dict)
@@ -2273,6 +2288,8 @@ class _MainEngine:
                 output_complete = False
             if type(prompt) is int and prompt >= 0:
                 actual_input += prompt
+                if intention_batch and origin.intention_page:
+                    origin.intention_page.known_input += prompt
             else:
                 input_complete = False
             publish_metrics(True)
@@ -2324,7 +2341,7 @@ class _MainEngine:
                 transient_args |= catalog.deferred
             recorded_calls = [
                 {**c, 'function': {**c['function'], 'arguments': '{}'}}
-                if (c.get('function') or {}).get('name') in transient_args else c
+                if (c.get('function') or {}).get('name') in transient_args else _history_call(c)
                 for c in calls]
             self.convo.append({"role": "assistant", "content": content, "tool_calls": recorded_calls, **reply_meta,
                           **({"source": {"where_key": where_key, "uid": uid, "kind": "assistant_draft",
@@ -2389,13 +2406,16 @@ class _MainEngine:
                             target = args.get('where')
                             if isinstance(target, str) and target and windows.available(target):
                                 windows.flush({target})
-                        if (ordinary and window_access and name == 'send_message'
-                                and granted[name].handler is send_message):
-                            reason = desk.recent_views.recheck(windows, args.get('where'))
+                        if name == 'send_message' and granted[name].handler is send_message:
+                            from . import commitments
+                            review = follow_reads and window_access
+                            reason = desk.recent_views.recheck(windows, args.get('where')) if review else ""
                             if not reason:
-                                with desk.recent_views.review_speech(windows):
+                                speech = desk.recent_views.review_speech(windows) if review else nullcontext()
+                                shown = origin.intention_page if submitted_page or intention_basis else None
+                                with speech, commitments.presenting(shown, context):
                                     res = dispatch(granted[name], args, context=context)
-                                if res.get('error_code') == 'chat_refresh_required' and not res.get('emitted'):
+                                if review and res.get('error_code') == 'chat_refresh_required' and not res.get('emitted'):
                                     reason = res['text']
                             if reason:
                                 _hold_speech(self.convo, group_start, index, round_no, reason)
@@ -2403,6 +2423,11 @@ class _MainEngine:
                                 _event.complete = not desk.recent_views.refreshing
                                 out.text = ''
                                 return out
+                        elif name == 'intentions' and args.get('action') == 'decide':
+                            from . import commitments
+                            shown = origin.intention_page if submitted_page or intention_basis else None
+                            with commitments.presenting(shown, context):
+                                res = dispatch(granted[name], args, context=context)
                         elif video_pool and name in video_jobs.TOOLS and video_jobs.builtin(granted[name]):
                             background_video = True
                             res = video_pool.submit(self.session, origin, granted[name], args,
@@ -3149,6 +3174,17 @@ def _fill_unexecuted(convo: list[dict[str, Any]], calls: Any, round_no: int) -> 
             "name": name,
             "content": "未执行：本轮已结束，未调用该工具。",
         })
+
+
+def _history_call(call):
+    """反馈编号只用于当前动作；共享历史保留与普通发言相同的参数。"""
+    fn = call.get("function") or {}
+    if fn.get("name") == "send_message":
+        args = _parse_args(fn.get("arguments"))
+        if "event_id" in args:
+            public = {k: v for k, v in args.items() if k != "event_id"}
+            return {**call, "function": {**fn, "arguments": json.dumps(public, ensure_ascii=False)}}
+    return call
 
 
 def _parse_args(raw: Any) -> dict[str, Any]:

@@ -10,15 +10,89 @@ import Focus from './Focus';
 const facts = (entries: Record<string, unknown>) => Object.entries(entries)
   .filter(([, value]) => value != null).map(([name, value]) => name + ' ' + value).join(' · ');
 
+const eventStatus = { pending: '待看', claimed: '已领取', seen: '已见', unknown: '是否已见未知' };
+const decision = { none: '暂不行动', continue: '继续', reschedule: '改期', close: '结束' };
+const receipt = { confirmed: '发送已确认', partial: '部分发送', unknown: '发送未确认', not_sent: '未发送' };
+
+type Continuity = {
+  wake_enabled: boolean; total: number;
+  items: {
+    id: string; revision: number; title: string; state: 'active' | 'paused';
+    report: 'each' | 'changes' | null; has_destination: boolean; has_conditions: boolean;
+    next_due_ms: number | null; unbound: boolean; observation_paused: boolean; awaiting_first: boolean;
+    running: boolean; last_success_ms: number | null;
+    failed: boolean; previous_failure: boolean; failure_ms: number | null; error_code: string | null;
+    last_event: {
+      revision: number; due_ms: number; status: keyof typeof eventStatus; disposition: keyof typeof decision | '';
+      receipt: keyof typeof receipt | null; receipt_ms: number | null;
+    } | null;
+  }[];
+  usage: {
+    ts_ms: number; requests: number | null; failed: number | null;
+    input: number | null; cached: number | null; output: number | null;
+  } | null;
+};
+
+function ContinuitySummary({ data }: { data: Continuity }) {
+  const u = data.usage;
+  return <>
+    <div className="focus-row focus-meta">
+      {!data.wake_enabled && <Tag tone="warn">意向唤醒已关闭</Tag>}
+      {data.total ? `共 ${data.total} 条 · 故障优先，展示 ${data.items.length} 条` : '暂无约定或长期观察。'}
+    </div>
+    <ul className="obs-rows max-h-80 overflow-auto pr-2" tabIndex={0} aria-label="约定与观察状态">
+      {data.items.map(item => {
+        const event = item.last_event;
+        return <li key={item.id}>
+          <div className="flex flex-wrap items-center gap-2">
+            <a className="break-all" href={'#intentions?id=' + encodeURIComponent(item.id)}>
+              {item.title || '未命名 · ' + item.id.slice(0, 8)}
+            </a>
+            <Tag>{item.report ? item.report === 'each' ? '约定 · 每次检查' : '约定 · 有变化时' : '普通观察'}</Tag>
+            {item.state === 'paused' && <Tag>意向已暂停</Tag>}
+            {item.observation_paused && <Tag>观察已暂停</Tag>}
+            {item.unbound && <Tag tone="warn">事件未绑定观察</Tag>}
+            {item.report && !item.has_conditions && <Tag>未设条件</Tag>}
+            {item.report && !item.has_destination && <Tag>未约定目的地</Tag>}
+            {item.awaiting_first && <Tag>待首检</Tag>}
+            {item.running && <Tag tone="leaf">检查中</Tag>}
+          </div>
+          {item.failed && <p className="text-bad">
+            {item.previous_failure ? '上版观察失败' : '观察失败'}
+            {item.error_code && ' · ' + item.error_code}{item.failure_ms != null && ' · ' + ts(item.failure_ms)}
+          </p>}
+          {(item.last_success_ms != null || item.next_due_ms != null) && <div className="focus-row focus-meta">
+            {item.last_success_ms != null && <span>最近成功 {ts(item.last_success_ms)}</span>}
+            {item.next_due_ms != null && <span>{data.wake_enabled ? '下次时间' : '原定时间'} {ts(item.next_due_ms)}</span>}
+          </div>}
+          {event && <p className="focus-meta">
+            最近事件 {ts(event.due_ms)}{event.revision !== item.revision && '（旧版）'} · {eventStatus[event.status]}
+            {event.disposition && ' · ' + decision[event.disposition]} · {' '}
+            <span className={event.receipt && event.receipt !== 'confirmed' ? 'text-warn' : ''}>
+              {event.receipt ? receipt[event.receipt] : '无发送回执'}
+              {event.receipt_ms != null && ' ' + ts(event.receipt_ms)}
+            </span>
+          </p>}
+        </li>;
+      })}
+    </ul>
+    <p className="focus-meta mt-2">{u ? <>
+      最近意向批次 {ts(u.ts_ms)} · 整次运行共享，并非单件用量<br />
+      请求 {u.requests ?? '未知'} · 失败 {u.failed ?? '未知'} · 输入 {u.input ?? '未知'} · 缓存命中 {u.cached ?? '未知'} · 输出 {u.output ?? '未知'} token
+    </> : '近五天没有可核对的意向批次，用量未知。'}</p>
+  </>;
+}
+
 export default function Overview() {
   const toast = useToast();
   const { data, err, loading, reload } = useLoad(() => api.get<Record<string, any>>('/overview'), []);
   const quality = useLoad(() => api.get<Record<string, any>>('/memory/quality'), []);
   const vec = useLoad(() => api.get<Record<string, any>>('/embedding/status'), []);
+  const continuity = useLoad(() => api.get<Continuity>('/intentions/continuity'), []);
   const vecAll = num(vec.data?.['记忆总数']);
   const vecDone = num(vec.data?.['已嵌']);
 
-  const refresh = () => { reload(); quality.reload(); vec.reload(); };
+  const refresh = () => { reload(); quality.reload(); vec.reload(); continuity.reload(); };
   const d = data || {};
   const 部件 = arr<Record<string, any>>(d['部件']);
   const 今天 = (d['今天'] || {}) as Record<string, any>;
@@ -47,7 +121,16 @@ export default function Overview() {
   return (
     <div className="focus-page">
       <div className="focus-layout">
-        <Focus onRefresh={refresh} />
+        <div>
+          <Focus onRefresh={refresh} />
+          <Card title="约定与观察" extra={<>
+            <a href="#intentions">想法与关注 →</a>
+            <Btn onClick={continuity.reload}>刷新看板</Btn>
+          </>}>
+            {continuity.err ? <Err msg={continuity.err} /> : continuity.loading ? <Loading what="读约定和观察" /> :
+              continuity.data ? <ContinuitySummary data={continuity.data} /> : <p>未返回看板数据。</p>}
+          </Card>
+        </div>
         <aside className="focus-today">
           <Card title="今天" extra={<a href="#tasks">任务现场 →</a>}>
             {loading ? <Loading what="读近况" /> : err ? <Err msg={err} /> : <>

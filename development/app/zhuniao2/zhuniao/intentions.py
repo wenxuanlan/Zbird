@@ -6,7 +6,7 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from . import db
+from . import db, recurrence
 from .textutil import now_ms, truncate
 
 
@@ -14,7 +14,7 @@ STATES = ("active", "paused", "closed")
 LINK_KINDS = ("person", "task", "memory", "source", "space")
 CONDITION_KINDS = ("time", "person", "context", "event", "absence")
 _TEXT_FIELDS = ("title", "body", "reason", "next_thought")
-_FIELDS = {"id", "state", "links", "conditions", *_TEXT_FIELDS}
+_FIELDS = {"id", "state", "links", "conditions", "commitment", *_TEXT_FIELDS}
 _SPEC_KEYS = {"person": "uid", "context": "query", "event": "key", "absence": "key"}
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -56,6 +56,22 @@ def _links(items):
     return result
 
 
+def _commitment(value):
+    if not isinstance(value, dict) or set(value) != {"report", "to"}:
+        raise ValueError("commitment 须包含 report 和 to；解除用 null")
+    if value["report"] not in ("changes", "each"):
+        raise ValueError("report 须为 changes 或 each")
+    to = _text(value["to"], "to", required=False)
+    if to not in ("", "local:desktop"):
+        from . import qq
+        kind, target = qq.split_where(to)
+        number = qq._strict_id(target)
+        if not kind or number is None:
+            raise ValueError("to 须留空或明确填写 local:desktop、private:QQ号、group:群号")
+        to = f"{kind}:{number}"
+    return {"report": value["report"], "to": to}
+
+
 def _at_ms(value):
     try:
         at = datetime.fromisoformat(_text(value, "spec.at"))
@@ -74,7 +90,9 @@ def _rule(condition):
     spec = condition.get("spec", {})
     if kind in ("time", "absence"):
         at = _at_ms(spec["at"]) if "at" in spec else None
-        return kind, at, spec.get("interval_ms"), spec.get("key") if kind == "absence" else None
+        if kind == "time":
+            return kind, at, spec.get("interval_ms"), None, spec.get("repeat"), spec.get("zone")
+        return kind, at, spec.get("interval_ms"), spec.get("key")
     return kind, spec[_SPEC_KEYS[kind]]
 
 
@@ -106,6 +124,17 @@ def _due(item, rule, old, snapshot):
             return old["next_due_ms"]
         if at is not None and at != previous_rule[1]:
             return at
+        if item["kind"] == "time" and rule[4] and previous_rule != rule:
+            # 改频率而保留锚点时，表单带回的是旧频率的下一次，不能拿它当新周期首期。
+            live = old["next_due_ms"]
+            if live == at:
+                return at
+            last = at
+            if old["spec"].get("repeat"):
+                last = recurrence.due_range(old["spec"], at, live - 1 if live else 2**63 - 1)["last_ms"]
+            elif previous_rule[2] and live is not None:
+                last = max(at, live - previous_rule[2])
+            return recurrence.due_range(item["spec"], at, last)["next_due_ms"]
     elif at is not None and due not in (None, at):
         raise ValueError("新条件的 next_due_ms 与 spec.at 不一致")
     if due is None and at is None:
@@ -131,6 +160,7 @@ def _conditions(items, current, original):
                 raise ValueError("interval_ms 须为正整数毫秒")
         if json.loads(_json(spec)) != spec:
             raise ValueError("spec 须为 JSON 对象")
+        recurrence.validate(kind, spec)
         rule = _rule(item)
         if "condition_id" in item:
             cid = _text(item["condition_id"], "condition_id")
@@ -156,6 +186,12 @@ def _hydrate(conn, rows):
         return []
     ids = tuple(records)
     marks = ",".join("?" for _ in ids)
+    for row in conn.execute(f"""
+            SELECT id, json_extract(snapshot, '$.commitment') AS terms
+            FROM intention_versions JOIN intentions USING(id,revision)
+            WHERE id IN ({marks})""", ids):
+        if row["terms"]:
+            records[row["id"]]["commitment"] = json.loads(row["terms"])
     for row in conn.execute(f"""
             SELECT id, kind, ref FROM intention_links JOIN intentions USING(id,revision)
             WHERE id IN ({marks}) ORDER BY id,position""", ids):
@@ -290,6 +326,10 @@ def save(record: dict, *, expected_revision: int, source: str) -> dict:
             raise ValueError("state 须为 active、paused 或 closed")
         for name in _TEXT_FIELDS:
             _text(item.setdefault(name, ""), name, required=name == "body")
+        if item.get("commitment") is None:
+            item.pop("commitment", None)
+        else:
+            item["commitment"] = _commitment(item["commitment"])
         item["links"] = _links(item.get("links", []))
         if "conditions" in record:
             original = []

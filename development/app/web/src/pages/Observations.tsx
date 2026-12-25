@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Btn, Err, Input, Loading, Select, useLoad } from '../components/ui';
 import { api, errText } from '../lib/api';
-import { ts } from '../lib/format';
+import { cut, ts } from '../lib/format';
 import type { Intention } from './Intentions';
 import './Focus.css';
 
@@ -11,8 +11,10 @@ type Rule = Identity & {
   source_ref: string; max_age_ms?: number | null; script_path: string; script_version: string;
   skill_id?: string; skill_revision?: number; skill_available?: boolean;
   mode: 'fact' | 'semantic'; state: 'active' | 'paused'; initial: boolean;
+  intention_state?: Intention['state']; failure_count?: number;
   next_due_ms: number | null; interval_ms: number; last_error: string;
   last_success_ms: number | null; last_run_status: string | null; last_run_ms: number | null;
+  previous_run_status?: string | null; previous_run_ms?: number | null;
   last_event_kind: string | null; last_event_status: string | null; last_event_ms: number | null;
 };
 type Trial = {
@@ -21,22 +23,29 @@ type Trial = {
 };
 type Run = Identity & {
   run_id: string; status: string; error: string;
+  report_status?: keyof typeof reports | null; recovered?: boolean;
   started_ms: number; finished_ms: number | null;
 };
 type Material = Run & { source_ref: string; value: unknown; diff: unknown };
 const statuses: Record<string, string> = {
-  baseline: '建立基线', initial: '首次结果', unchanged: '未变化', changed: '有变化',
+  baseline: '建立基线（不算新增）', initial: '首次结果（不算新增）', unchanged: '未变化', changed: '有变化',
   failed: '失败', running: '检查中', unknown: '结果未知', cancelled: '已取消', stale: '已过期',
 };
-const clues: Record<string, string> = { changed: '变化线索', initial: '首次线索', failed: '故障线索' };
-const receipts: Record<string, string> = {
-  pending: '待看', claimed: '已领取', seen: '已看过', unknown: '是否看过未知', invalid: '已撤回',
+const clues: Record<string, string> = {
+  baseline: '基线线索', unchanged: '未变化线索', changed: '变化线索', initial: '首次线索',
+  failed: '故障线索', restored: '恢复线索',
 };
+const clueStates: Record<string, string> = {
+  pending: '待看', claimed: '已领取', seen: '已看过线索，不代表已交付', unknown: '是否看过未知', invalid: '已撤回',
+};
+const reports = { confirmed: '发送已确认', unknown: '发送未确认', not_sent: '未发送', partial: '部分发送' };
+const eachCheck = '每次检查成功都给竹鸟线索，首次建立基线，不算新增。';
 const failures: Record<string, string> = {
   stale_source: '文件已过期，请先更新来源文件', source_denied: '请在管理端确认完整 HTTPS 来源',
   file_unavailable: '工作区文件无法读取', skill_unavailable: '指定技能版本不可用',
   capability_unavailable: '取数工具不可用', timeout: '检查超时', network: '网络请求失败',
   http_status: '来源未返回 HTTP 200', unsupported_encoding: '不支持该响应编码',
+  http_403: '来源拒绝访问', http_429: '请求过于频繁，来源已限流',
   input_too_large: '来源内容过大', invalid_data: '来源数据无法解析', empty: '取值为空',
   invalid_result: '取值无效', structure: '取值结构与基线不符', interrupted: '检查中断',
 };
@@ -58,6 +67,41 @@ function duration(ms: number) {
   return parts.join(' ');
 }
 
+function RawMaterial({ label, value, folded = false }: { label: string; value: unknown; folded?: boolean }) {
+  const json = JSON.stringify(value, null, 2);
+  const block = <pre tabIndex={0} aria-label={label}>{json}</pre>;
+  return folded || json.length > 1000
+    ? <details><summary>{label}</summary>{block}</details>
+    : <><p>{label}</p>{block}</>;
+}
+
+function entryText(entry: unknown) {
+  if (entry && typeof entry === 'object') {
+    const { title, name } = entry as Record<string, unknown>;
+    if (typeof title === 'string' && title.trim()) return cut(title.trim(), 160);
+    if (typeof name === 'string' && name.trim()) return cut(name.trim(), 160);
+  }
+  return cut(typeof entry === 'string' && entry.trim() ? entry : JSON.stringify(entry), 160);
+}
+
+function Difference({ diff }: { diff: unknown }) {
+  // 历史材料可能与当前规则模式不同，只认当次保存的增删结构。
+  if (!diff || typeof diff !== 'object' || !('added' in diff) || !Array.isArray(diff.added)
+      || !('removed_count' in diff) || typeof diff.removed_count !== 'number'
+      || !Number.isSafeInteger(diff.removed_count) || diff.removed_count < 0) {
+    return <RawMaterial label="差异" value={diff} />;
+  }
+  const preview = diff.added.slice(0, 8);
+  return <>
+    <p className="text-leaf">新增 {diff.added.length} 项 · 移除 {diff.removed_count} 项</p>
+    {preview.length > 0 && <ol className="obs-additions" aria-label="新增清单">
+      {preview.map((entry, i) => <li key={i}>{entryText(entry)}</li>)}
+    </ol>}
+    {preview.length < diff.added.length && <p className="text-mute">仅列出前 {preview.length} 项，完整内容见原始差异。</p>}
+    <RawMaterial label="原始差异" value={diff} folded />
+  </>;
+}
+
 function Evidence({ run }: { run: Run }) {
   const { data, err, loading, reload } = useLoad(async () => {
     const got = await api.get<Material>(path(run) + '/runs/' + encodeURIComponent(run.run_id));
@@ -68,8 +112,8 @@ function Evidence({ run }: { run: Run }) {
   if (err || !data) return <><Err msg={err || '材料读取失败'} /><Btn onClick={reload}>重试读取材料</Btn></>;
   return <div className="obs-evidence">
     <p>当次来源：{data.source_ref}</p>
-    {data.value != null ? <><p>当次取值</p><pre>{JSON.stringify(data.value, null, 2)}</pre></> : <p>没有保存取值。</p>}
-    {data.diff != null && <><p>差异</p><pre>{JSON.stringify(data.diff, null, 2)}</pre></>}
+    {data.diff != null && <Difference diff={data.diff} />}
+    {data.value != null ? <RawMaterial label="当次取值" value={data.value} folded={data.diff != null} /> : <p>没有保存取值。</p>}
     <p className="text-mute">运行编号：{data.run_id}</p>
   </div>;
 }
@@ -79,6 +123,10 @@ function RunLine({ run, old }: { run: Run; old: boolean }) {
   return <li>
     <div className="focus-row">
       <span>{ts(run.finished_ms ?? run.started_ms)} · {statuses[run.status] ?? run.status}</span>
+      {run.recovered && <span className="text-leaf">来源已恢复</span>}
+      {run.report_status !== undefined && <span className={run.report_status && run.report_status !== 'confirmed' ? 'text-warn' : 'text-mute'}>
+        {run.report_status ? '回执：' + reports[run.report_status] : '无发送回执'}
+      </span>}
       {old && <span className="text-warn">历史 · 规则 {run.rule_revision} / 意向 {run.revision}</span>}
       {run.error && <span className="text-bad">{failureText(run.error)}</span>}
       {run.status !== 'running' && <Btn onClick={() => setOpen(!open)}>{open ? '收起材料' : '查看材料'}</Btn>}
@@ -97,7 +145,8 @@ function Records({ rule, isCurrent, compact }: { rule: Rule; isCurrent: boolean;
   if (err || !data) return <><Err msg={err || '记录读取失败'} /><Btn onClick={reload}>重试读取记录</Btn></>;
   const visible = compact ? data.filter(run => isCurrent && matches(run, rule)).slice(0, 3) : data;
   return <>
-    <p className="text-mute">{compact ? '近 20 次中的本版记录，最多 3 次' : '最近 20 次记录'}</p>
+    <p className="text-mute">{compact ? '近 20 次中的本版记录，最多 3 次' : '最近 20 次记录'}
+      {visible.some(run => run.report_status) && ' · 发送回执不代表对方已读'}</p>
     {visible.length ? <ul>{visible.map(run =>
       <RunLine key={run.run_id} run={run} old={!isCurrent || !matches(run, rule)} />)}</ul>
       : <p>{data.length ? '最近记录中没有本版结果。' : '还没有观察记录。'}</p>}
@@ -117,22 +166,32 @@ function ObservationRow({ rule, item, compact, edit, disabled, refresh }: {
 }) {
   const [open, setOpen] = useState(false);
   const isCurrent = current(rule, item);
-  const enabled = isCurrent && item.state === 'active' && rule.state === 'active';
+  const state = item.state === 'active' ? rule.intention_state ?? item.state : item.state;
+  const enabled = isCurrent && state === 'active' && rule.state === 'active';
+  const retry = !!rule.last_error || rule.last_run_status === 'failed';
   return <li>
     <div className="focus-row">
       <span>{rule.source_ref}</span>
-      <span>{isCurrent ? rule.state === 'active' ? '规则已启用' : '已暂停' : '旧版 · 未绑定当前意向'}</span>
+      {!isCurrent ? <span>旧版 · 未绑定当前意向</span> : <>
+        {state !== 'active' && <span>意向{state === 'paused' ? '已暂停' : '已结束'} · 不检查</span>}
+        {rule.state === 'paused' && <span>观察已暂停</span>}
+        {enabled && <span>{retry ? '等待重试' : '按计划检查'}</span>}
+      </>}
       {enabled && rule.last_success_ms === null && <span>待基线</span>}
       <Btn onClick={() => setOpen(!open)}>{open ? '收起记录' : '查看记录'}</Btn>
       {!compact && <Btn disabled={disabled} onClick={edit}>{isCurrent ? '编辑观察' : '重新绑定'}</Btn>}
     </div>
     <div className="focus-meta">
-      {rule.last_run_status && <p>最近运行 {ts(rule.last_run_ms)} · {statuses[rule.last_run_status] ?? rule.last_run_status}</p>}
+      {rule.last_run_status ? <p>最近运行 {ts(rule.last_run_ms)} · {statuses[rule.last_run_status] ?? rule.last_run_status}</p>
+        : rule.previous_run_status && <p>本版暂无运行 · 上一版记录（同一来源）{ts(rule.previous_run_ms)} · {statuses[rule.previous_run_status] ?? rule.previous_run_status}</p>}
       {!compact && rule.last_success_ms != null && rule.last_success_ms !== rule.last_run_ms
-        && <p>最近成功 {ts(rule.last_success_ms)}</p>}
-      {rule.last_error && <p className="text-bad">最近错误：{failureText(rule.last_error)}</p>}
+        && <p>同一来源最近成功 {ts(rule.last_success_ms)}</p>}
+      {rule.last_error && <p className="text-bad">最近错误：{failureText(rule.last_error)}
+        {!!rule.failure_count && <> · 连续失败 {rule.failure_count} 次</>}</p>}
+      {enabled && rule.next_due_ms != null && <p>{retry ? '预定重试 ' : '预定检查 '}
+        {new Date(rule.next_due_ms).toLocaleString('zh-CN', { hour12: false })}</p>}
       {rule.last_event_status && rule.last_event_kind && <p>
-        最近{clues[rule.last_event_kind] ?? '线索'} {ts(rule.last_event_ms)} · {receipts[rule.last_event_status] ?? '状态未知'}
+        最近{clues[rule.last_event_kind] ?? '线索'} {ts(rule.last_event_ms)} · {clueStates[rule.last_event_status] ?? '状态未知'}
       </p>}
     </div>
     {!compact && <div className="focus-meta">
@@ -142,8 +201,8 @@ function ObservationRow({ rule, item, compact, edit, disabled, refresh }: {
           ? <span className="text-warn">未校验文件时效，未变化不代表已刷新</span>
           : '文件时效上限 ' + duration(rule.max_age_ms)}
       </>}</p>
-      <p>{rule.mode === 'fact' ? '事实' : '语义'} · 间隔 {duration(rule.interval_ms)} · 首次{rule.initial ? '通知' : '只建基线'}
-        {enabled && rule.next_due_ms != null && ' · 预定检查 ' + new Date(rule.next_due_ms).toLocaleString('zh-CN', { hour12: false })}</p>
+      <p>{rule.mode === 'fact' ? '事实' : '语义'} · 间隔 {duration(rule.interval_ms)} · {item.commitment?.report === 'each'
+        ? eachCheck : rule.initial ? '首次也提供线索' : '首次只建基线'}</p>
       {rule.skill_id ? <p>技能 {rule.skill_id} 第 {rule.skill_revision} 版 · {rule.skill_available ? '可用' : '不可用'}</p>
         : <p>脚本：{rule.script_path || '直接读取 JSON'}</p>}
       <p>脚本版本：{rule.script_version}</p>
@@ -169,6 +228,10 @@ function editable(item: Intention, old: Rule | null): Draft {
   };
 }
 const positive = (s: string) => Number.isSafeInteger(Number(s)) && Number(s) > 0;
+const presets = [1, 6, 12, 24, 72, 168].map(hours => {
+  const ms = hours * 3600000;
+  return { value: String(ms), label: '每 ' + duration(ms) };
+});
 // 规则清单已含完整编辑字段。修订不复制之前的脚本、排期及运行信息。
 function patch(old: Rule | null, draft: Draft) {
   const rule: Record<string, unknown> = {};
@@ -266,14 +329,19 @@ function RuleEditor({ item, old, disabled, onEdit, close }: {
           <label>技能版本<Input label="技能版本" value={draft.version} onChange={version => change({ version })} /></label>
         </div>}
       <div className="idea-pair">
+        <label>常用间隔
+          <Select label="常用间隔" options={[{ value: '', label: '自定义间隔' }, ...presets]}
+            value={presets.some(p => p.value === draft.interval) ? draft.interval : ''}
+            onChange={interval => change({ interval })} />
+        </label>
         <label>检查间隔（毫秒）<Input label="检查间隔（毫秒）" value={draft.interval} onChange={interval => change({ interval })} /></label>
         <label>下次检查时间（留空{old ? '不改' : '由服务安排'}）
           <Input type="datetime-local" label="下次检查时间" value={draft.next} onChange={next => change({ next })} />
         </label>
-        <label>首次通知
+        {item.commitment?.report === 'each' ? <p className="text-mute">{eachCheck}</p> : <label>首次检查
           <Select label="首次通知" value={draft.initial ? 'yes' : 'no'} onChange={v => change({ initial: v === 'yes' })}
-            options={[{ value: 'no', label: '首次只建基线' }, { value: 'yes', label: '首次也通知' }]} />
-        </label>
+            options={[{ value: 'no', label: '首次只建基线' }, { value: 'yes', label: '首次也给竹鸟线索' }]} />
+        </label>}
         <label>观察状态
           <Select label="观察状态" value={draft.state} onChange={state => change({ state })}
             options={[{ value: 'active', label: '启用' }, { value: 'paused', label: '暂停' }]} />

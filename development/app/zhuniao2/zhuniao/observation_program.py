@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import PureWindowsPath
 import time
+from xml.etree import ElementTree as ET
 
 from . import config, execution, work_grants
 from .tools import workspace
@@ -19,7 +20,7 @@ MAX_SCRIPT = 32 * 1024
 MAX_ITEMS = 8192
 MAX_STEPS = 32
 _FIELDS = {
-    "json": set(), "trim": set(), "lines": set(), "sort": set(), "unique": set(),
+    "json": set(), "trim": set(), "lines": set(), "sort": set(), "unique": set(), "feed_ids": set(),
     "get": {"path"}, "where": {"key", "equals"}, "pluck": {"key"},
     "between": {"start", "end"}, "contains": {"text"}, "html_links": {"prefix"},
 }
@@ -29,6 +30,7 @@ _REASONS = {
     "未知指令或参数", "指令文本参数不能为空", "get.path 须为非空键名或非负下标数组", "where.equals 请用单个值",
     "输入类型不符", "无法解析 JSON", "缺少键或下标", "行数超过上限", "缺少截取标记", "列表含非文本项",
     "结果为空", "条目过多", "观察结果须为有效 JSON", "中间值过大", "观察输出超过 64 KiB",
+    "订阅源禁止 DTD 或实体定义", "无法解析订阅源 XML", "仅支持 RSS 2.0 或 Atom 1.0",
 }
 
 
@@ -220,13 +222,68 @@ class _HTMLLinks(HTMLParser):
             self.links[href] = None
 
 
+_ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+class _ForbiddenDTD(ValueError):
+    pass
+
+
+class _FeedTree(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        # 在解析内部子集前拒绝整个 DTD，不能等实体展开后再检查。
+        raise _ForbiddenDTD
+
+
+def _entry_id(entry, atom: bool) -> str:
+    primary = entry.find(_ATOM + "id" if atom else "guid")
+    if primary is not None and not len(primary) and (key := (primary.text or "").strip()):
+        return key
+    for link in entry.iterfind(_ATOM + "link" if atom else "link"):
+        if len(link) or (atom and link.get("rel", "alternate") != "alternate"):
+            continue
+        value = link.get("href") if atom else link.text
+        if value and value.strip():
+            return value.strip()
+    return ""
+
+
+def _feed_ids(text: str, index: int) -> list[str]:
+    try:
+        # 输入已经是文本，不让 XML 解析器把夹有 NUL 的内容重判为 UTF-16。
+        if "\x00" in text:
+            raise ET.ParseError
+        root = ET.fromstring(text, parser=ET.XMLParser(target=_FeedTree()))
+    except _ForbiddenDTD:
+        raise StepError(index, "feed_ids", "文本", text, "订阅源禁止 DTD 或实体定义") from None
+    except ET.ParseError:
+        raise StepError(index, "feed_ids", "文本", text, "无法解析订阅源 XML") from None
+
+    atom = root.tag == _ATOM + "feed"
+    if atom:
+        entries = root.iterfind(_ATOM + "entry")
+    elif root.tag == "rss" and root.get("version") == "2.0" and len(root.findall("channel")) == 1:
+        entries = root.iterfind("channel/item")
+    else:
+        raise StepError(index, "feed_ids", "文本", text, "仅支持 RSS 2.0 或 Atom 1.0")
+
+    # 按源条目计数，缺标识和重复项也占限额；空结果由 evaluate 统一报错。
+    keys = {}
+    for count, entry in enumerate(entries, 1):
+        if count > MAX_ITEMS:
+            raise StepError(index, "feed_ids", "限额内的结果", text, "条目过多")
+        if key := _entry_id(entry, atom):
+            keys[key] = None
+    return list(keys)
+
+
 def _step(value, step, index):
     op = step["op"]
     if op == "get":
         for key in step["path"]:
             value = _take(value, key, index, op)
         return value
-    if op in ("json", "lines", "trim", "between", "html_links"):
+    if op in ("json", "lines", "trim", "between", "html_links", "feed_ids"):
         if not isinstance(value, str):
             raise StepError(index, op, "文本", value, "输入类型不符")
         if op == "json":
@@ -236,6 +293,8 @@ def _step(value, step, index):
                 raise StepError(index, op, "文本", value, "无法解析 JSON") from None
         if op == "trim":
             return value.strip()
+        if op == "feed_ids":
+            return _feed_ids(value, index)
         if op == "html_links":
             parser = _HTMLLinks(step["prefix"])
             parser.feed(value)

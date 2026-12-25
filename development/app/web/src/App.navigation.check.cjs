@@ -50,7 +50,7 @@ if (require.main !== module) return;
 const expected = {
   相处: 'private-chat overview',
   生活: 'intentions spaces diary calendar timetable self-notes surf-notes gallery faces',
-  记忆: 'people owner corpus temp-memory group-events turns',
+  记忆: 'people owner corpus temp-memory group-events turns context-links',
   工作: 'tasks skills browser',
   管理: 'settings image-tool-config tools plugins group-settings backup power',
   开发: 'work-scene logs raw-files',
@@ -93,4 +93,4 @@ assert.match(small, /data-component="PrivateChat" data-compact="true"/);
 assert.match(small, /class="theme-toggle"/);
 assert.doesNotMatch(small, /<nav|<main|运行状态|data-page=/);
 assert.match(render('#overview', '?private-chat=1'), /data-page="overview"/);
-console.log('PASS App navigation: 6 组 30 个直达入口与实际挂载、兼容路由、章节参数、独立窗');
+console.log('PASS App navigation: 6 组 31 个直达入口与实际挂载、兼容路由、章节参数、独立窗');

@@ -39,7 +39,7 @@ def _window_batch(where, records):
     return events.claim_batch(now, scope=where)
 
 
-def _pack(batch, rows, fits):
+def _pack(batch, rows, fits, *, current_keys=()):
     groups = {}
     for row in rows:
         fact = row["id"], row["revision"], row["occurrence_key"]
@@ -51,7 +51,15 @@ def _pack(batch, rows, fits):
         card = {"id": row["id"], "revision": row["revision"],
                 "摘要": truncate((row["title"] + " " + row["body"]).strip(), 180),
                 "依据": [[kind, truncate(ref, 320)] for kind, ref in evidence]}
+        if row["scope"] and row["occurrence_key"] not in current_keys:
+            card["来源"] = "此前查阅时留下的线索，非本次命中"
+        if row.get("terms"):
+            # 同一事实的多个条件共用一张卡、一个可关联编号，不重复计成多份汇报。
+            card.update(event_id=min(r["event_id"] for r in group), commitment=json.loads(row["terms"]))
         content = {"batch_id": batch, "条目": chosen + [card]}
+        if any("commitment" in c for c in content["条目"]):
+            content["约定说明"] = ("已见不是已发送。each 每次、changes 变化时；若决定反馈，用 send_message "
+                                  "显式填约定地址 where 和本条 event_id。未约地址不猜。改约后旧编号失效。")
         if len(content["条目"]) < len(groups):
             content["还有待看"] = len(groups) - len(content["条目"])
         candidate = {"role": "user", "content":
@@ -62,7 +70,7 @@ def _pack(batch, rows, fits):
             message = candidate
     if not message:
         return None
-    cards = [{k: card[k] for k in ("id", "revision", "依据")} for card in chosen]
+    cards = [{k: v for k, v in card.items() if k != "摘要"} for card in chosen]
     basis = "【本次意向依据，非新事件】\n" + dumps({"batch_id": batch, "条目": cards})
     return Page(batch, message, ids, message["content"], basis)
 
@@ -74,16 +82,19 @@ def prepare(batch, where, inbox_ids, text, request, fits):
         if not autonomy_state.intention_enabled():
             return None
         scope = ""
+        current_keys = set()
         if not batch:
             if not any(m.get("role") == "user" and isinstance(m.get("content"), str)
                        and m["content"].endswith("\n" + text) for m in request):
                 return None
             scope = where
-            batch = _window_batch(where, opened_records(where, inbox_ids, text))
+            records = opened_records(where, inbox_ids, text)
+            current_keys = {f"inbox:{r['id']}" for r in records}
+            batch = _window_batch(where, records)
         if not batch:
             return None
         rows = [row for row in events.items(batch) if row["scope"] == scope]
-        page = _pack(batch, rows, fits)
+        page = _pack(batch, rows, fits, current_keys=current_keys)
         if page:
             request.append(page.message)
             return page
@@ -112,6 +123,21 @@ class Page:
     request_id: str = field(default_factory=lambda: uuid4().hex)
     submitted: bool = False
     settled: bool = False
+    usage_shown: bool = False
+    known_input: int = 0
+
+    def cost_note(self, bill):
+        """只给本批次一次可忽略的检查点提示，不触发新请求或暂停。"""
+        if self.usage_shown:
+            return ""
+        calls = bill.calls
+        failing = len(calls) >= 3 and all(c.get("ok") is False for c in calls[-3:])
+        if not failing and len(calls) < 10 and self.known_input < 300_000:
+            return ""
+        tokens = f"，已知输入 {self.known_input} tokens" if self.known_input else ""
+        errors = "，最近三次未成功" if failing else ""
+        return (f"【本批用量】{bill.rounds} 轮、{len(calls)} 次工具{tokens}{errors}。"
+                "可以继续，也可留下进度、换方法或改天再看。")
 
     def begin(self, request):
         try:

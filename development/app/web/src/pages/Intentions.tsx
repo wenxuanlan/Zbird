@@ -7,6 +7,10 @@ import { ObservationList, type ObservationEdit } from './Observations';
 import './Intentions.css';
 
 const states = { active: '进行中', paused: '已暂停', closed: '已结束' };
+const reports = { changes: '有变化才说', each: '每次检查后都想听到结果' };
+const repeats = { daily: '每天', weekly: '每周', monthly: '每月', month_end: '每月末' };
+const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+type Commitment = { to: string; report: keyof typeof reports };
 const linkKinds = { person: '人物', task: '委托', memory: '记忆', source: '出处', space: '作品' };
 const kinds = { time: '约定时间', person: '遇见某人', context: '聊起某事', event: '出现事件', absence: '到时仍未发生' };
 const options = (names: Record<string, string>) => Object.entries(names).map(([value, label]) => ({ value, label }));
@@ -23,6 +27,7 @@ type Draft = {
   body: string;
   reason: string;
   next_thought: string;
+  commitment?: Commitment | null;
   links: Link[];
   conditions: Condition[];
 };
@@ -32,7 +37,8 @@ export type Page = { items: Intention[]; next_cursor: string | null; total: numb
 
 function editable(row?: Intention): Draft {
   const { state = 'active', title = '', body = '', reason = '', next_thought = '', links = [], conditions = [] } = row ?? {};
-  return { state, title, body, reason, next_thought, links, conditions };
+  return { state, title, body, reason, next_thought, links, conditions,
+    ...(row?.commitment && { commitment: row.commitment }) };
 }
 function changed(base: Draft, draft: Draft) {
   return Object.fromEntries(Object.entries(draft).filter(([k, v]) => {
@@ -53,7 +59,10 @@ const keyFields = {
 };
 const timed = (c: Condition) => c.kind === 'time' || c.kind === 'absence';
 const dateText = (ms: number) => new Date(ms).toLocaleString('zh-CN', { hour12: false });
-const sourceText = (source: string) => source === 'management' ? '管理端' : source === 'model' ? '竹鸟' : source;
+function sourceText(source: string) {
+  if (source === 'management') return '管理端';
+  return source === 'model' || source.startsWith('model:') ? '竹鸟' : source;
+}
 
 // 表单显示原约定时间，不把周期的下一次、或已经消费的空值当成改期。
 function localTime(c: Condition) {
@@ -65,20 +74,38 @@ function localTime(c: Condition) {
 }
 function reschedule(c: Condition, local: string): Condition {
   const d = new Date(local);
-  if (!Number.isFinite(d.getTime())) {
+  // 夏令时跳过的本地时刻会被 Date 自动顺延，不能把它当作用户选定的时间。
+  const offset = -d.getTimezoneOffset();
+  const pad = (x: number) => String(x).padStart(2, '0');
+  const zone = (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
+  if (!Number.isFinite(d.getTime()) || Date.parse(local + zone) !== d.getTime()) {
     const spec = { ...c.spec };
     delete spec.at;
     return { ...c, spec, next_due_ms: null };
   }
-  const offset = -d.getTimezoneOffset();
-  const pad = (x: number) => String(x).padStart(2, '0');
-  const zone = (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
-  return { ...c, spec: { ...c.spec, at: local + zone }, next_due_ms: d.getTime() };
+  const spec = { ...c.spec, at: local + zone, ...(c.spec.repeat ? { zone: browserZone() } : {}) };
+  return { ...c, spec, next_due_ms: d.getTime() };
+}
+function calendar(c: Condition, repeat: string): Condition {
+  const spec = { ...c.spec };
+  if (repeat) {
+    delete spec.interval_ms;
+    spec.repeat = repeat;
+    spec.zone = browserZone();
+    // 兼容旧的仅有 next_due_ms 的时间条件；不以推进后的时间覆盖原锚点。
+    if (!spec.at && c.next_due_ms != null && localTime(c)) spec.at = new Date(c.next_due_ms).toISOString();
+  } else {
+    delete spec.repeat;
+    delete spec.zone;
+  }
+  return { ...c, spec };
 }
 function describe(c: Condition) {
   const field = keyFields[c.kind];
   const when = c.spec.at || (c.next_due_ms === null ? '' : dateText(c.next_due_ms));
-  return [kinds[c.kind], field && c.spec[field.key], when, c.spec.interval_ms && `每 ${c.spec.interval_ms} 毫秒`].filter(Boolean).join(' · ');
+  const repeat = repeats[c.spec.repeat as keyof typeof repeats];
+  return [kinds[c.kind], field && c.spec[field.key], when, repeat, c.spec.zone,
+    c.spec.interval_ms && `每 ${c.spec.interval_ms} 毫秒`].filter(Boolean).join(' · ');
 }
 
 function interval(c: Condition, value: string) {
@@ -132,6 +159,7 @@ export function Intentions({ target }: { target?: string } = {}) {
   }, [filter, cursors]);
 
   const changes = draft ? changed(editable(selected ?? undefined), draft) : {};
+  const commitment = draft?.commitment;
   const dirty = Object.keys(changes).length > 0;
   const observing = observation !== 'idle';
   const locked = dirty || saving || observing;
@@ -213,12 +241,27 @@ export function Intentions({ target }: { target?: string } = {}) {
 
   async function save() {
     if (!draft || !dirty || writing.current || observing || !draft.body.trim()) return;
+    if (commitment?.to && commitment.to !== 'local:desktop') {
+      const target = /^(?:private|group):([1-9][0-9]*)$/.exec(commitment.to);
+      if (!target || !Number.isSafeInteger(Number(target[1])))
+        return setError('请核对反馈目的地：留空、local:desktop、private:QQ号或 group:群号。号码须为有效正整数，不含空格和前导零。');
+    }
     if (draft.links.some(link => !link.ref.trim())) return setError('请补上关联编号或出处，或移除空行。');
     for (const c of draft.conditions) {
       const field = keyFields[c.kind];
       if (field && !String(c.spec[field.key] ?? '').trim()) return setError('请填写' + field.label + '。');
       if (timed(c) && !localTime(c) && !selected?.conditions.includes(c)) return setError('请填写约定的本地时间。');
       const period = c.spec.interval_ms;
+      if (c.spec.repeat !== undefined && !selected?.conditions.includes(c)) {
+        const { repeat, at, zone } = c.spec;
+        if (c.kind !== 'time' || !Object.hasOwn(repeats, String(repeat)) || period !== undefined)
+          return setError('日历重复只适用于时间条件，不能同时设置固定间隔。');
+        if (!zone || zone !== browserZone() || typeof at !== 'string' || !/(Z|[+-]\d\d:\d\d)$/.test(at))
+          return setError('请按浏览器所在时区重新填写首次时间。');
+        const first = new Date(at);
+        if (repeat === 'month_end' && first.getDate() !== new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate())
+          return setError('每月末重复时，首次时间必须是当地月末的最后一天。');
+      }
       if (timed(c) && period !== undefined && (!Number.isSafeInteger(period) || Number(period) < 1)) return setError('周期须为正整数毫秒，或留空。');
     }
     request.current++;
@@ -247,7 +290,10 @@ export function Intentions({ target }: { target?: string } = {}) {
   const edit = (patch: Partial<Draft>) => {
     if (draft && !writing.current) {
       request.current++;
-      setDraft({ ...draft, ...patch });
+      const next = { ...draft, ...patch };
+      // 只在解除已保存的约定时发送 null，撤回新勾选仍按普通想法保存。
+      if (!selected?.commitment && next.commitment === null) delete next.commitment;
+      setDraft(next);
       setError('');
     }
   };
@@ -258,7 +304,7 @@ export function Intentions({ target }: { target?: string } = {}) {
         <summary className="text-leaf">意向和观察怎么用？</summary>
         <p>想做一本花历，先新增意向。不设条件也能回看，但不会自动到期；答应替人交付时，另到<a href="#tasks">任务现场</a>跟进。</p>
         <p>想在指定时间再想起，就添加时间条件。人物或语境条件只看主动完整查阅的新消息。开启意向唤醒后，命中只提供线索，不保证发消息。</p>
-        <p>想等花期表更新，先给意向添加事件并保存，再新增观察，绑定事件、固定来源和间隔。试跑不等于登记。保存后通常在首次成功时建立基线，之后结果改变才提示。</p>
+        <p>想等花期表更新，先给意向添加事件并保存，再新增观察，绑定事件、固定来源和间隔。试跑不等于登记。首次成功建立基线，不算新增。约定按次反馈时，首检和未变化也会给竹鸟线索。</p>
         <p className="flex flex-wrap gap-x-4">工具说明：
           <a href="#tools?name=intentions">保存与修订意向</a>
           <a href="#tools?name=observations">试跑、登记与查看观察</a>
@@ -284,7 +330,7 @@ export function Intentions({ target }: { target?: string } = {}) {
                 <button key={item.id} type="button"
                   disabled={locked} aria-current={item.id === selected?.id} onClick={() => void open(item.id)}>
                   <strong>{cut(item.title || item.body, 40)}</strong>
-                  <span>{states[item.state]} · {ts(item.updated_ms)}</span>
+                  <span>{item.commitment && '已接约定 · '}{states[item.state]} · {ts(item.updated_ms)}</span>
                 </button>
               ))}
             </div>
@@ -327,6 +373,28 @@ export function Intentions({ target }: { target?: string } = {}) {
               <label className="block">正文（必填）
                 <Area label="正文" rows={3} value={draft.body} onChange={body => edit({ body })} />
               </label>
+              <div className="idea-commitment">
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" aria-label="记录已接约定" checked={!!commitment}
+                    onChange={e => edit({ commitment: e.target.checked
+                      ? selected?.commitment ?? { to: '', report: 'changes' } : null })} />
+                  记录已接约定
+                </label>
+                <p className="text-mute">这里只记录已有约定。是否接下、何时行动、是否表达，都由竹鸟自己决定。</p>
+                {commitment ? <>
+                  <div className="idea-pair">
+                    <label>反馈节奏
+                      <Select label="反馈节奏" options={options(reports)} value={commitment.report}
+                        onChange={report => edit({ commitment: { ...commitment, report: report as Commitment['report'] } })} />
+                    </label>
+                    <label>反馈目的地（可选）
+                      <Input label="反馈目的地" value={commitment.to} placeholder="留空不指定收件人"
+                        onChange={to => edit({ commitment: { ...commitment, to } })} />
+                    </label>
+                  </div>
+                  <p className="text-mute">可填 local:desktop、private:数字 或 group:数字。记录偏好不会授权或自动发送消息。</p>
+                </> : selected?.commitment && <p className="text-warn">保存后解除约定，保留意向、条件和关联。</p>}
+              </div>
               <div className="idea-pair">
                 <label>来由或修订说明
                   <Area label="来由或修订说明" rows={2} value={draft.reason} onChange={reason => edit({ reason })} />
@@ -346,6 +414,7 @@ export function Intentions({ target }: { target?: string } = {}) {
                   <Input label="关联编号或出处" placeholder="关联编号或出处" value={link.ref} className="basis-32"
                     onChange={ref => edit({ links: replace(draft.links, i, { ...link, ref }) })} />
                   {link.kind === 'space' && link.ref.trim() && <a href={'#spaces?id=' + encodeURIComponent(link.ref.trim())}>查看作品 →</a>}
+                  {link.kind === 'task' && link.ref.trim() && <a href="#tasks">查看任务 →</a>}
                   {link.kind === 'source' && link.ref.trim() && !/^[a-z][a-z0-9+.-]*:\/\//i.test(link.ref.trim())
                     && <a href={'#tools?name=read_file&path=' + encodeURIComponent(link.ref.trim())}>读取文件来源 →</a>}
                   <Btn onClick={() => edit({ links: draft.links.filter((_, n) => n !== i) })}>移除关联</Btn>
@@ -368,11 +437,21 @@ export function Intentions({ target }: { target?: string } = {}) {
                         onChange={v => update({ ...c, spec: { ...c.spec, [field.key]: v } })} />}
                       {timed(c) && <>
                         <label>本地时间 <Input label="本地时间" type="datetime-local" value={localTime(c)} onChange={v => update(reschedule(c, v))} /></label>
-                        <label>周期（毫秒） <Input label="周期（毫秒）" className="w-32" placeholder="留空不重复"
-                          value={String(c.spec.interval_ms ?? '')} onChange={v => update(interval(c, v))} /></label>
+                        {c.kind === 'time' && <label>日历重复 <Select label="日历重复" value={String(c.spec.repeat ?? '')}
+                          options={[{ value: '', label: c.spec.interval_ms != null ? '固定间隔' : '仅一次' }, ...options(repeats)]}
+                          onChange={v => update(calendar(c, v))} /></label>}
+                        {!c.spec.repeat && <details className="idea-interval">
+                          <summary>{c.spec.interval_ms == null ? '固定间隔（可选）' : '每 ' + c.spec.interval_ms + ' 毫秒'}</summary>
+                          <label>周期（毫秒） <Input label="周期（毫秒）" className="w-32" placeholder="留空不重复"
+                            value={String(c.spec.interval_ms ?? '')} onChange={v => update(interval(c, v))} /></label>
+                        </details>}
                       </>}
                       <Btn onClick={() => edit({ conditions: draft.conditions.filter((_, n) => n !== i) })}>移除条件</Btn>
                     </div>
+                    {!!c.spec.repeat && <p className="text-mute">
+                      按 {String(c.spec.zone)} 当地时间重复。{c.spec.repeat === 'month_end' ? '首次请选择月末最后一天。' : '从首次时间算起。'}
+                      {c.spec.zone !== browserZone() && '修改时间或周期将改用浏览器时区 ' + browserZone() + '。'}
+                    </p>}
                     {timed(c) && <p className="text-mute">
                       {c.spec.at ? '约定：' + String(c.spec.at) + ' · ' : ''}
                       {c.next_due_ms === null ? '未安排下一次' : '下一次：' + dateText(c.next_due_ms)}
@@ -401,10 +480,12 @@ export function Intentions({ target }: { target?: string } = {}) {
                   <p className="text-mute">第 {h.revision} 版 · {sourceText(h.source)} · {dateText(h.updated_ms)} · {states[h.state]}</p>
                   {h.title && <strong>{h.title}</strong>}
                   <p>{h.body}</p>
+                  {h.commitment && <p>已接约定：{reports[h.commitment.report]} · {h.commitment.to || '未指定收件人'}</p>}
                   {h.reason && <p>来由：{h.reason}</p>}
                   {h.next_thought && <p>下一步：{h.next_thought}</p>}
                   {h.links.map((l, i) => <p key={i}>{linkKinds[l.kind]}：{l.kind === 'space'
-                    ? <a href={'#spaces?id=' + encodeURIComponent(l.ref)}>{l.ref}</a> : l.ref}</p>)}
+                    ? <a href={'#spaces?id=' + encodeURIComponent(l.ref)}>{l.ref}</a>
+                    : l.kind === 'task' ? <a href="#tasks">{l.ref}</a> : l.ref}</p>)}
                   {h.conditions.map((c, i) => <p key={i}>条件：{describe(c)}</p>)}
                 </section>
               ))}

@@ -37,6 +37,14 @@
 .idea-title, .idea-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; }
 .idea-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .idea-pair > * { min-width: 0; }
+.idea-commitment {
+  display: grid; gap: 6px; padding: 10px 12px;
+  border-left: 2px solid var(--gold-soft); background: var(--color-ink-2);
+}
+.idea-commitment input[type="checkbox"] { accent-color: var(--color-leaf); }
+.idea-commitment .idea-pair label { display: grid; gap: 4px; }
+.idea-commitment p { font-size: 13px; line-height: 1.7; }
+.idea-interval summary { cursor: pointer; color: var(--color-leaf); font-size: 13px; }
 .idea-prompt {
   margin-bottom: 12px; border-left: 3px solid var(--color-warn); padding: 10px 14px;
   background: var(--color-ink-2); justify-content: flex-start;
@@ -50,6 +58,14 @@
 .obs-form fieldset { display: grid; gap: 10px; margin-block: 12px; grid-template-columns: minmax(0, 1fr); }
 .obs-form label { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); }
 .obs-form :is(input, select) { width: 100%; }
+.obs-evidence { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.obs-evidence summary { cursor: pointer; color: var(--color-leaf); }
+.obs-evidence pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.obs-additions {
+  margin-block: 4px; padding-inline-start: 2em; list-style: decimal;
+  max-height: min(32vh, 18rem); overflow: auto;
+}
+.obs-evidence .obs-additions li { padding-block: 2px; }
 .idea-page .idea-back { display: none; }
 @container ideas (max-width: 760px) {
   .idea-layout { grid-template-columns: minmax(0, 1fr); }

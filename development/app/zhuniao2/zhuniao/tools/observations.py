@@ -65,16 +65,28 @@ def _page(action, data, meta, offset, page_version):
     return {"ok": True, "text": text, "payload": meta}
 
 
+def _failure(code):
+    # 列表无需读取来源的权限，只展示内置错误码，不回显任意诊断或材料。
+    if code in _PREVIEW_ERRORS or code in ("empty", "failed", "invalid_result", "structure", "invalid_data"):
+        return code
+    return "未知故障"
+
+
 def _rule_summary(row):
-    state = "active"
+    stops = []
     if row["revision"] != row["current_revision"]:
-        state = f"旧版，未绑定当前意向 v{row['current_revision']}"
-    elif row["intention_state"] != "active":
-        state = "意向已暂停" if row["intention_state"] == "paused" else "意向已结束"
-    elif row["state"] == "paused":
-        state = "规则已暂停"
+        stops.append(f"旧版，未绑定当前意向 v{row['current_revision']}")
+    if row["intention_state"] != "active":
+        stops.append("意向已暂停" if row["intention_state"] == "paused" else "意向已结束")
+    if row["state"] == "paused":
+        stops.append("规则已暂停")
+    state = "，".join(stops) or "active"
     status = row["last_run_status"] or "本版还未运行"
-    if state == "active":
+    if row["previous_run_status"]:
+        status += f" 历史运行={row['previous_run_status']}（{row['previous_run_ms']}）"
+    if row["last_error"]:
+        status += f" 故障={_failure(row['last_error'])} 连续失败={row['failure_count']}次"
+    if not stops:
         if row["last_success_ms"] is None:
             status += " 待基线"
         if row["next_due_ms"] is not None:
@@ -106,8 +118,11 @@ def _list(action, rows, offset, limit, meta):
     else:
         lines = ["最近至多 100 次运行摘要，result 可用 run_id 展开。"]
         for row in page:
+            failure = f" 故障={_failure(row['error'])}" if row["status"] == "failed" else ""
+            recovery = " 首次恢复" if row["recovered"] else ""
+            report = f" 反馈={row['report_status']}" if row["report_status"] else ""
             lines.append(f"{row['run_id']} v{row['rule_revision']} {row['status']} "
-                         f"排期={row['scheduled_ms']} 耗时(ms)={row['elapsed_ms']}")
+                         f"排期={row['scheduled_ms']} 耗时(ms)={row['elapsed_ms']}{failure}{recovery}{report}")
     end = offset + len(page)
     if not page:
         lines.append("没有登记观察规则。" if action == "list" else "没有记录。")
@@ -167,6 +182,8 @@ _PREVIEW_ERRORS = {
     "timeout": "取数或加工超时。",
     "network": "网络请求未完成。",
     "http_status": "来源未返回 HTTP 200，不跟随重定向。",
+    "http_403": "来源拒绝访问（HTTP 403）。",
+    "http_429": "来源限制请求频率（HTTP 429）。",
     "unsupported_encoding": "来源使用了不支持的压缩编码。",
     "input_too_large": "来源超过 1 MiB。",
     "unavailable": "未取得有效结果。",

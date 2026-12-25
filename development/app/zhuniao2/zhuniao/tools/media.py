@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import urllib.parse
 import urllib.request
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -624,6 +625,7 @@ def _message_receipt(where, result, reference, mentions):
     "普通正文不外发，发送后可继续做事或用 no_reply 收尾。本机私密对话请显式填 local:desktop。",
     [Param("where", "string", "必须明确指定 group:群号、private:QQ号、local:desktop，不使用 current", required=True),
      Param("text", "string", "正文；真正点名用 mentions", required=True),
+     Param("event_id", "string", "只在主动反馈本次约定时填线索的 event_id；where 仍须明确且一致"),
      Param("reply_row", "integer", "引用目标 QQ 会话已读记录的 id，与 reply_to 二选一"),
      Param("reply_to", "string", "同会话的 QQ message_id（可为负）或桌面消息 id，不是 history_id"),
      Param("mentions", "array", "群内要 @ 的成员 QQ 号列表"),
@@ -632,13 +634,13 @@ def _message_receipt(where, result, reference, mentions):
     scope="通用",
 )
 def send_message(where: str, text: str, split: bool = False, reply_to: str = "", *,
-                 reply_row=_OMITTED, mentions=_OMITTED,
+                 reply_row=_OMITTED, mentions=_OMITTED, event_id=_OMITTED,
                  polish: bool = False, where_key: str = "", who: str = "", **extra) -> dict[str, Any]:
     from .. import execution, loop as loop_mod, qq
     from ..textutil import public_reply
 
     if extra:
-        return _message_blocked("invalid_arguments", "请核对参数：where、text、reply_row、reply_to、mentions、split、polish。")
+        return _message_blocked("invalid_arguments", "请核对参数：where、text、event_id、reply_row、reply_to、mentions、split、polish。")
     ctx = execution.current()
     source = ctx.where_key if ctx is not None else loop_mod.current_where()
     if not isinstance(where, str):
@@ -681,9 +683,30 @@ def send_message(where: str, text: str, split: bool = False, reply_to: str = "",
             reply_to = qq._message_id(reply_to)
             if not reply_to:
                 return _message_blocked("qq_reply_invalid", "QQ 引用需要非零平台 message_id。")
-    sent, error = _send_once(loop_mod.speak_sync, where, text, split=split, reply_to=reply_to,
-                             polish=polish, **({"mentions": at} if at else {}))
-    return _message_receipt(where, error or sent, reply_to, at)
+    scope = nullcontext()
+    if event_id is not _OMITTED:
+        from .. import commitments
+        if execution.job_owner(ctx) is None:
+            return _message_blocked("commitment_mismatch", "本轮没有关联反馈的发送权限。")
+        page = commitments.current_page()
+        try:
+            reason = commitments.reserve(page, event_id, where)
+        except Exception:
+            reason = "暂不能核对反馈记录。"
+        if reason:
+            return _message_blocked("commitment_mismatch", reason)
+        scope = commitments.sending(page, event_id, where)
+    with scope:
+        sent, error = _send_once(loop_mod.speak_sync, where, text, split=split, reply_to=reply_to,
+                                 polish=polish, **({"mentions": at} if at else {}))
+    receipt = _message_receipt(where, error or sent, reply_to, at)
+    if event_id is not _OMITTED:
+        try:
+            commitments.finish(event_id, receipt)
+        except Exception:
+            # 已可能提交：保留原发送回执和在途占位，不能把记账故障当作发送失败。
+            receipt = dict(receipt, text=receipt["text"] + " 反馈关联记账未确认，请核对，勿重发。")
+    return receipt
 
 
 def _image_to_local(target: str) -> tuple[str, str]:

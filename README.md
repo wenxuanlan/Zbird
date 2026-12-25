@@ -6,6 +6,8 @@
 >
 > [源码和离线验证](development/README.md) · [桌面适配与安装包构建](packaging/windows/README.md) · [工具审查](development/docs/竹鸟2.6工具审查.md)。下文和根目录脚本只适用于历史 2.1 工程，请勿混装。
 
+**开发进度：[2.7 长期事务与自主生活](development/docs/竹鸟2.7开发日志.md)**。仅开发源码，尚未冻结；当前可下载安装的版本仍是 2.6.0。
+
 ## 历史版本 2.1
 
 竹鸟 2.1.0 · Windows x64 独立目录发行源代码。

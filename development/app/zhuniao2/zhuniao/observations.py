@@ -106,7 +106,7 @@ def _latest_trial(conn, key):
 
 
 def summary(*, id: str = "") -> dict:
-    """最近一次本版运行与最近一条线索分开查。连续未变化不能抹去尚未看的变化。"""
+    """本版运行、同系列历史和最近线索分开查。连续未变化不能抹去尚未看的变化。"""
     if not isinstance(id, str):
         raise ValueError("意向编号须为文本。")
     with db.ro() as conn:
@@ -119,14 +119,22 @@ def summary(*, id: str = "") -> dict:
                    o.failure_count,o.last_error,o.created_ms,o.updated_ms,o.workspace_key,o.context_id,o.source,
                    s.skill_id,s.skill_revision,r.status AS last_run_status,
                    coalesce(r.finished_ms,r.started_ms) AS last_run_ms,
+                   h.status AS previous_run_status,coalesce(h.finished_ms,h.started_ms) AS previous_run_ms,
                    CASE WHEN f.run_id IS NOT NULL THEN e.status END AS last_event_status,
-                   f.status AS last_event_kind,f.finished_ms AS last_event_ms
+                   CASE WHEN f.run_id IS NOT NULL AND json_valid(e.evidence_ref)
+                             AND json_extract(e.evidence_ref,'$.recovered')=1 THEN 'restored'
+                        ELSE f.status END AS last_event_kind,f.finished_ms AS last_event_ms
             FROM observations o JOIN intentions i ON i.id=o.id
             LEFT JOIN observation_skills s USING(observation_id,rule_revision)
             LEFT JOIN observation_runs r ON r.rowid=(
                 SELECT rowid FROM observation_runs
                 WHERE observation_id=o.observation_id AND rule_revision=o.rule_revision AND revision=o.revision
                 ORDER BY scheduled_ms DESC LIMIT 1)
+            -- 只在本版尚未运行时补历史。暂停撤回交付资格，但不抹去同系列的取数事实。
+            LEFT JOIN observation_runs h ON h.rowid=CASE WHEN r.rowid IS NULL THEN (
+                SELECT rowid FROM observation_runs
+                WHERE observation_id=o.observation_id AND id=o.id AND series=o.series AND rule_revision>=o.series
+                ORDER BY rule_revision DESC,scheduled_ms DESC LIMIT 1) END
             -- 用 _event 的唯一发生键定位最近线索，不倒扫两次变化之间的所有运行。
             LEFT JOIN intention_events e ON e.id=o.id AND e.condition_id=o.condition_id AND e.revision=o.revision
                 AND e.occurrence_key='observation:'||o.observation_id||':'||o.transition
@@ -148,9 +156,18 @@ def listing(*, id: str = "") -> list[dict]:
 def runs(observation_id: str, limit: int = 20) -> list[dict]:
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("运行条数请填 1–100。")
-    return db.rows("""SELECT run_id,observation_id,rule_revision,id,revision,condition_id,scheduled_ms,
-                      started_ms,finished_ms,elapsed_ms,status,error,event_id FROM observation_runs
-                      WHERE observation_id=? ORDER BY rowid DESC LIMIT ?""", (_required(observation_id), limit))
+    rows = db.rows("""
+        SELECT r.run_id,r.observation_id,r.rule_revision,r.id,r.revision,r.condition_id,r.scheduled_ms,
+               r.started_ms,r.finished_ms,r.elapsed_ms,r.status,r.error,r.event_id,
+               CASE WHEN json_valid(e.evidence_ref) THEN json_extract(e.evidence_ref,'$.recovered') END AS recovered,
+               CASE WHEN p.status='sending' THEN 'unknown' ELSE p.status END AS report_status
+        FROM observation_runs r
+        LEFT JOIN intention_events e ON e.event_id=r.event_id AND r.event_id!=''
+        LEFT JOIN commitment_reports p ON p.event_id=e.event_id
+        WHERE r.observation_id=? ORDER BY r.rowid DESC LIMIT ?""", (_required(observation_id), limit))
+    for row in rows:
+        row["recovered"] = row["recovered"] == 1
+    return rows
 
 
 def _run(conn, run_id):
@@ -497,9 +514,18 @@ def _result(rule, sample):
         return "failed", None, None, "invalid_result"
 
 
-def _event(conn, rule, run, status, summary, finished):
+def _event(conn, rule, run, status, summary, finished, *, recovered):
     evidence = dict(observation_id=rule["observation_id"], run_id=run["run_id"], status=status,
                     source_ref=truncate(rule["source_ref"], 64))
+    if recovered:
+        evidence["recovered"] = True
+    if status == "failed" and summary in ("http_403", "http_429"):
+        reason = "来源拒绝访问" if summary == "http_403" else "来源限流"
+        summary = f"{summary} {reason}，更新情况未知。保持启用会按退避规则再查。"
+    elif status == "baseline":
+        summary = "首检建立基线，不算上新。"
+    elif status == "unchanged":
+        summary = "本次检查无变化。"
     # 03 的紧凑入口只带短线索；完整原文和差异按运行编号展开。
     evidence["summary"] = truncate(summary, 100)
     while len(_json(evidence)) > 320 and len(evidence["summary"]) > 1:
@@ -525,9 +551,19 @@ def apply_sample(observation_id: str, rule_revision: int, run_id: str, sample: d
         if _current(conn, run, root):
             rule = _get(conn, observation_id)
             status, value, diff, error = _result(rule, sample)
-            if status in ("changed", "initial") or (status == "failed" and rule["last_error"] != error):
+            recovered = False
+            if status in _SUCCESS:
+                # 已在本事务核对现行版本。约定只影响线索节奏，不读取目的地或代为发送。
+                report = conn.execute("""SELECT json_extract(snapshot,'$.commitment.report')
+                                         FROM intention_versions WHERE id=? AND revision=?""",
+                                      (rule["id"], rule["revision"])).fetchone()[0]
+                recovered = report in ("changes", "each") and rule["failure_count"] > 0
+                emit = status in ("changed", "initial") or report == "each" or recovered
+            else:
+                emit = status == "failed" and rule["last_error"] != error
+            if emit:
                 rule["transition"] += 1
-                event_id = _event(conn, rule, run, status, error or diff or value, finished)
+                event_id = _event(conn, rule, run, status, error or diff or value, finished, recovered=recovered)
             if status in _SUCCESS:
                 conn.execute("""UPDATE observations SET baseline=?,last_success_ms=?,
                                 failure_count=0,last_error='',transition=? WHERE observation_id=?""",

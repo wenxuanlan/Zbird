@@ -24,9 +24,17 @@ def _status(row: dict, wake_enabled: bool) -> str:
     return f"{len(row['conditions'])} 个条件" + ("" if wake_enabled else "，意向唤醒已关闭")
 
 
+def _terms(row: dict) -> str:
+    terms = row.get("commitment")
+    if not terms:
+        return ""
+    rhythm = "每次反馈" if terms["report"] == "each" else "变化反馈"
+    return f"（已约：{rhythm}，{terms['to'] or '未约地址'}）"
+
+
 def _summary(row: dict) -> str:
     brief = " ".join((row["title"] + " " + row["body"]).split())
-    return f"{row['id']} v{row['revision']} {row['state']}：{truncate(brief, 150)}"
+    return f"{row['id']} v{row['revision']} {row['state']}{_terms(row)}：{truncate(brief, 150)}"
 
 
 def _list(state: str, cursor: str, limit: int) -> dict:
@@ -93,7 +101,9 @@ def _read(key: str, history: bool, offset: int, expected_revision: int | None) -
               "关联只记录你认为相关的来源，不自动决定完成或停更。"
               "conditions:[{kind,spec}]。time 的 spec.at 用带时区 ISO 时间；person 用 uid 字符串，"
               "context 用 query，event 用 key，absence 用 key 和 at。时间可加 interval_ms 周期。"
-              "数组整组替换，原条件保留 condition_id。"),
+              "time 也可改用 repeat:daily/weekly/monthly/month_end 加 zone:IANA时区，锚点仍填 at。"
+              "数组整组替换，原条件保留 condition_id。选择接下才加 commitment:{report:changes/each,to:明确地址或空串}；"
+              "changes 变化反馈、each 每次反馈，省略保留，null 解除。不代你发送。"),
     ],
     scope="记忆",
 )
@@ -106,16 +116,14 @@ def intentions(action: str, state: str = "", cursor: str = "", limit: int = 6, i
         if action == "get":
             return _read(id, history, offset, expected_revision)
         if action == "decide":
-            from .. import db, intention_events
-            ctx = execution.current()
-            if (not ctx or type(expected_revision) is not int or not isinstance(batch_id, str)
+            from .. import commitments, intention_events
+            if (type(expected_revision) is not int or not isinstance(batch_id, str)
                     or not batch_id or not isinstance(id, str) or not id):
                 raise ValueError("请给出本批的 batch_id、id 和 expected_revision。")
-            where = ctx.where_key
-            scope = "" if where == "intention:" + batch_id and ctx.actor == where else where
-            if (not where or not db.scalar("SELECT 1 FROM intention_events WHERE batch_id=? AND scope=?",
-                                           (batch_id, scope))
-                    or not intention_events.disposition(batch_id, id, expected_revision, choice)):
+            page = commitments.current_page()
+            if (not page or page.batch != batch_id or not page.submitted or not page.settled
+                    or not page.request_id or not intention_events.disposition(
+                        batch_id, id, expected_revision, choice, request_id=page.request_id, event_ids=page.ids)):
                 raise ValueError("这批中没有对应的已见未处置项。")
             return {"ok": True, "text": f"已记录本次决定：{choice}。意向本身未改。"}
         if action != "save":
@@ -133,7 +141,7 @@ def intentions(action: str, state: str = "", cursor: str = "", limit: int = 6, i
             return {"ok": False, "error_code": "revision_conflict",
                     "text": f"意向已被修改，请用 get 重读后再编辑。当前摘要：{_summary(current)}",
                     "payload": {"current": _receipt(current)}}
-        status = _status(saved, wake_enabled)
+        status = _status(saved, wake_enabled) + _terms(saved)
         if any(c["kind"] == "event" for c in saved["conditions"]):
             status += "。事件名本身不会取数，观察登记情况可用 observations 的 list 加 id 核对"
         return {"ok": True, "text": f"意向已保存：{saved['id']} v{saved['revision']} {saved['state']}。{status}。",

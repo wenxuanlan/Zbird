@@ -2,10 +2,10 @@
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from .. import intentions
+from .. import continuity, intentions
 from .manual import ManualRoute
 
 
@@ -18,6 +18,11 @@ def list_intentions(state: str = "", cursor: str = "", limit: int = 20):
         return intentions.listing(state=state, cursor=cursor, limit=limit)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.get("/continuity")
+def read_continuity(limit: int = Query(6, ge=1, le=20)):
+    return continuity.read(limit)
 
 
 @router.get("/{id}")

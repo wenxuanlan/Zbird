@@ -467,12 +467,40 @@ async function checkComponent() {
   pendingEvents.resolve(detail); await flush();
   const evidence=read();
   for (const part of [id,'旧版 v2','当前 v3','最新 100','cond','obs','规则 v7','job','37 毫秒','已取消',
-    '已见未表态','明确本次不行动','决定改期','待看','未交','聊天窗口','batch','3 条事件','req1','req2',
+    '已见未表态','明确本次不行动','决定改期','待看','未交','聊天记录','batch','3 条事件','req1','req2',
     '直接交模','同执行','不分摊','不能相加','失败 1','重试 1','输入 未知','输出 0','send_demo','工具报告外发','结果未知','送达未知','索引','定时观察']) {
     assert.ok(evidence.includes(part),part);
   }
   assert.equal(evidence.match(/明确本次不行动/g)?.length,1);
-  assert.doesNotMatch(evidence,/PRIVATE_SENTINEL|主动沉默|已读/);
+  assert.doesNotMatch(evidence,/PRIVATE_SENTINEL|主动沉默|已读|反馈回执/);
+
+  // 同批同请求：回执只显示在对应事件行，未关联的事件不替它推断发送状态。
+  const stamp=1736000900000;
+  const reports=[
+    ['confirmed', /已发送.*不等于对方已读/],
+    ['partial', /部分发送.*勿重发/],
+    ['unknown', /发送结果不确定.*勿重发/],
+    ['not_sent', /未发送/],
+    ['sending', /发送结果不确定.*勿重发/],
+    ['PRIVATE_SENTINEL', /发送结果不确定.*勿重发/],
+  ];
+  submit();
+  pendingEvents.resolve({...detail,events:[event,...reports.map(([status],i)=>({
+    ...event,event_id:'report-'+i,report_status:status,report_ms:stamp+i*60000,
+    text:'PRIVATE_SENTINEL',to:'private:12345',
+  }))]});
+  await flush();
+  const html=renderToStaticMarkup(panel());
+  assert.doesNotMatch(html,/PRIVATE_SENTINEL|private:12345|sending/);
+  const lines=Array.from(html.matchAll(/<li>(.*?)<\/li>/g), m=>m[1].replace(/<[^>]*>/g,''));
+  assert.doesNotMatch(lines.find(line=>line.includes('已见未表态') && line.includes('事件 e1')), /反馈回执/);
+  const format=loadFile(path.join(__dirname,'../lib/format.ts'));
+  reports.forEach(([,expected],i)=>{
+    const line=lines.find(line=>line.includes('事件 report-'+i));
+    assert.match(line,/已见未表态.*反馈回执/);
+    assert.match(line,expected);
+    assert.ok(line.includes(format.ts(stamp+i*60000)),line);
+  });
   submit(); assert.equal(requests.at(-1),selected,'重查同一版');
   assert.doesNotMatch(read(),/req1/,'重查期间不可继续显示旧结果');
   const late=pendingEvents;

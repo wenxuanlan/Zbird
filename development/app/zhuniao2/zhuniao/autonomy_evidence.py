@@ -60,12 +60,14 @@ def _history(conn, key):
                                   (*key, _LIMIT + 1))]
     events = []
     for r in conn.execute("""
-            SELECT event_id,condition_id,status,disposition,batch_id,request_id,submitted_ms,scope!='' AS chat,
+            SELECT e.event_id,e.condition_id,e.status,e.disposition,e.batch_id,e.request_id,e.submitted_ms,
+                   e.scope!='' AS chat,p.status AS report_status,p.updated_ms AS report_ms,
                    CASE WHEN submitted_ms IS NOT NULL AND batch_id!='' AND request_id!='' THEN (
                        SELECT count(*) FROM intention_events s WHERE s.batch_id=e.batch_id AND s.request_id=e.request_id
                        AND s.status IN ('claimed','unknown','seen') AND typeof(s.submitted_ms)='integer'
                        AND s.submitted_ms>=0) ELSE 0 END AS shared
-            FROM intention_events e WHERE id=? AND revision=? ORDER BY due_ms DESC,rowid DESC LIMIT ?""",
+            FROM intention_events e LEFT JOIN commitment_reports p ON p.event_id=e.event_id
+            WHERE e.id=? AND e.revision=? ORDER BY e.due_ms DESC,e.rowid DESC LIMIT ?""",
                           (*key, _LIMIT + 1)):
         status = _known(r["status"], ("pending", "claimed", "invalid", "seen"))
         batch, request = _id(r["batch_id"]), _id(r["request_id"])
@@ -73,10 +75,15 @@ def _history(conn, key):
         if status == "seen" and submitted is None:
             status = "unknown"
         choice = _known(r["disposition"], ("", "none", "continue", "reschedule", "close")) if status == "seen" else ""
-        events.append(dict(event_id=_id(r["event_id"]), condition_id=_condition_id(r["condition_id"]), status=status,
-                           disposition=choice, batch_id=batch, request_id=request if submitted is not None else "",
-                           submitted_ms=submitted, chat=bool(r["chat"]),
-                           shared_count=r["shared"] if submitted is not None and batch and request else 0))
+        event = dict(event_id=_id(r["event_id"]), condition_id=_condition_id(r["condition_id"]), status=status,
+                     disposition=choice, batch_id=batch, request_id=request if submitted is not None else "",
+                     submitted_ms=submitted, chat=bool(r["chat"]),
+                     shared_count=r["shared"] if submitted is not None and batch and request else 0)
+        if r["report_status"] is not None:
+            # sending 只说明已占位，不能据此判定已发送或未发送。
+            event.update(report_status=_known(r["report_status"], ("confirmed", "unknown", "partial", "not_sent")),
+                         report_ms=_number(r["report_ms"]))
+        events.append(event)
     return dict(conditions=conditions, jobs=jobs, events=events)
 
 

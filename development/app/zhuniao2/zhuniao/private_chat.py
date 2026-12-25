@@ -885,7 +885,10 @@ def send_text(where: object, text: object, *, reply_to: str = "",
     try:
         # 真实的关停保护：permit 只短暂记 inflight（可嵌套），退出递减；
         # 服务停止会等待这里写完，而不是“查过就放行”的假原子。
-        with outbound_gate.permit():
+        with outbound_gate.permit(), _LOCK:
+            from . import commitments
+            if not commitments.preflight(where):
+                return _blocked("本次反馈的约定或依据已失效，未写入本地私聊。") if detailed else False
             message = append_assistant(body, reply_to=ref)
     except GateClosed:
         return _blocked("本地私聊的操作刚被关停，这条没有发送") if detailed else False

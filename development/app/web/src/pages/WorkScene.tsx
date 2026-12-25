@@ -337,6 +337,12 @@ function decision(event: Row): string {
     invalid: '已失效', unknown: '提交结果未知' }, event.status);
 }
 
+const reportStates = {
+  confirmed: '已发送（不等于对方已读）',
+  partial: '部分发送，请核对，勿重发',
+  not_sent: '未发送',
+};
+
 function actionText(row: Row): string {
   switch (row.kind) {
     case 'tool_result': return `工具 ${row.tool || '未知'} · ${resultOutcome(row.status).label}` +
@@ -376,6 +382,9 @@ function AutonomyDetail({ data }: { data: Row }) {
       {row.submitted_ms != null && <> · 提交标记 {ts(row.submitted_ms)}{row.submitted_ms < data.cutoff_ms && '（提交时间超出计量范围）'}</>}
       {row.request_id && <> · 请求 <code>{row.request_id}</code></>}
       {row.shared_count > 1 && <> · 同批同请求提交 {metric(row.shared_count)} 条事件（含本条）</>}
+      {row.report_status != null && <> · 反馈回执（{ts(row.report_ms)}）：
+        <strong>{label(reportStates, row.report_status, '发送结果不确定，请核对，勿重发')}</strong>
+      </>}
     </>)}
     {list('模型请求', data.requests, '近 5 天无关联计量，提交号不代表有用量记录', row => <>
       <strong>{row.direct === true ? '直接交模' : '同执行关联'}</strong> · {requestText(row, row.status, row.ms)}

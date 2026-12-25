@@ -87,7 +87,7 @@ async def read_source(job: dict) -> str:
         with outbound_gate.permit():
             async with client.stream("GET", url, headers=headers) as response:
                 if response.status_code != 200:
-                    raise _Failed("http_status")
+                    raise _Failed({403: "http_403", 429: "http_429"}.get(response.status_code, "http_status"))
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise _Failed("unsupported_encoding")
                 data = bytearray()

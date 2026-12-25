@@ -1558,8 +1558,10 @@ def _call_sync_raw(action: str, *, timeout: float = 15.0, **params: Any) -> dict
         try:
             url, headers = f"{http_base()}/{action}", _headers()
             with outbound.permit(), _sync_transport() as transport:
-                if where is not None and not can_speak(where):
-                    return _BLOCKED
+                if where is not None:
+                    from . import commitments
+                    if not can_speak(where) or not commitments.preflight(where):
+                        return _BLOCKED
                 result[0] = None
                 resp = transport.post(url, json=params, headers=headers,
                                       timeout=httpx.Timeout(timeout, connect=0.7))
