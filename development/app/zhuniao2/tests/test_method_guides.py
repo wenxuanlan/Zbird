@@ -1,6 +1,7 @@
 """实际主会话、窗口、内置工具和协议，只有 HTTP 传输由合成响应代替。"""
 from dataclasses import replace
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ from test_daily_impressions_runtime import reply, runtime
 
 OLD = "只在展开后才显示的样本甲"
 NEW = "修订后的样本乙"
+PHONE = "未选中的手机方法样本丙"
 READ = ("read_method", {"name": "attention", "section": "试跑"})
 FULL = ("read_method", {"name": "attention"})
 
@@ -23,6 +25,7 @@ FULL = ("read_method", {"name": "attention"})
 def wire(runtime, monkeypatch):
     root = paths.get_paths().workspace_dir / "规范方法"
     root.mkdir(parents=True)
+    (root / "phone.md").write_text(f"# 手机\n\n## 观察\n\n{PHONE}", encoding="utf8")
     path = root / "attention.md"
     def edit(mark):
         path.write_text(f"# 长期关注\n\n## 试跑\n\n{mark}\n\n## 另一章\n\n其它章节标记", encoding="utf8")
@@ -93,8 +96,8 @@ def test_actual_request_reads_only_the_selected_section(wire, source):
     assert "read_method" in menu(before)
     # This fixture deliberately grants only two tools outside the chat case.
     assert ("load_tools" in menu(before)) == (source == "chat")
-    assert OLD not in str(before) and "先 phone_dump" not in str(before)
-    assert "先 phone_dump" not in str(after) and "其它章节标记" not in str(after)
+    assert OLD not in str(before) and PHONE not in str(before)
+    assert PHONE not in str(after) and "其它章节标记" not in str(after)
     assert str(after).count(OLD) == 1
     assert OLD not in str(work_context.load_shared()["messages"])
     other, = wire.run("task", reply("结束"))
@@ -212,7 +215,7 @@ def test_only_short_entry_for_ordinary_chat(wire):
     added = tuple(b - a for a, b in zip(baseline, actual))
     print("read_method schema delta (chars, estimated tokens):", added, "extra requests: 0")
     assert 0 < added[0] < 900 and 0 < added[1] < 450
-    assert OLD not in str(req) and "先 phone_dump" not in str(req)
+    assert OLD not in str(req) and PHONE not in str(req)
     loop = SimpleNamespace(context=None, main_runtime=None, speak=None)
     assert "看看手机" not in fa.Runtime(turn_loop=loop)._prompt({})
     assert "要联系主人" not in fa._SYSTEM and "给主人发一句消息" not in fa._SYSTEM
@@ -316,7 +319,12 @@ def test_management_tool_rejects_non_object_arguments_before_dispatch(zb_db, mon
 def test_library_index_and_each_chapter_are_on_demand(wire):
     from zhuniao import method_guides
     row = method_guides.read_guide("library")
-    assert len(row["sections"]) == 8 and "目录" in row["sections"]
+    index_text = method_guides.get_guide("library", "目录")["text"]
+    linked = re.findall(r"^- .+ → (.+)$", index_text.replace("\r\n", "\n"), re.M)
+    assert linked == [name for name in row["sections"] if name != "目录"]
+    assert {"工具查找与展开", "消息查阅与发言", "约定与周期", "委托与交付", "后台作业与材料",
+            "作品与版本", "文件与附件", "网页与桌面"} <= set(linked)
+    assert all(section in linked for section, _ in method_guides._HINTS)
     for section in row["sections"]:
         page = method_guides.get_guide("library", section)
         assert page["next_offset"] is None and len(page["text"]) > 160
@@ -348,3 +356,53 @@ def test_context_suggests_one_local_guide_without_loading_its_body(wire):
     assert "要先校验来源地址" not in hint  # 不把正文灌进普通上下文
     after = sum(e["kind"] == "vector_request" for e in work_events.list_events(limit=200)["events"])
     assert before == after  # 只用同一条输入做本地匹配，没有单独的 embedding 请求
+
+
+def test_all_builtin_chapters_can_be_reached_by_the_real_reader(zb_db):
+    from zhuniao import method_guides
+
+    ctx = execution.service_context("fixture", names={"read_method"})
+    for name in method_guides.NAMES:
+        guide = method_guides.read_guide(name)
+        assert not guide["custom"]
+        assert guide["sections"]
+        assert guide["sections"] == re.findall(r"^## (.+)$", guide["text"].replace("\r\n", "\n"), re.M)
+        for section in guide["sections"]:
+            result = tools.call_tool("read_method", {"name": name, "section": section}, context=ctx)
+            assert result["ok"] and result["payload"]["section"] == section
+            assert result["payload"]["version"] == guide["version"]
+            assert result["payload"]["next_offset"] is None, (name, section)
+            assert "## " + section in result["text"]
+
+
+def test_library_examples_match_projected_tool_parameters_without_dispatch(zb_db):
+    """校验示例，不向真实设备、作业或发送工具派发。"""
+    from zhuniao import chat_windows, method_guides, tool_catalog
+
+    library = method_guides.read_guide("library")["text"].replace("\r\n", "\n")
+    specs = tools.model_view(tools.active_tools(tools.tool_snapshot()))
+    schemas = [s.schema() for s in specs.values()] + [chat_windows.schema()]
+    menu = tool_catalog.menu(schemas, set())
+    expanded = tool_catalog.menu(schemas, menu.deferred)
+    definitions = {s["function"]["name"]: s["function"]["parameters"] for s in expanded.schemas}
+    types = {"string": (str,), "integer": (int,), "number": (int, float),
+             "boolean": (bool,), "array": (list,), "object": (dict,)}
+    examples = re.findall(r"示例参数：`(\w+)`\n+~~~json\n(.*?)\n~~~", library, re.S)
+    assert len(examples) == library.count("~~~json") and examples
+    for name, body in examples:
+        args = json.loads(body)
+        schema = definitions[name]
+        fields = schema["properties"]
+        assert set(schema.get("required", ())) <= args.keys() <= fields.keys(), name
+        for key, value in args.items():
+            field = fields[key]
+            assert type(value) in types[field["type"]], (name, key)
+            if "items" in field:
+                assert all(type(item) in types[field["items"]["type"]] for item in value), (name, key)
+            if "enum" in field:
+                assert value in field["enum"], (name, key)
+        if name == "load_tools":
+            assert args["names"] and set(args["names"]) <= menu.deferred
+        if name == "read_method":
+            chapter = method_guides.get_guide(**args)
+            assert chapter["section"] == args["section"]

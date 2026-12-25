@@ -9,7 +9,7 @@ from . import Param, TOOLS, register
     "read_method", "按需查内部技术文库、长期关注和手机操作。",
     [
         Param("name", "string", "library 内部技术文库，attention 意向与长期关注，phone 手机。", required=True, enum=NAMES),
-        Param("section", "string", "章节名。library 留空读目录，可选 知识维护、视频与片源、脚本与批处理、失败与续接、经验与技能、探索与意向。其他册留空从全篇读。"),
+        Param("section", "string", "按当前目录填章节名。留空时 library 只读目录，attention 和 phone 从正文开头读。"),
         Param("offset", "int", "续读位置，沿用原章节。"),
         Param("version", "string", "续读填上次返回的版本。"),
     ],

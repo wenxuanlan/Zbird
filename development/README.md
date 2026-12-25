@@ -10,7 +10,9 @@
 
 [想法与关注、技能与作品使用说明](docs/想法与关注-技能与作品使用说明.md) 从一件想做的小事开始，说明如何区分想法、提醒、持续检查、技能执行和可保存的作品。
 
-[长期关注技术手册](app/zhuniao2/zhuniao/guides/attention.md)按章节说明怎样提取网页清单、用合成样本测试、预览一个已确认的来源、登记检查和复用个人技能。手册里的 JSON 示例也用于[离线回归](app/zhuniao2/tests/test_attention_handbook.py)。
+竹鸟可按需查阅[内部技术文库](app/zhuniao2/zhuniao/guides/library.md)、[长期关注](app/zhuniao2/zhuniao/guides/attention.md)和[手机操作](app/zhuniao2/zhuniao/guides/phone.md)。手册只介绍可选方法，不替她决定是否执行。已编辑的工作区副本优先。
+
+维护者请按[技术文库同步维护规范](docs/技术文库同步维护规范.md)核对受影响的章节、[目录与参数示例](app/zhuniao2/tests/test_method_guides.py)和[关注示例回归](app/zhuniao2/tests/test_attention_handbook.py)。
 
 自由活动选题时轮换展示普通想法，区分试跑、登记、正式运行与线索状态；管理工具页支持搜索定义和参数；按请求实际展示的消息组回收工作记忆，保留独立的手动归档。详见[上下文与输出预算配置指南](docs/上下文与输出预算配置指南.md)。
 
