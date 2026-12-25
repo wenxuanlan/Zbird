@@ -265,6 +265,74 @@ def test_directed_delta_on_wire_distinguishes_outgoing_only_and_no_change(desk):
     assert state() == [(1, 0, "")]
 
 
+@pytest.mark.parametrize("failure", ["budget", "drop", "edit", "invalid", "revoked"])
+def test_live_update_only_advances_after_successful_presentation(zb_db, failure):
+    w, views = ChatWindows(), RecentViews()
+    receive(w, A, 1, "BASE")
+    read(w, views)
+    receive(w, A, 2, "IN_FLIGHT")
+    receive(w, B, 3, "ELSEWHERE")
+    request = []
+    shown = views.attach(SPEC, w, request, lambda x: failure != "budget" or "IN_FLIGHT" not in str(x))
+    if failure == "drop":
+        request.clear()
+    elif failure == "edit":
+        next(m for m in request if "IN_FLIGHT" in m["content"])["content"] = "replaced"
+    elif failure == "invalid":
+        shown = []
+    elif failure == "revoked":
+        w.available = lambda _: False
+    finish(w, views, shown, request)
+    assert state() == [(1, 0, ""), (0, 0, ""), (0, 0, "")]
+    w.available = lambda _: True
+    assert views.recheck(w, A) and not views.recheck(w, B)
+    request = []
+    shown = views.attach(SPEC, w, request, lambda _: True)
+    assert str(request).count("IN_FLIGHT") == 1 and "ELSEWHERE" not in str(request)
+    assert str(request).index("BASE") < str(request).index("IN_FLIGHT")
+    finish(w, views, shown, request)
+    assert not views.recheck(w, A) and state() == [(1, 0, ""), (1, 0, ""), (0, 0, "")]
+    assert "没有新增" in read(w, views, delta=True)
+
+
+def test_followup_preserves_unread_previews_and_does_not_drain_old_backlog(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    w.receive([item(A, n, text=f"ORIGINAL_{n}") for n in range(1, 26)])
+    w.act(dict(action="read", where=A))
+    receive(w, A, 26, "DURING_PREPARATION")
+    batch = w.claim(A)
+    assert len(batch) == 24
+    w.seen([i["inbox_id"] for i in batch])
+    views.confirm_opened([w.render(A, batch)], windows=w)
+    attachment = item(A, 27, text="ATTACHMENT")
+    attachment["inc"]["文件"] = [{"path": "PRIVATE_ORIGINAL"}]
+    w.receive([attachment])
+    receive(w, A, 28, "CUT_" + "x" * 1500)
+    receive(w, A, 29, "NEW_TEXT")
+    request = []
+    shown = views.attach(SPEC, w, request, lambda _: True)
+    text = str(request)
+    assert "ORIGINAL_25" not in text and "PRIVATE_ORIGINAL" not in text
+    assert all(text.count(k) == 1 for k in ("DURING_PREPARATION", "ATTACHMENT", "CUT_", "NEW_TEXT"))
+    finish(w, views, shown, request)
+    w.release()
+    assert [i["inbox_id"] for i in w.take(A)] == [25, 27, 28]
+    assert not views.recheck(w, A)
+    assert "DURING_PREPARATION" in views.tail.text and "NEW_TEXT" in views.tail.text
+    assert "ATTACHMENT" not in views.tail.text and "CUT_" not in views.tail.text
+
+
+def test_global_overview_does_not_enable_updates_or_block_explicit_speech(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    receive(w, A, 1, "OVERVIEW")
+    read(w, views, "")
+    receive(w, A, 2, "AFTER_OVERVIEW")
+    request = []
+    assert not views.attach(SPEC, w, request, lambda _: True)
+    assert not request and not views.recheck(w, A)
+    assert state() == [(0, 0, "")] * 2
+
+
 def test_delta_requires_a_named_qq_window(zb_db):
     properties = SPEC.schema()["function"]["parameters"]["properties"]
     assert properties.get("delta", {}).get("type") == "boolean"

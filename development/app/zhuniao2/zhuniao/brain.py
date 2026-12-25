@@ -1368,7 +1368,7 @@ class _MainEngine:
                 specs = [s.schema() for s in granted.values()]
                 if tool_filter is not None:
                     specs = [s for s in specs if tool_filter(str(s["function"]["name"]))]
-            from .tools.media import recent_chat
+            from .tools.media import recent_chat, send_message
             window_access = (windows is not None and 'recent_chat' in granted
                              and granted['recent_chat'].handler is recent_chat
                              and any(s['function']['name'] == 'recent_chat' for s in specs))
@@ -1476,7 +1476,8 @@ class _MainEngine:
                     and not (self.session is not None and _event.pending_tool_display & allowed_tools)
                     and not (video_pool and (origin.video_jobs or origin.video_updates))
                     and not (desk.workspace_material.pages or desk.workspace_material.searches
-                             or desk.recent_views.pending or desk.window_view or self.desktop_list)):
+                             or desk.recent_views.pending or desk.recent_views.refreshing
+                             or desk.window_view or self.desktop_list)):
                 # 刚取回的临时正文不在共享历史中；让调用者先读到它，再做软交接。
                 for tail in reversed(self.convo):
                     if tail.get("role") != "tool":
@@ -1528,7 +1529,8 @@ class _MainEngine:
                 opened_inputs = [entry for entry in self.session._snapshot()
                                  if entry.admitted and not entry.retiring and entry.kwargs.get('inbox_ids')
                                  and not entry.video_waiting]
-                opened_text, covered_rows = windows.opened(opened_inputs)
+                opening = {}
+                opened_text, covered_rows = windows.opened(opened_inputs, opening=opening)
                 # opened() shares one rendered scene across all batches in a window.
                 # Keep it at the newest event; acknowledge each original lease separately.
                 scene_owner = {}
@@ -1805,8 +1807,9 @@ class _MainEngine:
                     '只给出文字不会发送；明确不看可答略过。照常继续工作，已做的动作不重做。'})
             window_texts = [expected for _, expected in scene_wires.values()] if windows else []
             if notices:
-                window_texts.append('【聊天通知】' + json.dumps(windows.metadata(notices), ensure_ascii=False))
-                request.append({'role': 'user', 'content': window_texts[-1]})
+                reminder = {'role': 'user', 'content': '【聊天通知】' + json.dumps(
+                    windows.metadata(notices), ensure_ascii=False)}
+                request.append(reminder)
             if window_access and desk.window_view:
                 request.append({'role': 'user', 'content': '【主动查阅的记录，非发言目标】\n' +
                                 desk.window_view})
@@ -1942,10 +1945,18 @@ class _MainEngine:
                         already_seen.update(request_versions)
                         association_claims.append((already_seen, set(already_seen) - before_seen))
             shown_chats = []
-            if window_access and (desk.recent_views.pending or desk.recent_views.tail):
+            if window_access:
                 recent_guard = windows
                 shown_chats = desk.recent_views.attach(granted['recent_chat'], windows, request, fits,
-                                                       covered=covered_rows)
+                                                       covered=covered_rows, follow=ordinary, opening=opening)
+                if notices:
+                    # 同一请求已经附上的完整文字不再提示重读。提醒不能扩展到快照以后的行。
+                    remaining = windows.remaining_notices(notices, shown_chats) if shown_chats else notices
+                    if remaining:
+                        reminder['content'] = '【聊天通知】' + json.dumps(windows.metadata(remaining), ensure_ascii=False)
+                        window_texts.append(reminder['content'])
+                    else:
+                        request.remove(reminder)
                 window_texts.extend(entry['content'] for entry, _ in shown_chats)
             waiting_for_video = video_pool and (origin.video_jobs or origin.video_updates) and not video_submissions
             if self.video_history and not waiting_for_video:
@@ -2171,7 +2182,7 @@ class _MainEngine:
                     windows.acknowledge(notices)
                 if window_access:
                     desk.window_view = ''
-                    if desk.recent_views.pending:
+                    if desk.recent_views.pending or shown_chats:
                         desk.recent_views.finish(windows, shown_chats if valid_reply else [], request)
                 for entry in opened_inputs:
                     if entry.seen:
@@ -2181,7 +2192,7 @@ class _MainEngine:
                         entry.bindings.copy().run(callback, entry.scene_ids or ())
                     entry.seen = True
                 if valid_reply and window_access:
-                    desk.recent_views.confirm_opened(scenes.values())
+                    desk.recent_views.confirm_opened(scenes.values(), windows=windows)
             if impression_material is not None:
                 daily_impressions.mark_page_submitted(context)
             self.desktop_preview = self.desktop_list = None
@@ -2374,7 +2385,25 @@ class _MainEngine:
                         res = {"ok": False, "text": f"本轮未授予工具：{name}。请使用本轮工具清单中的能力。", "payload": None}
                     else:
                         _cp(f"tool:{name}")  # 到点就在真正动手之前收手：不许再开新动作
-                        if video_pool and name in video_jobs.TOOLS and video_jobs.builtin(granted[name]):
+                        if window_access and name == 'recent_chat':
+                            target = args.get('where')
+                            if isinstance(target, str) and target and windows.available(target):
+                                windows.flush({target})
+                        if (ordinary and window_access and name == 'send_message'
+                                and granted[name].handler is send_message):
+                            reason = desk.recent_views.recheck(windows, args.get('where'))
+                            if not reason:
+                                with desk.recent_views.review_speech(windows):
+                                    res = dispatch(granted[name], args, context=context)
+                                if res.get('error_code') == 'chat_refresh_required' and not res.get('emitted'):
+                                    reason = res['text']
+                            if reason:
+                                _hold_speech(self.convo, group_start, index, round_no, reason)
+                                _persist(group_start)
+                                _event.complete = not desk.recent_views.refreshing
+                                out.text = ''
+                                return out
+                        elif video_pool and name in video_jobs.TOOLS and video_jobs.builtin(granted[name]):
                             background_video = True
                             res = video_pool.submit(self.session, origin, granted[name], args,
                                 c.get('id') or f'call_{round_no}_{name}', comparison_id, dispatch, context)
@@ -3055,6 +3084,9 @@ class MainSession:
         idle = not self._inbox and len(waiting) == len(active)
         if idle and not active:
             self.process = ProcessState()
+        elif idle:
+            # 仅剩后台视频时，不把旧决策的临时查阅带给后来独立进入的工作。
+            self.process.recent_views = RecentViews()
         return MainAdvance(output=output, settled=settled, idle=idle, video_waiting=waiting)
 
     def close(self) -> list[MainSettlement]:
@@ -3092,6 +3124,17 @@ def _think_steps(user_text: str, *, context: execution.ExecutionContext, _cooper
     finally:
         engine.close()
         engine.close_event(event)
+
+
+def _hold_speech(convo, group_start, index, round_no, reason):
+    """撤下未执行的整段计划，保留前序调用、实发回执和工具协议，不伪造交付失败。"""
+    draft = convo[group_start]
+    draft['content'] = ''
+    remaining = draft['tool_calls'][index:]
+    for i, call in enumerate(remaining, index):
+        draft['tool_calls'][i] = {**call, 'function': {**call['function'], 'arguments': '{}'}}
+    _fill_unexecuted(convo, remaining, round_no)
+    convo[-len(remaining)]['content'] = '未执行，未发送：' + reason + '已完成动作勿重复。'
 
 
 def _fill_unexecuted(convo: list[dict[str, Any]], calls: Any, round_no: int) -> None:

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import RLock
 from typing import NamedTuple
 import time
@@ -89,8 +91,8 @@ def group_outcomes():
 def schema():
     return {'type': 'function', 'function': {
         'name': 'chat_inbox',
-        'description': ('list 列出会话及未读。read 指定 where，一次请求该批未读原材料（含附件，最多24条），'
-                        '当前工作让出后呈现，不订阅后续。要立即看文字用 recent_chat。'
+        'description': ('list 列出会话及未读。read 指定 where，一次请求查阅时的未读原材料（含附件，最多24条），'
+                        '当前工作让出后呈现。本次决策可补同址新消息，不订阅。即时看文字用 recent_chat。'
                         'preview 预览、history 翻阅、unfinished 查未结算（before 为收件行号），均不标已读。'
                         '未结算不代表没答过。defer 指定 where、minutes 推迟提醒；skip 略过本批，保留未读。'),
         'parameters': {'type': 'object', 'properties': {
@@ -193,6 +195,8 @@ class RecentPage(NamedTuple):
     older: bool = False
     clipped: bool = False
     previewed: bool = False
+    # 查询时的收件上界只用于识别之后的来信；绝不用它批量确认已读。
+    edge: int | None = None
 
     @property
     def lines(self):
@@ -259,6 +263,15 @@ class RecentPage(NamedTuple):
         return RecentPage(self.where, rows) if rows else None
 
 
+_speech_review = ContextVar('speech_review', default=None)
+
+
+def before_first_segment(where):
+    """只在主过程明确派发本次文字动作时存在，模型和入站消息均不能提供此回调。"""
+    review = _speech_review.get()
+    return review(where) if review else ''
+
+
 class RecentViews:
     """主过程的临时查阅页；只确认真正放入请求的快照，不写入共享历史。"""
     def __init__(self):
@@ -266,13 +279,23 @@ class RecentViews:
         self.tail: RecentPage | None = None
         self._shown: dict[int | tuple[str, int], _Position] = {}  # 无正文，不用最大 ID 推断已看。
 
-    def confirm_opened(self, texts):
+        self._after: dict[str, int] = {}
+        self.refreshing = False
+        self._refreshes = 0
+
+    def _follow(self, where, edge):
+        self._after[where] = max(edge, self._after.get(where, 0))
+
+    def confirm_opened(self, texts, *, windows=None):
         """主循环仅传入有效返回且核验在请求中的完整来信；收件确认仍归各事件回调。"""
         for text in set(texts):
             if not text.startswith(OBSERVE + '\n'):
                 continue
             view = json.loads(text.split('\n', 1)[1])
             if view['where'].startswith(('private:', 'group:')):
+                ids = view['new_ids'] + view.get('continuing_ids', [])
+                if ids:
+                    self._follow(view['where'], windows.read_edge(ids) if windows else max(ids))
                 for row in view['records']:
                     position = _Position.of(row)
                     if not position.preview:
@@ -290,53 +313,148 @@ class RecentViews:
         self.pending[page.where] = page.without(inbox_ids)
         return True
 
-    def attach(self, spec, windows, request, fits, *, covered=()):
-        if not self.pending and not self.tail:
+    @contextmanager
+    def review_speech(self, windows):
+        token = _speech_review.set(lambda target: self.recheck(windows, target))
+        try:
+            yield
+        finally:
+            _speech_review.reset(token)
+
+    def recheck(self, windows, where):
+        """返回未发送原因。只重审本次决策主动查阅的地址，不更改收件人。"""
+        self.refreshing = False
+        if not isinstance(where, str):
+            return ''
+        from . import qq
+        kind, target = qq.split_where(where)
+        ident = qq._strict_id(target)
+        if ident is None:
+            return ''
+        where = f'{kind}:{ident}'
+        if windows.awaiting_read(where):
+            return '完整材料尚未呈现，先让出本次工作供查阅。'
+        if where not in self.pending:
+            if where not in self._after or not windows.available(where):
+                return ''
+            if windows.flush({where}) and not windows.has_newer(where, self._after[where]):
+                return ''
+        if self._refreshes >= 2:
+            return '材料持续变化，本次停止，不自动重试。'
+        self._refreshes += 1
+        self.refreshing = True
+        return '目标有新到或尚未呈现的材料。请结合最新记录重新决定是否发言。'
+
+    def attach(self, spec, windows, request, fits, *, covered=(), follow=True, opening=None):
+        self.refreshing = False
+        if not self.pending and not self.tail and not (follow and (opening or self._after)):
             return []
         from .tools import media
         if spec.handler is not media.recent_chat:
             return []
         shown = []
-        # Fresh queries replace the tail, which must not displace other materials.
-        pages = sorted(self.pending.values(), key=lambda p: not p.where) if self.pending else [self.tail]
+        # 定向查阅优先，随后补同址新增；总览和短摘录不能挤掉它们或重复行。
+        pages = [(p, 'query') for p in self.pending.values() if p.where]
+        if follow:
+            # 查阅工具返回至组装请求之间也可能到信。这里只借用本次快照边界，
+            # 成功呈现前不把临时边界写进 _after。
+            targets = self._after.copy()
+            for where, edge in (opening or {}).items():
+                targets[where] = max(edge, targets.get(where, 0))
+            for page, _ in pages:
+                if page.edge is not None:
+                    targets[page.where] = max(page.edge, targets.get(page.where, 0))
+            targets = {w: edge for w, edge in targets.items() if windows.available(w)}
+            if targets:
+                windows.flush(targets)
+                pages.extend((p, 'update') for p in windows.updates(targets))
+        if '' in self.pending:
+            pages.append((self.pending[''], 'query'))
+        elif not self.pending and self.tail:
+            pages.append((self.tail, 'tail'))
         used = set(covered)
-        for page in pages:
+        first = len(request)
+        missing = set()
+        for page, kind in pages:
+            if page.where in missing:
+                continue
             if page.where and not windows.available(page.where):
                 continue
             if not page.where:
                 allowed = {w for w in {r.where for r in page.records} if windows.available(w)}
                 page = page._replace(records=tuple(r for r in page.records if r.where in allowed))
             page = page.without(used)
-            label = ('聊天快照；状态为查阅前，非新委托，不改变发言目标。请核对之后的实际发言'
-                     if self.pending else '上次查阅时的聊天节选，不是实时未读；后续发言以工具回执和新记录为准')
+            if kind != 'query' and not page.lines:
+                continue
+            label = {
+                'query': '聊天快照；状态为查阅前，非新委托，不改变发言目标。请核对之后的实际发言',
+                'update': '本次查阅后同址新增，结合前文一起判断，不必逐条回应；附件需另行查阅',
+                'tail': '上次查阅时的聊天节选，不是实时未读；后续发言以工具回执和新记录为准',
+            }[kind]
             entry = {'role': 'user', 'content': f'【{label}】\n' + page.text}
             if fits([entry]):
                 if page.unread:
                     page = windows.hold_recent(page)
                     entry['content'] = f'【{label}】\n' + page.text
-                request.append(entry)
+                # 旧摘录最后试预算，但阅读顺序仍为旧 → 新。
+                if kind == 'tail':
+                    request.insert(first, entry)
+                else:
+                    request.append(entry)
                 shown.append((entry, page))
                 used.update(r.key for r in page.lines)
-            elif self.pending:
+            elif kind != 'tail':
+                missing.add(page.where)
                 hint = {'role': 'user', 'content': '【聊天快照未放入本次预算；可调小 limit 后再看】'}
                 if fits([hint]):
                     request.append(hint)
         return shown
 
     def finish(self, windows, shown, request):
-        if not self.pending:
-            return
-        self.tail = None
+        if self.pending:
+            self.tail = None
         for entry, page in shown:
-            if (not page.where or not windows.available(page.where) or not any(m is entry for m in request)
+            if (not page.where or not windows.available(page.where)
+                    or not any(m is entry for m in request)
                     or entry.get('role') != 'user' or not isinstance(entry.get('content'), str)
                     or not entry['content'].endswith('\n' + page.text)):
                 continue
+            if page.edge is None and page.where not in self.pending:
+                continue  # 短摘录被去重后也不是新的阅读事实。
             windows.read_recent(page)
+            if page.edge is not None:
+                self._follow(page.where, page.edge)
             self._shown.update((r.key, r.position) for r in page.lines)
             if page.lines:
+                if self.tail and self.tail.where == page.where:
+                    page = page._replace(records=self.tail.records + page.lines)
                 self.tail = page.followup()
         self.pending.clear()
+
+
+def _incoming_entry(row, directed):
+    item = _unpack(row)
+    inc = item['inc']
+    data = record(item)
+    # The full material read owns attachments, local paths and their authority hints.
+    partial = (row['where_key'] == 'local:desktop' or item.get('muted') or '引用' in inc
+               or any(inc.get(k) for k in ('图片', '视频', '文件', '转发图片', '引用id', '合并转发')))
+    if partial:
+        data['content'] = item['text']
+        data['preview'] = '已屏蔽，仅作背景' if item.get('muted') else '仅文字预览'
+    full = directed and not partial and 0 < len(data.get('content', '')) <= 1200
+    data.update(where=row['where_key'], seen=bool(row['seen']), processed=bool(row['processed']))
+    if row['delivery']:
+        data['delivery'] = row['delivery']
+    return data['time'], row['history_id'], data, full and not row['seen']
+
+
+def _recent_line(stamp, data, available):
+    data['time'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stamp / 1000))
+    if len(data.get('content', '')) > 1200:
+        data['content'] = data['content'][:1200] + '…（节选）'
+        data['preview'] = '正文未完整展示'
+    return _RecentLine(_row_key(data), data['where'], dumps(data), available, _Position.of(data))
 
 
 def recent_page(where, limit, *, delta=False):
@@ -348,21 +466,7 @@ def recent_page(where, limit, *, delta=False):
         incoming = conn.execute(f'SELECT * FROM chat_inbox {scope} ORDER BY id DESC LIMIT ?', args).fetchall()
         entries = []
         for row in incoming:
-            item = _unpack(row)
-            inc = item['inc']
-            data = record(item)
-            # The full material read owns attachments, local paths and their authority hints.
-            partial = (row['where_key'] == 'local:desktop' or item.get('muted')
-                       or any(inc.get(k) for k in ('图片', '视频', '文件', '转发图片', '引用', '合并转发')))
-            if partial:
-                data['content'] = item['text']
-                data['preview'] = '已屏蔽，仅作背景' if item.get('muted') else '仅文字预览'
-            full = (where.startswith(('private:', 'group:')) and not partial
-                    and 0 < len(data.get('content', '')) <= 1200)
-            data.update(where=row['where_key'], seen=bool(row['seen']), processed=bool(row['processed']))
-            if row['delivery']:
-                data['delivery'] = row['delivery']
-            entries.append((data['time'], row['history_id'], data, full and not row['seen']))
+            entries.append(_incoming_entry(row, where.startswith(('private:', 'group:'))))
         # Raw text arriving before plugin/filter completion is not a second inbox.
         history = conn.execute(f"""
             SELECT id,ts_ms,where_key,text FROM messages
@@ -376,12 +480,9 @@ def recent_page(where, limit, *, delta=False):
             entries.append((old['time'], 0, dict(old, where=where), False))
     records = []
     for stamp, _, data, available in sorted(entries, key=lambda x: x[:2], reverse=True)[:limit]:
-        data['time'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stamp / 1000))
-        if len(data.get('content', '')) > 1200:
-            data['content'] = data['content'][:1200] + '…（节选）'
-            data['preview'] = '正文未完整展示'
-        records.append(_RecentLine(_row_key(data), data['where'], dumps(data), available, _Position.of(data)))
-    return RecentPage(where, tuple(reversed(records)), delta, older=len(entries) > limit)
+        records.append(_recent_line(stamp, data, available))
+    boundary = (incoming[0]['id'] if incoming else 0) if where.startswith(('private:', 'group:')) else None
+    return RecentPage(where, tuple(reversed(records)), delta, older=len(entries) > limit, edge=boundary)
 
 
 class Notice:
@@ -406,17 +507,24 @@ class Notice:
         return result
 
 
+class _Read(NamedTuple):
+    ids: tuple[int, ...]
+    edge: int  # 查阅当时的最新行，可能超出 24 条上限或本批材料边界。
+
+
 class ChatInbox:
     """Filtered records, one-shot read requests and reminder deadlines. No conversation focus."""
 
     def __init__(self):
         self.wake = lambda: None
+        self.flush = lambda addresses: True
         self.available = lambda where: True
         self.live = OrderedDict()
         self.lock = RLock()
         self.paused = {}
         self._requests = OrderedDict()
         self.reserved = set()
+        self._reserved_edge = 0
         self.presenting = set()
         self.failed_notice = ()
         self.reviews = {}
@@ -476,7 +584,7 @@ class ChatInbox:
             return {key: dict(row) for key, row in self._cost.items()}
 
     def take_selection_cost(self, where, edge):
-        """Deliver a decision at most once, only to its exact displayed inbox edge."""
+        """Deliver a decision at most once, only to its exact requested batch."""
         with self._cost_lock:
             selected, costs = self._selection_cost.pop(where, (None, None))
             return costs if selected == edge else None
@@ -537,24 +645,34 @@ class ChatInbox:
         with self.lock:
             return next((k for k in self._requests if self.available(k)), '')
 
+    def awaiting_read(self, where):
+        with self.lock:
+            read = self._requests.get(where)
+            if read is None:
+                return False
+            marks = ','.join('?' for _ in read.ids)
+            return bool(db.one(f'SELECT 1 FROM chat_inbox WHERE seen=0 AND id IN ({marks}) LIMIT 1', read.ids))
+
     def claim(self, where):
         """A read owns only its snapshot. Never fill holes with later arrivals."""
         with self.lock:
             if self.reserved:
                 return []
-            ids = self._requests.pop(where, ())
-            if not ids or not self.available(where):
+            read = self._requests.pop(where, None)
+            if not read or not self.available(where):
                 return []
-            batch = self._take(where, ids=ids)
-            if not batch or self.presenting.intersection(ids):
+            batch = self._take(where, ids=read.ids)
+            if not batch or self.presenting.intersection(read.ids):
                 return []
+            self._reserved_edge = read.edge
             self.reserved = {item['inbox_id'] for item in batch}
             return batch
 
     def postpone(self, where, items):
         """Work arrived during material preparation; retry only the original rows."""
         with self.lock:
-            self._requests.setdefault(where, tuple(i['inbox_id'] for i in items))
+            ids = tuple(i['inbox_id'] for i in items)
+            self._requests.setdefault(where, _Read(ids, self.read_edge(ids)))
             self._requests.move_to_end(where, last=False)
         self.wake()
 
@@ -612,9 +730,66 @@ class ChatInbox:
                 self.reserved = {item['inbox_id'] for item in items}
             return items
 
+    def read_edge(self, ids):
+        with self.lock:
+            edge = self._reserved_edge if self.reserved.intersection(ids) else 0
+            return max(edge, max(ids))
+
     def release(self):
         with self.lock:
             self.reserved.clear()
+            self._reserved_edge = 0
+
+    def remaining_notices(self, rows, shown):
+        covered = {page.where for _, page in shown if page.where}
+        remaining = []
+        for row in rows:
+            where = row['where_key']
+            if where not in covered:
+                remaining.append(row)
+                continue
+            with self.lock:
+                ids = set(self.reserved)
+            ids.update(i for _, page in shown if page.where == where for i in page.unread)
+            omit = ' AND id NOT IN (' + ','.join('?' for _ in ids) + ')' if ids else ''
+            rest = db.one('SELECT COUNT(*) AS n, MAX(at_me) AS mention FROM chat_inbox '
+                          'WHERE where_key=? AND id<=? AND seen=0' + omit, (where, row['edge'], *ids))
+            if rest['n']:
+                remaining.append({**row, **rest})
+        return remaining
+
+    def has_newer(self, where, edge):
+        with self.lock:
+            return bool(db.one('SELECT 1 FROM chat_inbox WHERE where_key=? AND id>? AND seen=0 LIMIT 1',
+                               (where, edge)))
+
+    def updates(self, targets):
+        """仅取已过滤的新行。按到达顺序截前缀，不因截断把中间未提交的行算作看过。"""
+        pages = []
+        remaining = 12000
+        with self.lock, db.ro() as conn:
+            for where, edge in targets.items():
+                if self.awaiting_read(where):
+                    continue  # 完整收件的原始材料与凭据仍由该次查阅领取。
+                rows = conn.execute('SELECT * FROM chat_inbox WHERE where_key=? AND id>? AND seen=0 '
+                                    'ORDER BY id LIMIT 25', (where, edge))
+                lines = []
+                clipped = False
+                for row in rows:
+                    if row['id'] in self.reserved or len(lines) == 24:
+                        clipped = True
+                        break
+                    stamp, _, data, full = _incoming_entry(row, True)
+                    line = _recent_line(stamp, data, full)
+                    cost = len(line.text) + 1
+                    if cost > remaining:
+                        clipped = True
+                        break
+                    remaining -= cost
+                    lines.append(line)
+                if lines:
+                    pages.append(RecentPage(where, tuple(lines), delta=True, clipped=clipped, edge=lines[-1].key))
+        return pages
 
     def hold_recent(self, page):
         """A page and a full read may race. The first presenter owns the row."""
@@ -642,10 +817,10 @@ class ChatInbox:
             if rows:
                 self.seen([r['id'] for r in rows])
 
-    def _take(self, where, *, ids=(), edge=2**63 - 1):
+    def _take(self, where, *, ids=()):
         subset = ' AND id IN (' + ','.join('?' for _ in ids) + ')' if ids else ''
-        rows = db.rows('SELECT * FROM chat_inbox WHERE where_key=? AND seen=0 AND id<=?'
-                       + subset + ' ORDER BY id LIMIT 24', (where, edge, *ids))
+        rows = db.rows('SELECT * FROM chat_inbox WHERE where_key=? AND seen=0'
+                       + subset + ' ORDER BY id LIMIT 24', (where, *ids))
         items = []
         for row in rows:
             item = _unpack(row)
@@ -793,6 +968,9 @@ class ChatInbox:
         return sorted(old, key=lambda r: r['time'])
 
     def act(self, args, *, notices=(), decisions=None, selected=None):
+        where = args.get('where')
+        if args.get('action') == 'read' and is_chat(where) and self.available(where):
+            self.flush({where})  # 不持收件锁等待过滤线程。
         with self.lock:
             if args.get('action') in ('defer', 'skip'):
                 where = args.get('where')
@@ -807,14 +985,14 @@ class ChatInbox:
                     decisions[where] = delay
                 else:
                     self.acknowledge([row], decisions={where: delay})
-                if self._requests.get(where, (0,))[-1] <= row['edge']:
+                if where not in self._requests or self._requests[where].ids[-1] <= row['edge']:
                     self._requests.pop(where, None)
                     if selected is not None:
                         selected.discard(where)
                 return '保留未读，' + (f'{minutes} 分钟后提醒。' if delay else '本批不再提醒。')
-            return self._act(args, notices, selected)
+            return self._act(args, selected)
 
-    def _act(self, args, notices, selected):
+    def _act(self, args, selected):
         op, where = args.get('action'), args.get('where', '')
         if op == 'list':
             known = [r['where_key'] for r in db.rows('SELECT DISTINCT where_key FROM chat_inbox')
@@ -836,19 +1014,20 @@ class ChatInbox:
             return dumps(dict(where=where, records=records))
         if op != 'read':
             return '请选择收件操作。'
-        edge = next((r['edge'] for r in notices if r['where_key'] == where), 2**63 - 1)
-        items = self._take(where, edge=edge)
+        # 提醒的边界只限制提醒操作。主动阅读以工具调用时的过滤结果为准。
+        items = self._take(where)
         if not items:
             return dumps(dict(where=where, records=self.timeline(where)))
         ids = tuple(i['inbox_id'] for i in items)
         if self.reserved.intersection(ids) or self.presenting.intersection(ids):
             return '这批材料正在呈现。'
-        self._requests.setdefault(where, ids)
+        edge = db.scalar('SELECT MAX(id) FROM chat_inbox WHERE where_key=?', (where,))
+        self._requests[where] = _Read(ids, edge)
         if selected is not None:
             selected.add(where)
         self.paused.pop(where, None)
         self.wake()
-        return '已请求单次查阅，当前工作让出后呈现。未订阅后续消息。'
+        return '已请求单次查阅，当前工作让出后呈现。未订阅。'
 
     def begin_notice(self):
         rows = self.notices()
@@ -862,10 +1041,11 @@ class ChatInbox:
         self.acknowledge(notice.rows, decisions=notice.decisions, skip=notice.skip)
         if notice.costs and len(notice.selected) == 1:
             where, = notice.selected
-            edge = next((r['edge'] for r in notice.rows if r['where_key'] == where), None)
-            if edge is not None:
+            with self.lock:
+                read = self._requests.get(where)
+            if read and any(r['where_key'] == where for r in notice.rows):
                 with self._cost_lock:
-                    self._selection_cost[where] = (edge, notice.costs)
+                    self._selection_cost[where] = (read.ids[-1], notice.costs)
 
     def render(self, where, items):
         """A bounded local scene plus the exact delta. Stored history holds pointers, not copies."""
@@ -890,7 +1070,7 @@ class ChatInbox:
             view['continuing_ids'] = [i for i in ids if i in continuing]
         return OBSERVE + '\n' + dumps(view)
 
-    def opened(self, inputs):
+    def opened(self, inputs, *, opening=None):
         """同会话多批共用一份正文；每批仍由原事件独立核对来源、确认与投递。"""
         result, covered, groups = {}, set(), {}
         for event in inputs:
@@ -901,6 +1081,8 @@ class ChatInbox:
             if rows and {r['id'] for r in rows} == set(ids):
                 groups.setdefault(where, []).append((event, rows))
         for where, batches in groups.items():
+            if opening is not None and where.startswith(('private:', 'group:')):
+                opening[where] = self.read_edge([r['id'] for _, rows in batches for r in rows])
             first = batches[0][0]
             if len(batches) == 1 and not first.seen:
                 text = first.user_text

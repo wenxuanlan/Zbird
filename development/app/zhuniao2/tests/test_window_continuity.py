@@ -13,7 +13,7 @@ from zhuniao.tools.qq_actions import project
 from test_chat_windows import host, item, reply, wait_for, say
 from test_daily_impressions_runtime import reply as tools_reply
 from test_main_session import context, submit
-from zhuniao import brain, config, context_budget, db, work_context
+from zhuniao import brain, config, context_budget, db, execution, work_context
 from zhuniao.chat_windows import ChatWindows, OBSERVE, recent_page, NOTICE
 from zhuniao.outbound_gate import OutboundGate, bind_operation, standalone_session
 from zhuniao.tools import TOOLS, call_spec
@@ -28,7 +28,8 @@ def state():
 
 def tool_context():
     names = ("recent_chat", "qq_history", "send_message", "current_time", "no_reply")
-    return context("free-activity:fixture", "fixture", {n: TOOLS[n] for n in names})
+    ctx = context("free-activity:fixture", "fixture", {n: TOOLS[n] for n in names})
+    return replace(ctx, approval_source=execution.OPEN_POLICY)
 
 
 @pytest.mark.parametrize("recovered", ["restart", "evicted", "live"])
@@ -214,7 +215,7 @@ def test_full_menu_still_checks_explicit_filters_revoke_and_real_spec(desk):
     assert all({"read_file", "read_document"} <= m and "list_directory" not in m for m in menus)
 
 
-def test_active_chat_refreshes_seen_followups_and_actual_sends_only(desk):
+def test_opened_chat_adds_filtered_followup_once_without_changing_original_callback(desk):
     w = desk.windows
     w.receive([item(PEER, 1, text="ORIGINAL_REQUEST")])
     pages, seen = [], []
@@ -232,17 +233,19 @@ def test_active_chat_refreshes_seen_followups_and_actual_sends_only(desk):
             db.run("INSERT INTO messages(ts_ms,where_key,is_bot,text,dedup) VALUES(?,?,1,?,?)",
                    (300, PEER, "ALREADY_READING", "sent"))
             return tools_reply(calls=[("current_time", {})])
-        assert "UNREAD" not in str(messages) and "RAW_FOLLOWUP" not in str(messages)
+        assert str(messages).count("UNREAD") == 1 and "RAW_FOLLOWUP" not in str(messages)
         return reply(text="finished")
-    submit(desk, w.render(PEER, w.take(PEER)), context("101", PEER, TOOLS.copy()), chat,
+    ctx = replace(context("101", PEER, TOOLS.copy()), approval_source=execution.OPEN_POLICY)
+    submit(desk, w.render(PEER, w.take(PEER)), ctx, chat,
            memory_block="", inbox_ids=[1], scene_message_ids=[1], on_messages_seen=on_seen)
     assert not desk.advance().idle
     assert desk.advance().idle
     assert len(pages) == 2 and len(seen) == 1 and pages[1]["new_ids"] == []
     assert [r["content"] for r in pages[1]["records"]] == [
         "ORIGINAL_REQUEST", "FILTERED_FOLLOWUP", "ALREADY_READING"]
-    assert state() == [(1, 0, ""), (1, 0, ""), (0, 0, "")]
-    assert "ALREADY_READING" not in str(work_context.load_shared()["messages"])
+    assert state() == [(1, 0, "")] * 3
+    saved = str(work_context.load_shared()["messages"])
+    assert "ALREADY_READING" not in saved and "UNREAD" not in saved
 
 
 def test_grouped_reads_are_one_decision_and_no_implicit_output(desk):
@@ -302,7 +305,7 @@ def drive(session, model):
     pytest.fail("unsettled session")
 
 
-def test_only_actual_named_snapshot_advances_and_new_arrivals_survive(desk):
+def test_directed_read_follows_new_text_but_not_older_holes_or_unopened_chats(desk):
     w = desk.windows
     w.receive([item(PEER, 1, text="SAME"), item(PEER, 2, text="SAME")])
     w.receive([item(OTHER, 3, text="ELSEWHERE")])
@@ -316,16 +319,19 @@ def test_only_actual_named_snapshot_advances_and_new_arrivals_survive(desk):
             return tools_reply(calls=[("current_time", {})])
         return reply(text="done")
     assert not drive(desk, model).error
-    assert state() == [(0, 0, ""), (1, 0, ""), (0, 0, ""), (0, 0, "")]
-    assert all(m.count("SAME") == 1 and "ELSEWHERE" not in m and "ARRIVED_LATER" not in m
-               for m in seen[1:])
+    assert state() == [(0, 0, ""), (1, 0, ""), (0, 0, ""), (1, 0, "")]
+    assert all(m.count("SAME") == 1 and "ELSEWHERE" not in m for m in seen[1:])
+    assert "ARRIVED_LATER" not in seen[1] and seen[2].count("ARRIVED_LATER") == 1
     w.start(lambda: None, lambda k: True)
-    assert [i["inbox_id"] for i in w.take(PEER)] == [1, 4]
+    w.receive([item(PEER, 5, text="AFTER_IDLE")])
+    assert [i["inbox_id"] for i in w.take(PEER)] == [1]  # 恢复包不与新凭据混领
+    assert next(r for r in w.unread() if r["where_key"] == PEER)["n"] == 2
     followup = []
     assert not drive(desk, lambda m, **k: followup.append(str(m)) or reply(text="done")).error
     assert str(followup).count("SAME") == 1 and "已看过" in str(followup)
-    assert "ELSEWHERE" not in str(followup) and "ARRIVED_LATER" not in str(followup)
-    assert state() == [(0, 0, ""), (1, 0, ""), (0, 0, ""), (0, 0, "")]
+    assert "ELSEWHERE" not in str(followup) and "AFTER_IDLE" not in str(followup)
+    assert str(followup).count("ARRIVED_LATER") == 1
+    assert state() == [(0, 0, ""), (1, 0, ""), (0, 0, ""), (1, 0, ""), (0, 0, "")]
 
 
 @pytest.mark.parametrize("query", ["global", "preview", "unfinished", "failed", "empty",
@@ -614,6 +620,166 @@ def test_same_named_recent_chat_plugin_cannot_impersonate_window_control(desk):
         return reply(text="ok")
     submit(desk, "fixture", ctx, model, memory_block="")
     assert desk.advance().idle and menus == [{"recent_chat"}]
+
+
+@pytest.mark.parametrize("where", [PEER, OTHER])
+def test_filtered_arrivals_during_selection_and_send_join_one_decision(host, monkeypatch, where):
+    """Accepted but still debouncing: never bypass the plugin, never send the stale plan."""
+    from zhuniao import loop
+    turn, wires = host.turn, []
+    other = OTHER if where == PEER else PEER
+
+    def inject(*batch):
+        done = threading.Event()
+        def accept():
+            for n, text in batch:
+                host.send(n, text, where, uid="203")
+            done.set()
+        turn._owner.call_soon_threadsafe(accept)
+        assert done.wait(3)
+
+    def model(ctx, messages, **kw):
+        wires.append(str(messages))
+        if len(wires) == 1:
+            inject((2, "SECOND_PART"))
+            return reply("read", where)
+        if len(wires) == 2:
+            inject((3, "SWALLOWED"), (4, "RAW_REWRITE_END"))
+            turn.windows.receive([item(other, 5, text="UNOPENED_BODY")])
+            return tools_reply(calls=[
+                ("send_message", dict(where=other, text="INDEPENDENT")),
+                ("send_message", dict(where=where, text="STALE_DRAFT")),
+                ("send_message", dict(where=other, text="STALE_REMAINDER")),
+                ("no_reply", {})])
+        if len(wires) == 3:
+            return say(where, "COMBINED")
+        return reply(text="略过")
+
+    async def run():
+        turn.context.config["private_reply_debounce_s"] = 30
+        monkeypatch.setattr(loop, "GROUP_REPLY_WAIT_S", 30)
+        host.model = model
+        turn.start(OutboundGate("service"))
+        try:
+            turn.windows.receive([item(where, 1, text="FIRST_PART")])
+            await wait_for(lambda: db.scalar("SELECT processed FROM chat_inbox WHERE id=1"))
+        finally:
+            await turn.stop()
+
+    asyncio.run(run())
+    assert [x[:2] for x in host.sent] == [(other, "INDEPENDENT"), (where, "COMBINED")]
+    assert len(wires) == 3 and "FIRST_PART" not in wires[0]
+    assert all(wires[1].count(s) == 1 for s in ("FIRST_PART", "SECOND_PART"))
+    assert all(wires[2].count(s) == 1 for s in ("FIRST_PART", "SECOND_PART", "CLEAN_END"))
+    assert "未发送" in wires[2] and "STALE_DRAFT" not in wires[2]
+    assert not any(s in str(wires) for s in ("UNOPENED_BODY", "RAW_REWRITE", "SWALLOWED"))
+    assert [r["where_key"] for r in turn.windows.unread()] == [other]
+    assert state()[:2] == [(1, 1, "confirmed")] * 2
+    assert db.scalar("SELECT SUM(processed) FROM chat_inbox") == 2
+    saved = work_context.load_shared()["messages"]
+    assert brain._persistable(saved) and "STALE_DRAFT" not in str(saved)
+    assert "STALE_REMAINDER" not in str(saved) and "CLEAN_END" not in str(saved)
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_arrival_after_read_before_material_submission_needs_no_extra_round(desk, full):
+    w = desk.windows
+    w.receive([item(PEER, text="INITIAL_BODY")])
+    wires = []
+    def model(messages, **kw):
+        wires.append(str(messages))
+        if not full and len(wires) == 1:
+            return tools_reply(calls=[("recent_chat", dict(where=PEER))])
+        return reply(text="done")
+    if full:
+        w.act(dict(action="read", where=PEER))
+        batch = w.claim(PEER)
+        submit(desk, w.render(PEER, batch), replace(tool_context(), where_key=PEER), model, call_spec, memory_block="",
+               inbox_ids=[1], scene_message_ids=[1], on_messages_seen=w.seen)
+    else:
+        submit(desk, "fixture", tool_context(), model, call_spec, memory_block="")
+        assert not desk.advance().idle
+    w.receive([item(PEER, 2, text="DURING_PREPARATION")])
+    step = desk.advance()
+    assert step.idle and not step.settled[0].thought.error
+    assert wires[-1].count("INITIAL_BODY") == wires[-1].count("DURING_PREPARATION") == 1
+    assert "【聊天通知】" not in wires[-1] and state() == [(1, 0, "")] * 2
+
+
+def test_directed_lookup_and_speech_in_one_group_must_present_before_send(desk):
+    w = desk.windows
+    w.receive([item(PEER, text="FIRST_LOOK")])
+    wires, sent = [], []
+    def dispatch(spec, args, **kw):
+        if spec.name == "send_message":
+            sent.append(args["text"])
+            return dict(ok=True, text="fixture", emitted=True)
+        return call_spec(spec, args, **kw)
+    def model(messages, **kw):
+        wires.append(str(messages))
+        if len(wires) == 1:
+            return tools_reply(calls=[("recent_chat", {"where": PEER}),
+                                      ("send_message", dict(where=PEER, text="BEFORE_LOOK"))])
+        if len(wires) == 2:
+            w.receive([item(PEER, 2, text="SECOND_LOOK")])
+            return say(PEER, "BEFORE_UPDATE")
+        return say(PEER, "FINAL_ONLY")
+    submit(desk, "fixture", tool_context(), model, dispatch, memory_block="")
+    for _ in range(4):
+        step = desk.advance()
+        if step.idle:
+            break
+    assert step.idle and not step.settled[0].thought.error
+    assert sent == ["FINAL_ONLY"] and len(wires) == 3
+    assert wires[1].count("FIRST_LOOK") == wires[2].count("SECOND_LOOK") == 1
+    assert state() == [(1, 0, "")] * 2
+
+
+def test_read_and_send_in_one_group_waits_for_full_material(host):
+    def model(ctx, messages, **kw):
+        if ctx.where_key == NOTICE:
+            return tools_reply(calls=[("chat_inbox", dict(action="read", where=OTHER)),
+                                      ("send_message", dict(where=OTHER, text="BEFORE_FULL_READ")),
+                                      ("no_reply", {})])
+        return say(OTHER, "AFTER_FULL_READ")
+    host.model = model
+    async def run():
+        host.turn.start(OutboundGate("service"))
+        try:
+            host.send(1, "FULL_MATERIAL")
+            await wait_for(lambda: db.scalar("SELECT processed FROM chat_inbox WHERE id=1"))
+        finally:
+            await host.turn.stop()
+    asyncio.run(run())
+    assert [x[:2] for x in host.sent] == [(OTHER, "AFTER_FULL_READ")]
+    assert [r[0] for r in host.requests] == [NOTICE, OTHER]
+    assert "FULL_MATERIAL" not in str(host.requests[0][2])
+    assert str(host.requests[1][2]).count("FULL_MATERIAL") == 1
+
+
+def test_continuous_arrivals_stop_stale_sends_without_polling_forever(desk):
+    w = desk.windows
+    wires, sent = [], []
+    def model(messages, **kw):
+        wires.append(str(messages))
+        if len(wires) == 1:
+            return tools_reply(calls=[("recent_chat", {"where": PEER})])
+        w.receive([item(PEER, len(wires), text="FLOW_" + str(len(wires)))])
+        return say(PEER, "OUTDATED")
+    def dispatch(spec, args, **kw):
+        if spec.name == "send_message":
+            sent.append(args)
+            return dict(ok=True, text="fixture", emitted=True)
+        return call_spec(spec, args, **kw)
+    submit(desk, "fixture", tool_context(), model, dispatch, memory_block="")
+    for _ in range(6):
+        step = desk.advance()
+        if step.idle:
+            break
+    assert step.idle and not step.settled[0].thought.error
+    assert not sent and len(wires) == 4
+    assert "FLOW_2" in wires[2] and "FLOW_3" in wires[3]
+    assert w.notices()[0]["n"] == 1 and state()[-1] == (0, 0, "")
 
 
 def test_reclaim_can_archive_old_groups_after_switching_windows(desk):

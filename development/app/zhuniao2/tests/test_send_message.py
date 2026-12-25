@@ -40,6 +40,41 @@ def gateway(zb_db, monkeypatch):
     return SimpleNamespace(calls=calls, replies=replies, send=invoke)
 
 
+def test_update_during_polish_stops_before_first_gateway_submission(gateway, host, monkeypatch):
+    from test_chat_windows import item, say
+    turn, wires = host.turn, []
+    where = 'group:51'
+    monkeypatch.setattr(loop, 'speak_sync', host.real_speak_sync)
+
+    def polish(target, text):
+        turn.windows.receive([item(target, 2, text='WHILE_POLISHING')])
+        return text
+    monkeypatch.setattr(plugins, 'run_reply_polish', polish)
+
+    def model(ctx, messages, **kw):
+        if ctx.where_key == chat_windows.NOTICE:
+            return reply('read', where)
+        wires.append(str(messages))
+        if len(wires) == 1:
+            return tool_reply(calls=[('send_message', dict(where=where, text='OLD_PLAN', polish=True)),
+                                     ('no_reply', {})])
+        return say(where, 'REVISED')
+
+    async def run():
+        host.model = model
+        turn.start(OutboundGate('service'))
+        try:
+            host.send(1, 'ORIGINAL')
+            await wait_for(lambda: db.scalar('SELECT processed FROM chat_inbox WHERE id=1'))
+        finally:
+            await turn.stop()
+    asyncio.run(run())
+    assert gateway.calls == [('send_group_msg', dict(group_id=51, message=[qq.seg_text('REVISED')]))]
+    assert len(wires) == 2 and wires[1].count('WHILE_POLISHING') == 1 and 'OLD_PLAN' not in wires[1]
+    assert db.scalar('SELECT delivery FROM chat_inbox WHERE id=1') == 'confirmed'
+    assert db.scalar('SELECT COUNT(*) FROM messages WHERE is_bot=1') == 1
+
+
 def test_default_literal_body_and_explicit_target_from_activity(gateway):
     body = '示例：\n    a = 1\n\n[CQ:at,qq=111]'
     got = gateway.send(source='activity:session', where='private:52', text=body)

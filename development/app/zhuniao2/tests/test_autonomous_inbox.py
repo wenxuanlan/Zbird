@@ -28,7 +28,7 @@ def test_preference_cannot_select_or_silence_any_conversation(zb_db):
     assert schema()['function']['name'] == 'chat_inbox'
 
 
-def test_read_snapshot_never_takes_late_rows_or_consumed_rows(zb_db):
+def test_read_uses_call_time_not_notice_edge_without_consumed_rows_or_subscription(zb_db):
     w = ChatWindows()
     w.receive([item(A), item(A, 2), item(B)])
     rows = w.notices()
@@ -36,15 +36,31 @@ def test_read_snapshot_never_takes_late_rows_or_consumed_rows(zb_db):
     for _ in range(2):
         w.act(dict(action='read', where=A), notices=rows)
     w.act(dict(action='read', where=B), notices=rows)
+    w.receive([item(A, 5), item(B, 6)])
     w.seen([1])
     assert w.pending_read() == A
-    assert [i['inbox_id'] for i in w.claim(A)] == [2]
-    w.seen([2])
+    assert [i['inbox_id'] for i in w.claim(A)] == [2, 4]
+    w.seen([2, 4])
     w.release()
     assert w.pending_read() == B
     w.seen([3])
     assert not w.claim(B) and not w.pending_read()
-    assert w.notices()[0]['edge'] == 4
+    assert [r['edge'] for r in w.notices()] == [5, 6]
+
+
+def test_selection_cost_moves_only_to_the_batch_actually_requested(zb_db):
+    w = ChatWindows()
+    w.receive([item(A)])
+    notice = w.begin_notice()
+    notice.costs["notice"] = {"attempts": 1}
+    w.receive([item(A, 2)])
+    notice.act(w, dict(action="read", where=A))
+    w.receive([item(A, 3)])
+    w.finish_notice(notice)
+    assert [r["inbox_id"] for r in w.claim(A)] == [1, 2]
+    assert w.take_selection_cost(A, 2) == notice.costs
+    assert w.take_selection_cost(A, 2) is None
+    assert w.notices()[0]["edge"] == 3
 
 
 def test_no_plain_speech_or_subscription_after_requested_read(host):

@@ -159,8 +159,12 @@ class SendResult(list[str]):
         self.submitted_text: list[str] = []
         self.message_ids: list[str] = []
         self.reply_error = ""
+        self.refresh_reason = ""
 
     def receipt(self) -> dict[str, Any]:
+        if self.refresh_reason and not self.submitted_text:
+            return dict(ok=False, emitted=False, status='blocked', error_code='chat_refresh_required',
+                        text=self.refresh_reason)
         text = {"confirmed": "全部段已取得发送确认。",
                 "blocked": "策略或输入阻断，剩余段未提交。",
                 "not_sent": "连接未建立或未取得连接，本段未提交；已停止余段。",
@@ -226,6 +230,10 @@ class Loop:
         # 看板用的「真实接受时刻」（monotonic）与是否点名：只在本进程内存，不进 payload。
         # start/stop/正常忘记都会清，close 清积压时同处清，避免展示幽灵等待。
         self._accepted: dict[str, tuple[float, bool]] = {}
+        # 主过程线程只看待过滤的地址与内部编号，不跨线程访问收件队列或正文。
+        self._filter_done = threading.Condition()
+        self._filtering: dict[str, str] = {}
+        self._expedite: set[str] = set()
         self._tracker = self.context.executor_factory(self._revoke_current)
         self._settings = Settings()
         self._wake = asyncio.Event()
@@ -248,6 +256,7 @@ class Loop:
             raise ValueError('settings must be Settings')
         queue = settings.make_queue()
         self._owner, self._gate, self._settings = owner, gate, settings
+        self._owner_thread = threading.get_ident()
         self._queue, self._wake = queue, asyncio.Event()
         self._next_id = 0
         self._debounce_seen.clear()
@@ -259,6 +268,7 @@ class Loop:
         if self.windows is not None:
             self._attention = asyncio.Event()
             self.windows.start(lambda: owner.call_soon_threadsafe(self._attention.set), self._available)
+            self.windows.flush = self._flush_filtered
         self.main_runtime.start(gate)
         if self.windows is not None:
             self._workers.append(owner.create_task(self._attend(), name='zb-windows',
@@ -322,6 +332,9 @@ class Loop:
             self._gate.revoke(token)
             raise
         if result.accepted:
+            if self.windows is not None:
+                with self._filter_done:
+                    self._filtering[item_id] = where
             self._tokens[item_id] = token
             self._accepted[item_id] = (time.monotonic(),
                                        bool(incoming.get('at_me')) or not bool(incoming.get('是群')))
@@ -726,6 +739,25 @@ class Loop:
         self._received_events.pop(item_id, None)
         self._credentials.pop(item_id, None)
         self._accepted.pop(item_id, None)
+        if self.windows is not None:
+            with self._filter_done:
+                self._filtering.pop(item_id, None)
+                self._expedite.discard(item_id)
+                self._filter_done.notify_all()
+
+    def _flush_filtered(self, addresses):
+        """只催本次核对时已接收的行。等原 worker 完成过滤/落库，不追赶后续流量。"""
+        with self._filter_done:
+            batch = {key for key, where in self._filtering.items() if where in addresses}
+            if not batch:
+                return True
+            self._expedite.update(batch)
+            self._owner.call_soon_threadsafe(self._wake.set)
+            # 直接在宿主线程操作收件箱的调用者不能等待自己的事件循环。
+            if self._owner.is_running() and threading.get_ident() == self._owner_thread:
+                return False
+            self._filter_done.wait_for(lambda: batch.isdisjoint(self._filtering), timeout=.35)
+            return not any(where in addresses for where in self._filtering.values())
 
     def _debounce_seconds(self) -> float:
         try:
@@ -751,6 +783,10 @@ class Loop:
         self._debounce_last[where] = item_id
 
     def _ready_now(self, chat_key: str, head) -> bool:
+        if self.windows is not None:
+            with self._filter_done:
+                if head.message_id in self._expedite:
+                    return True
         if chat_key.startswith('group:'):
             from . import free_activity
 
@@ -1093,11 +1129,7 @@ class Loop:
         if any(not task.done() for task in (*self._workers, *self._tasks)):
             cancelled = self._queue.close(clear_pending=True).cancelled
             for item in cancelled:
-                self._gate.revoke(self._tokens.pop(item.message_id))
-                self._credentials.pop(item.message_id, None)
-                self._received.pop(item.message_id, None)
-                self._received_events.pop(item.message_id, None)
-                self._accepted.pop(item.message_id, None)
+                self._forget(item.message_id)
                 self._count(item.reason)
             for token in self._tokens.values():
                 self._gate.revoke(token)
@@ -1861,6 +1893,14 @@ def speak_sync(where_key: str, text: str, *, split: bool = True, reply_to: str =
         if not _can_speak(where_key):
             sent.status = "blocked"
             break
+        if i == 0 and not local:
+            # 限流、拆句、润色期间也可能来信。一旦提交过第一段就只认原发送回执。
+            from .chat_windows import before_first_segment
+            reason = before_first_segment(where_key)
+            if reason:
+                sent.refresh_reason = reason
+                sent.status = 'blocked'
+                return sent
         ref = str(reply_to or "").strip() if i == 0 else ""
         at = mentions if i == 0 else ()
         display = "".join(f"@{uid} " for uid in at) + part["text"]

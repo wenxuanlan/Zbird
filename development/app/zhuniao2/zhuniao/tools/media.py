@@ -537,7 +537,7 @@ def face_stats() -> dict[str, Any]:
 
 @register(
     "recent_chat",
-    "查看最近聊天，默认完整回看。指定 QQ 会话可用 delta=true 只看本次工作中未展示的行、实际发言和处理状态变化。"
+    "定向查看 QQ 后，本次决策会补同址新消息。默认完整回看，delta=true 只看未展示的行、实际发言和处理状态变化。"
     "完整读到的定向文字才记为已看，不等于已处理，不改变发言目标。跨会话总览只作预览。需附件或登记委托时优先用 chat_inbox.read 取完整来信；unfinished 查未结算。",
     [Param("where", "string", "哪个会话（空=全部）"),
      Param("limit", "int", "最近几条（1–80）", default=20),
@@ -583,6 +583,8 @@ def _message_row(where, row_id):
 
 def _message_receipt(where, result, reference, mentions):
     """模型看到短回执；已确认的实际正文交给原有回合记忆和目标会话。"""
+    if result.get("error_code") == "chat_refresh_required" and not result.get("emitted"):
+        return result  # 首段未提交，没有交付回执。
     status = result.get("status")
     confirmed = status == "confirmed" and result.get("ok") is True
     if not confirmed and (status not in ("blocked", "not_sent", "rejected", "unknown")
