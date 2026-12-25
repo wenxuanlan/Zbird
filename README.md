@@ -1,8 +1,8 @@
 # Zbird
 
-> **[2.6 开发源码](development/README.md)** · [工具审查](development/docs/竹鸟2.6工具审查.md) · [下载 2.5.0 源码版](https://github.com/wenxuanlan/Zbird/releases/tag/v2.5.0)
+> **[下载 2.6.0 源码版](https://github.com/wenxuanlan/Zbird/releases/tag/v2.6.0)** · [阅读与验证](development/README.md) · [工具审查](development/docs/竹鸟2.6工具审查.md) · [历史版本 2.5.0](https://github.com/wenxuanlan/Zbird/releases/tag/v2.5.0)
 >
-> 当前代码在 `development/`。下文和根目录的 Windows 脚本只适用于历史 2.1 工程，请勿混装。
+> 当前代码在 `development/`。请下载发布页的 `Zbird-2.6.0-source.zip`，不是 Windows 安装包。下文和根目录的 Windows 脚本只适用于历史 2.1 工程，请勿混装。
 
 ## 历史版本 2.1
 
