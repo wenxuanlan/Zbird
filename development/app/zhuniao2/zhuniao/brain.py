@@ -2699,6 +2699,18 @@ class MainSession:
         self._engine = _MainEngine(session=self)
         self._deferred_settled = []
 
+    def clear_context(self, expected_revision: int) -> dict[str, int]:
+        """Called between inputs by MainRuntime. New submissions stay in the inbox."""
+        from . import work_context
+
+        engine, process = _MainEngine(session=self), ProcessState()
+        result = work_context.clear_shared(expected_revision)
+        old, self._engine = self._engine, engine
+        self.process = process
+        _LATEST_METRICS.clear()
+        old.close()
+        return result
+
     def submit(self, user_text: str, *, context: execution.ExecutionContext,
                event_id: str | None = None, bindings: Context | None = None, **kwargs) -> str:
         if not isinstance(user_text, str) or not isinstance(context, execution.ExecutionContext):

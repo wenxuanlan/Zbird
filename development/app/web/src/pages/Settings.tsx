@@ -467,7 +467,7 @@ export default function Settings({ target }: { target?: string } = {}) {
   );
 }
 
-type RuntimeAction = 'window' | 'archive-preference' | 'archive' | 'confirm-unknown';
+type RuntimeAction = 'window' | 'archive-preference' | 'archive' | 'clear' | 'confirm-unknown';
 
 const budgetRoute = (live: 设置 | null) => live?.capacity?.route_id as string | undefined;
 const manualText = (value: unknown) => Number.isInteger(value) && Number(value) >= 0 ? String(value) : '';
@@ -482,6 +482,9 @@ export function runtimeRequest(action: RuntimeAction, value: string, live: 设�
     return { path: '/work-scene/context/archive-preference', body: { keep_last: Number(value) } };
   if (action === 'archive' && context && Number.isSafeInteger(context.revision) && context.revision >= 0 && /^\d+$/.test(value) && Number(value) >= 2 && Number(value) <= 200)
     return { path: '/work-scene/context/archive', body: { expected_revision: context.revision, keep_last: Number(value), summary: '' } };
+  if (action === 'clear' && context && Number.isSafeInteger(context.revision) && context.revision >= 0
+    && Number.isSafeInteger(context.message_count) && (context.message_count > 0 || context.has_summary === true))
+    return { path: '/work-scene/context/clear', body: { expected_revision: context.revision, confirm: true } };
   if (action === 'confirm-unknown' && live?.activity?.autonomy?.phase === 'unknown')
     return { path: '/free-activity/confirm-unknown', body: { confirm: true } };
   return null;
@@ -489,7 +492,7 @@ export function runtimeRequest(action: RuntimeAction, value: string, live: 设�
 
 export function runtimeError(error: unknown): string {
   const text = errText(error);
-  return `${text}${/版本冲突|revision|409/i.test(text) ? '；请手动刷新并核对最新上下文后再归档。' : '；请核对实际状态后再操作。'}失败不会自动重试。`;
+  return `${text}${/版本冲突|revision|409/i.test(text) ? '；请手动刷新并核对最新上下文后再操作。' : '；请核对实际状态后再操作。'}失败不会自动重试。`;
 }
 
 export function RuntimeSettings() {
@@ -512,7 +515,7 @@ export function RuntimeSettings() {
   const read = async () => {
     const results = await Promise.allSettled([
       api.get<设置>('/work-scene/status'), api.get<设置>('/work-scene/permissions'),
-      api.get<设置>('/work-scene/context'), api.get<设置>('/subagents'),
+      api.get<设置>('/work-scene/context?overview=true'), api.get<设置>('/subagents'),
     ]);
     if (!mounted.current) return;
     const value = (i: number) => results[i].status === 'fulfilled' ? results[i].value : null;
@@ -545,6 +548,9 @@ export function RuntimeSettings() {
     if (pending.current) return;
     const req = request(action, value);
     if (!req) return;
+    if (action === 'clear' && !window.confirm(
+      `清空模型当前的 ${context?.message_count} 条上下文记录和摘要？\n\n本次不归档，清空后无法撤销。聊天记录、长期记忆、任务和已有归档都会保留。`
+    )) return;
     if (action === 'window' && !draftRoute) setDraftRoute({ id: budgetRoute(live) });
     if (action === 'window') setWindowError('');
     pending.current = true; setBusy(true); setNotice(''); setError('');
@@ -552,6 +558,18 @@ export function RuntimeSettings() {
       if (action === 'archive') req.body.operation_id = crypto.randomUUID();
       const result = await api.post<设置>(req.path, req.body);
       if (!mounted.current) return;
+      if (action === 'clear') {
+        if (result.revision !== req.body.expected_revision + 1 || result.message_count !== 0)
+          throw new Error('清空回执不完整，请刷新运行设置核对');
+        const latest = (await read())?.context;
+        if (!mounted.current) return;
+        if (!latest || !Number.isSafeInteger(latest.revision) || latest.revision < result.revision
+          || (latest.revision === result.revision && (latest.message_count !== 0 || latest.has_summary)))
+          throw new Error('已收到清空回执，但无法核对最新状态，请刷新运行设置');
+        setNotice(latest.revision === result.revision ? '已清空模型当前上下文。新请求仍会加载人格和工具。'
+          : '已清空，随后上下文又有更新。未清除新内容。');
+        return;
+      }
       if (action === 'window') {
         if (result.manual_window !== Number(value) || result.route_id !== req.body.expected_route)
           throw new Error('窗口写入响应未确认原路由和所选值，请手动刷新核对');
@@ -586,7 +604,7 @@ export function RuntimeSettings() {
         if (action === 'window') setWindowError(errText(e) + ' 窗口草稿已保留，请点击「刷新运行设置」核对。失败不会自动重试。');
         else setError(runtimeError(e));
         // 写结果未知或冲突时先关闭对应入口；必须手动刷新核对，不能沿用旧快照重试。
-        if (action === 'archive' || action === 'archive-preference') setContext(null);
+        if (action === 'archive' || action === 'archive-preference' || action === 'clear') setContext(null);
         else setLive(null);
       }
     } finally { pending.current = false; if (mounted.current) setBusy(false); }
@@ -600,7 +618,12 @@ export function RuntimeSettings() {
   const states: Record<string, string> = { stopping: '停止中', still: '自主已静止', running: '自主运行中', waiting: '等待' };
   return <>
     <p className="text-mute">全局共享设置，不代表某个工作或会话。进入时读取一次；可手动刷新，写成功后重读。{updated ? `最近读取 ${ts(updated)}` : '尚未读到状态'}</p>
-    <Btn disabled={busy} onClick={() => void refresh()}>{busy ? '处理中…' : '刷新运行设置'}</Btn>
+    <div className="flex flex-wrap items-center gap-3">
+      <Btn disabled={busy} onClick={() => void refresh()}>{busy ? '处理中…' : '刷新运行设置'}</Btn>
+      <span>当前上下文 {metric(context?.message_count)} 条</span>
+      <Btn kind="danger" disabled={busy || !request('clear')} onClick={() => void write('clear')}>清空当前上下文</Btn>
+    </div>
+    <p className="text-mute">清空不留摘要，不影响聊天记录、长期记忆、任务和已有归档。正在处理的请求不会被中断，请在本轮结束后操作。</p>
     {error && <Err msg={error} />}{notice && <p role="status">{notice}</p>}
     <Card title="全局自主状态 / 共享上下文">
       <p>{states[activity.autonomous_state] ?? '自主状态未知'} · 目标：{activity.autonomy?.goal || '未提供'} · 阶段：{activity.autonomy?.phase ?? '未知'}</p>

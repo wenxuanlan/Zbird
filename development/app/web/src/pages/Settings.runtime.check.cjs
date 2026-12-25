@@ -7,6 +7,7 @@ const source = fs.readFileSync(path.join(__dirname, 'Settings.tsx'), 'utf8');
 const calls = [], slots = [], effects = [];
 let cursor = 0, failPost = false, failRead = false, tree, manual = 64000, keepLast = 12;
 let route, ackRoute, afterRoute;
+let count = 4, revision = 8;
 const conflict = '输出预留 999999 token 超过当前模型窗口 850000 token。';
 let failPut = true;
 const api = {
@@ -21,7 +22,7 @@ const api = {
     if (url === '/settings') return { 竹鸟配置: { llm_max_tokens: 2048 } };
     return url.endsWith('/status') ? { activity: { autonomy: { phase: 'unknown' } }, capacity: { manual_window: manual, window: 32000, route_id: route, hint_percent: 77, target_percent: 61 } }
       : url.endsWith('/permissions') ? { mode: 'danger-full-access', all_tools_open: true, workspace: 'fixture-workspace', command_backend: 'current-windows-account', file_boundary: 'controlled-workspace-tools', os_sandbox: false }
-      : url.endsWith('/context') ? { revision: 8, messages: [], archive_keep_last: keepLast, archives: [
+      : url.endsWith('/context?overview=true') ? { revision, message_count: count, archive_keep_last: keepLast, archives: [
         { id: 'old', count: 9 }, { id: 'fold', count: 4, budget: { trigger: 'after_hint', input_actual: 22777, next_input_actual: 18333, next_cached_actual: 0 } }
       ] } : { 活: [] };
   },
@@ -35,6 +36,11 @@ const api = {
       return { manual_window: manual, window: 32000, route_id };
     }
     if (url.endsWith('/archive-preference')) { keepLast = body.keep_last; return { archive_keep_last: keepLast }; }
+    if (url.endsWith('/context/clear')) {
+      assert.deepEqual(body, { expected_revision: revision, confirm: true });
+      count = 0;
+      return { revision: ++revision, message_count: 0 };
+    }
     assert.ok(!url.endsWith('/permissions'), 'permissions endpoint is GET-only');
     return { revision: 9, archive_id: 'a1', archives: [{ id: 'a1', count: 5 }], messages: [{ role: 'system' }, { role: 'user' }] };
   },
@@ -57,6 +63,7 @@ new Function('exports', 'require', 'module', output.outputText)(mod.exports, id 
   if (id === '../lib/daily-windows') return {};
   if (id === './ModelProfiles') return { ModelProfiles: () => null };
   if (id === './EmbeddingSettings') return { EmbeddingSettings: () => null };
+  if (id === './ContextLinks') return { default: () => null };
   throw Error(`Unexpected import: ${id}`);
 }, mod);
 const { runtimeRequest: req, RuntimeSettings, runtimeError } = mod.exports;
@@ -82,7 +89,7 @@ async function settle() { for (let i = 0; i < 12; i++) await Promise.resolve(); 
   assert.equal(calls.length, 0, 'render must not issue writes/reads before mount');
   const cleanup = effects[0]();
   await settle();
-  assert.deepEqual(calls.map(c => c[1]), ['/work-scene/status', '/work-scene/permissions', '/work-scene/context', '/subagents']);
+  assert.deepEqual(calls.map(c => c[1]), ['/work-scene/status', '/work-scene/permissions', '/work-scene/context?overview=true', '/subagents']);
   assert.equal(nodes().find(n => n.type === 'Select'), undefined);
   assert.equal(button('应用权限档位'), undefined);
   assert.ok(JSON.stringify(tree).includes('全部工具统一开放'));
@@ -189,6 +196,26 @@ async function settle() { for (let i = 0; i < 12; i++) await Promise.resolve(); 
   failPost = false; button('刷新运行设置').props.onClick(); await settle();
   assert.equal(windowInput().props.value, '1024');
   assert.doesNotMatch(JSON.stringify(tree), /不足以容纳/);
+  const clear = () => button('清空当前上下文');
+  calls.length = 0;
+  global.window = { confirm: message => { assert.match(message, /4 条/); return false; } };
+  clear().props.onClick(); await settle();
+  assert.deepEqual(calls, [], '取消不发送清空请求');
+  window.confirm = () => true;
+  failPost = true;
+  clear().props.onClick(); await settle();
+  assert.deepEqual(calls, [['POST', '/work-scene/context/clear', { expected_revision: 8, confirm: true }]]);
+  assert(clear().props.disabled, '版本冲突后不能用旧快照重试');
+  failPost = false; button('刷新运行设置').props.onClick(); await settle();
+  calls.length = 0;
+  clear().props.onClick(); clear().props.onClick(); await settle();
+  assert.deepEqual(calls.filter(c => c[0] === 'POST'), [['POST', '/work-scene/context/clear', { expected_revision: 8, confirm: true }]]);
+  assert.equal(calls.filter(c => c[0] === 'GET').length, 4);
+  assert.match(JSON.stringify(tree), /已清空/);
+  assert(clear().props.disabled, '为空时不重复提交');
+  assert.equal(keepLast, 150);
+  delete global.window;
+  console.log('PASS 上下文清空的确认、取消、防重复、冲突和重读');
   cleanupAgain();
   const runtimeSource = source.slice(source.indexOf('export function RuntimeSettings()'), source.indexOf('const DEFAULTS_ORDER'));
   assert.doesNotMatch(runtimeSource, /setInterval|setTimeout|\/authorization|\/runs|\/settings['"]/);

@@ -75,6 +75,7 @@ BUSINESS_ROUTES = frozenset({
     ('POST', '/api/zb/work-scene/authorization/{grant_id}/revoke'),
     ('POST', '/api/zb/work-scene/runs'),
     ('POST', '/api/zb/work-scene/runs/{run_id}/stop'),
+    ('POST', '/api/zb/work-scene/context/clear'),
     # 上下文联想词只读目录和来源：仍需主人手动准入；源码端点不接收任意路径。
     ('GET', '/api/zb/work-scene/context-associations'),
     ('GET', '/api/zb/work-scene/context-associations/{association_id}/source'),

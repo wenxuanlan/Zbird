@@ -629,6 +629,34 @@ def load_shared() -> dict[str, Any]:
     return load(SHARED_OWNER, SHARED_SESSION)
 
 
+def shared_overview() -> dict[str, Any]:
+    """Runtime settings need the revision and counts, not a copy of the transcript."""
+    with db.ro() as conn:
+        conn.execute("BEGIN")
+        head = _read_head(conn, _SHARED_KEY)
+        if "generation" in head:
+            count = conn.execute(
+                "SELECT COALESCE(SUM(json_array_length(messages)),0) FROM shared_context_segments "
+                "WHERE revision BETWEEN ? AND ?", (head["first_revision"], head["revision"])
+            ).fetchone()[0]
+        else:
+            count = len(head["messages"])
+        archives = _public({**head, "messages": [], "archives": head["archives"][-5:]})["archives"]
+        return {"revision": head["revision"], "message_count": count, "archives": archives,
+                "has_summary": bool(head["summary"])}
+
+
+def clear_shared(expected_revision: int) -> dict[str, int]:
+    """Replace only the active generation. Keep archives and idempotent event receipts."""
+    expected = _revision(expected_revision)
+    with db.tx() as conn:
+        head = _read_head(conn, _SHARED_KEY)
+        _check(head, expected)
+        head.update(revision=expected + 1, messages=[], summary="")
+        _write_state(conn, _SHARED_KEY, head)
+    return {"revision": expected + 1, "message_count": 0}
+
+
 def save_shared(messages: list[dict], expected_revision: int) -> int:
     clean = [m for m in messages if m.get("role") != "system" and not m.get("_transient")]
     try:

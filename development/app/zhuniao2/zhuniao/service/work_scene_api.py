@@ -92,11 +92,29 @@ def _wake() -> None:
 
 
 @router.get("/context")
-def context_get() -> dict[str, Any]:
+def context_get(overview: bool = False) -> dict[str, Any]:
     from .. import work_context
     _master()
     from ..config import get_config
-    return {**work_context.load_shared(), "archive_keep_last": get_config().get("context_archive_keep_last")}
+    state = work_context.shared_overview() if overview else work_context.load_shared()
+    return {**state, "archive_keep_last": get_config().get("context_archive_keep_last")}
+
+
+@router.post("/context/clear")
+async def context_clear(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    from .. import main_runtime, work_context
+    from .manual import current_manual_owner, run_manual_sync
+
+    await run_manual_sync(_master)
+    _body(body, ("confirm", "expected_revision"))
+    revision = body.get("expected_revision")
+    if body.get("confirm") is not True or type(revision) is not int or revision < 0:
+        raise HTTPException(status_code=400, detail="请确认清空并提供当前上下文版本。")
+    runtime = current_manual_owner().turn_loop.main_runtime
+    try:
+        return await runtime.clear_context(revision)
+    except (work_context.Conflict, main_runtime.ContextBusy) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 _ASSOCIATION_TEXT_SUFFIXES = frozenset({

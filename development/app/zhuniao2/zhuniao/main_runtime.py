@@ -65,6 +65,10 @@ class _Pending:
             self.token.gate.revoke(self.token)
 
 
+class ContextBusy(RuntimeError):
+    """The current input still owns model, tool or delivery state."""
+
+
 class MainRuntime:
     def __init__(self, session_factory=None, *, windows=None):
         self.windows = windows
@@ -73,6 +77,7 @@ class MainRuntime:
         self._tracker = ThreadTracker()
         self._pending = {}
         self._waiting = ()
+        self._clearing = None
         self._accepting = self._advancing = self._completing = False
         self._gate = None
         self._closed = False
@@ -103,6 +108,18 @@ class MainRuntime:
     def _owner(self):
         if asyncio.get_running_loop() is not self._loop:
             raise RuntimeError('main runtime requires its owner loop')
+
+    async def clear_context(self, expected_revision: int):
+        """Reserve an idle boundary before offloading SQLite. Never cancel or replay a job."""
+        self._owner()
+        if not self._accepting or self._clearing is not None or self._pending or self._advancing or self._completing:
+            raise ContextBusy("主过程仍有请求、工具或回执待处理，请等本轮结束后再清空。")
+        done = self._clearing = asyncio.Event()
+        try:
+            return await self._tracker.run(self._session.clear_context, expected_revision)
+        finally:
+            self._clearing = None
+            done.set()
 
     def activity_available(self):
         # 已请求的材料准备及交付也是忙碌；后台取材暂歇不占主驱动。
@@ -237,6 +254,10 @@ class MainRuntime:
         try:
             while self._accepting:
                 await self._wait_for_work()
+                # submit() can enqueue during a clear, but neither advance nor close
+                # may touch the old engine while the worker replaces it.
+                while self._clearing is not None:
+                    await self._clearing.wait()
                 while self._accepting:
                     self._wake.clear()  # New submissions during advance must remain visible.
                     self._advancing = True

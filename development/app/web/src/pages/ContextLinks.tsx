@@ -298,6 +298,7 @@ export default function ContextLinks({ mode = 'context' }: { mode?: 'context' | 
       {mode !== 'index' && <Tag>{messages.length} 条上下文记录</Tag>}
       <Tag>{associations.length} 个词条</Tag>
       {mode !== 'index' && <Tag tone="leaf">{matchCount} 处可点联想</Tag>}
+      {mode !== 'index' && <a className="text-sm" href="#settings?section=runtime">管理或清空上下文 →</a>}
     </div>
 
     {!loading && !error && <section className="context-links-index" aria-label="联想词索引">
