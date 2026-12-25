@@ -692,6 +692,19 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_intention_pending ON intention_events(status,scope,due_ms,event_id)",
     "CREATE INDEX IF NOT EXISTS idx_intention_batch ON intention_events(batch_id,status)",
     "CREATE INDEX IF NOT EXISTS idx_intention_recent ON intention_events(id,due_ms DESC)",
+    # 同一批可有两个阅读主题；提醒交模与阅读结果是不同事实，不存正文。
+    """
+    CREATE TABLE IF NOT EXISTS routine_runs (
+        event_id TEXT PRIMARY KEY REFERENCES intention_events(event_id),
+        batch_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        ts_ms INTEGER NOT NULL,
+        remaining INTEGER,
+        changes INTEGER,
+        shared INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_intention_routine_batch ON routine_runs(batch_id,status)",
     # 仅在明确关联汇报时登记。进程中断留下的 sending 也是未确认，不能自动重发。
     """
     CREATE TABLE IF NOT EXISTS commitment_reports (

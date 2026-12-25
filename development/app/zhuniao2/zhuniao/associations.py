@@ -19,6 +19,7 @@ MAX_EXPLANATION = 1600
 MAX_LIST = 500
 MAX_MATCHES = 8
 KINDS = ("glossary", "memory_index", "source_link")
+_INDEX_FIELDS = "id, revision, kind, term, aliases_json"
 _REPARSE_POINT = 0x400
 
 
@@ -151,14 +152,28 @@ def _clean_aliases(value: Any, term: str) -> list[str]:
     return result
 
 
-def _unique_terms(conn: Any, record_id: str, term: str, aliases: list[str]) -> None:
-    wanted = {x.casefold() for x in (term, *aliases)}
-    for row in conn.execute("SELECT id, term, aliases_json FROM association_words"):
-        if str(row["id"]) == record_id:
+def _word_owner(conn: Any, wanted: set[str], exclude_id: str = "") -> dict[str, Any] | None:
+    """查重与保存共用完整词的 Unicode casefold 比较，不按正文片段匹配。"""
+    for row in conn.execute(f"SELECT {_INDEX_FIELDS} FROM association_words"):
+        if row["id"] == exclude_id:
             continue
-        existing = [row["term"], *json.loads(row["aliases_json"])]
-        if wanted.intersection(x.casefold() for x in existing):
-            raise AssociationError("这个主词或别名已经由另一条联想词占用。")
+        aliases = json.loads(row["aliases_json"])
+        if row["term"].casefold() in wanted or any(alias.casefold() in wanted for alias in aliases):
+            return _record(row)
+    return None
+
+
+def _unique_terms(conn: Any, record_id: str, term: str, aliases: list[str]) -> None:
+    if _word_owner(conn, {x.casefold() for x in (term, *aliases)}, record_id):
+        raise AssociationError("这个主词或别名已经由另一条联想词占用。")
+
+
+def search_records(query: str) -> list[dict[str, Any]]:
+    """主词和别名共用唯一命名空间。只查目录，不接触来源。"""
+    word = _clean_text(query, "query", MAX_TERM)
+    with db.ro() as conn:
+        owner = _word_owner(conn, {word.casefold()})
+    return [owner] if owner else []
 
 
 def save_record(
@@ -240,9 +255,9 @@ def save_record(
             )
             if conn.execute("SELECT changes()").fetchone()[0] != 1:
                 raise Conflict("联想词版本已变化，请先 get 读取最新内容。")
-    saved = db.one("SELECT * FROM association_words WHERE id=?", (ident,))
-    assert saved is not None
-    return _record(saved)
+        # 回执只证明本次提交，不能在锁释放后读到下一次修订或删除。
+        saved = conn.execute("SELECT * FROM association_words WHERE id=?", (ident,)).fetchone()
+        return _record(saved)
 
 
 def get_record(record_id: Any) -> dict[str, Any] | None:
@@ -251,11 +266,26 @@ def get_record(record_id: Any) -> dict[str, Any] | None:
     return _record(row) if row else None
 
 
-def list_records(limit: int = MAX_LIST) -> list[dict[str, Any]]:
+def _check_limit(limit: int) -> None:
     if type(limit) is not int or not 1 <= limit <= MAX_LIST:
         raise AssociationError(f"limit 必须是 1..{MAX_LIST} 的整数。")
+
+
+def list_records(limit: int = MAX_LIST) -> list[dict[str, Any]]:
+    _check_limit(limit)
     found = db.rows("SELECT * FROM association_words ORDER BY updated_ms DESC, id LIMIT ?", (limit,))
     return [_record(row) for row in found]
+
+
+def scan_records(*, cursor: str = "", limit: int = 100) -> dict[str, Any]:
+    """按稳定 id 续读。游标是上一页末项的排他边界，修订或删除该项不影响续页。"""
+    _check_limit(limit)
+    if type(cursor) is not str or len(cursor) > 80 or cursor != cursor.strip():
+        raise AssociationError("cursor 请原样传入上一页的 next_cursor，首次留空。")
+    rows = db.rows(f"SELECT {_INDEX_FIELDS} FROM association_words WHERE id>? ORDER BY id LIMIT ?",
+                   (cursor, limit + 1))
+    items = [_record(row) for row in rows[:limit]]
+    return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
 
 
 def delete_record(record_id: Any, expected_revision: Any) -> bool:

@@ -22,6 +22,8 @@ from .textutil import now_ms, truncate
 # 段落切分点：句末标点 + 换行；逗号只在过长时才切
 _SPLIT_HARD = re.compile(r"(?<=[。！？!?…~～\n])")
 _SPLIT_SOFT = re.compile(r"(?<=[，,、;；])")
+_QUOTES = {"“": "”", "‘": "’", "「": "」", "『": "』", '"': '"', "'": "'",
+           "（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
 
 _rand: Callable[[], float] = random.random
 
@@ -79,6 +81,36 @@ def total_send_delay_ms(text: str, *, is_group: bool = False, mentioned: bool = 
 # --------------------------------------------------------------------------
 # 断句分段
 # --------------------------------------------------------------------------
+
+
+def _message_parts(text: str) -> list[str]:
+    """显式拆分优先尊重行；单行只在引号外的句末切，不补切、拼短句或改字。"""
+    if "\n" in text or "\r" in text:
+        return [line for line in text.splitlines() if line.strip()]
+
+    parts, closing = [], []
+    start = 0
+    ended = False
+    for i, char in enumerate(text):
+        if closing and char == closing[-1]:
+            closing.pop()
+            continue
+        # 连续标点和右引号随上句。英文句点不切开小数或域名。
+        if char in "。！？!?…~～" or (char == "." and (
+                ended or text.startswith("..", i) or text[i+1:i+2].isspace())):
+            ended = True
+            continue
+        if ended and char.isspace():
+            continue
+        if ended and not closing:
+            parts.append(text[start:i])
+            start = i
+        ended = False
+        if char in _QUOTES and not (char == "'" and i and text[i-1].isalnum()):
+            closing.append(_QUOTES[char])
+    if text[start:].strip():
+        parts.append(text[start:])
+    return parts
 
 
 def should_split(text: str) -> bool:
@@ -212,14 +244,18 @@ def should_send_face(context: str = "", *, where_key: str = "", p: float = 0.18)
     return _rand() < p
 
 
-def humanize_report(text: str, *, is_group: bool = False, mentioned: bool = False) -> dict[str, Any]:
+def humanize_report(text: str, *, is_group: bool = False, mentioned: bool = False,
+                    explicit_split: bool = False) -> dict[str, Any]:
     """给定一段回复，算出「怎么发」（延迟、分段），供发送端执行。"""
 
-    parts = split_reply(text, max_parts=int(get_config().get("split_max_parts"))) if should_split(text) else [text]
+    if explicit_split:
+        parts = _message_parts(text)
+    else:
+        parts = split_reply(text, max_parts=int(get_config().get("split_max_parts"))) if should_split(text) else [text]
     plan: list[dict[str, Any]] = []
     for i, part in enumerate(parts):
-        clean = messy_punctuation(part)
-        if "\n" in clean:  # 兜底：没走分段（或分段关了）时，别让一条消息里留空行
+        clean = part if explicit_split else messy_punctuation(part)
+        if not explicit_split and "\n" in clean:  # 旧自动模式才收拢空行
             clean = re.sub(r"[ \t]*\n+[ \t]*", " ", clean).strip()
         plan.append(
             {

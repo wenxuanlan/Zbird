@@ -2793,9 +2793,14 @@ class MainSession:
         if context.memory_scope == 'none':
             raise ValueError('delegated scope-none input requires an independent think lifecycle')
         batch = kwargs.get('intention_batch')
-        if batch and (not isinstance(batch, str) or context.actor != context.where_key
-                      or context.actor != 'intention:' + batch or kwargs.get('inbox_ids')):
-            raise ValueError('intention batch requires its own autonomous source')
+        if batch:
+            from . import daily_impressions, routines
+            if not isinstance(batch, str) or kwargs.get('inbox_ids'):
+                raise ValueError('intention batch requires its own autonomous source')
+            if daily_impressions.bound_batch(context, batch):
+                kwargs["checkpoint"] = routines.checkpoint(batch, kwargs.get("checkpoint"))
+            elif context.actor != context.where_key or context.actor != 'intention:' + batch:
+                raise ValueError('intention batch requires its own autonomous source')
         if bindings is not None and not isinstance(bindings, Context):
             raise TypeError('bindings must be a contextvars.Context')
         event_id = uuid.uuid4().hex if event_id is None else event_id

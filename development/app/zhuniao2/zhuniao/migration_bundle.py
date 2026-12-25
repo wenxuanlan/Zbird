@@ -53,7 +53,7 @@ face_look_gap_min face_look_per_turn task_max_steps task_step_timeout_s task_max
 filebox_max_mb phone_enabled dsh_enabled dsh_max_concurrent dsh_timeout_s anime_enabled
 anime_push_hour learn_enabled corpus_daily_cap consolidate_hour consolidate_max_turns_group
 consolidate_max_turns_private study_min_turns_private study_min_turns_group
-impression_per_person impression_per_person_master
+impression_study_hour impression_per_person impression_per_person_master
 private_reply_debounce_s private_backlog_merge_enabled private_backlog_merge_threshold
 task_max_open task_resume_min_idle_min task_max_resumes task_aging_days
 task_tool_rounds worker_tick_s worker_enabled mute_replies owner_fetch_max_mb
@@ -189,6 +189,8 @@ def _config(source, target, include_secrets, *, check_legacy=False):
     kept = {}
     numbers = _SAFE_NUMBERS | _LEGACY_NUMBERS if check_legacy else _SAFE_NUMBERS
     for key, value in values.items():
+        if key == 'impression_study_hour' and (type(value) is not int or not 0 <= value <= 23):
+            raise ValueError('Invalid impression_study_hour')
         if key in _SAFE_STRINGS and type(value) is str:
             kept[key] = value
         elif key in numbers and type(value) in (bool, int, float):
@@ -409,9 +411,10 @@ def _unpack(archive, stage, limits, check):
         check()
         if _database_info(stage / name, check) != m['databases'][name]:
             raise ValueError('Database schema/version mismatch')
-    # v3 only adds work_events.details; both versions share the media/config layout.
-    if m['databases']['data/zhuniao.db']['user_version'] not in (2, 3):
-        raise ValueError('Unsupported application schema version (expected 2 or 3)')
+    # v3 adds work_events.details; v4 adds association_words.kind and recall_query.
+    # Neither changes the media layout. Review future versions before accepting them.
+    if m['databases']['data/zhuniao.db']['user_version'] not in (2, 3, 4):
+        raise ValueError('Unsupported application schema version (expected 2, 3 or 4)')
     expected_refs = []
     with closing(sqlite3.connect((stage / 'data/zhuniao.db').as_uri() + '?mode=ro', uri=True)) as conn:
         conn.execute('PRAGMA trusted_schema=OFF')

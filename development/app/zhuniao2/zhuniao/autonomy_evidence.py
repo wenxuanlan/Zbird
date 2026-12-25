@@ -61,7 +61,7 @@ def _history(conn, key):
     events = []
     for r in conn.execute("""
             SELECT e.event_id,e.condition_id,e.status,e.disposition,e.batch_id,e.request_id,e.submitted_ms,
-                   e.scope!='' AS chat,p.status AS report_status,p.updated_ms AS report_ms,
+                   e.scope NOT IN ('','routine:daily') AS chat,p.status AS report_status,p.updated_ms AS report_ms,
                    CASE WHEN submitted_ms IS NOT NULL AND batch_id!='' AND request_id!='' THEN (
                        SELECT count(*) FROM intention_events s WHERE s.batch_id=e.batch_id AND s.request_id=e.request_id
                        AND s.status IN ('claimed','unknown','seen') AND typeof(s.submitted_ms)='integer'

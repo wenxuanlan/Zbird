@@ -11,6 +11,9 @@ from .textutil import now_ms, truncate
 
 
 STATES = ("active", "paused", "closed")
+# 稳定的内部编号与随机生成的用户意向分离；显示名、来源文字都不是识别依据。
+ROUTINE_IDS = {uuid.uuid5(uuid.NAMESPACE_URL, "urn:zbird:periodic:" + topic).hex: topic
+               for topic in ("memory", "associations")}
 LINK_KINDS = ("person", "task", "memory", "source", "space")
 CONDITION_KINDS = ("time", "person", "context", "event", "absence")
 _TEXT_FIELDS = ("title", "body", "reason", "next_thought")
@@ -184,6 +187,9 @@ def _hydrate(conn, rows):
     records = {row["id"]: dict(row, links=[], conditions=[]) for row in rows}
     if not records:
         return []
+    for key, item in records.items():
+        if key in ROUTINE_IDS:
+            item["routine"] = ROUTINE_IDS[key]
     ids = tuple(records)
     marks = ",".join("?" for _ in ids)
     for row in conn.execute(f"""
@@ -314,42 +320,55 @@ def save(record: dict, *, expected_revision: int, source: str) -> dict:
         raise ValueError("修改须携带 id")
     key = _text(record["id"], "id") if "id" in record else uuid.uuid4().hex
     with db.tx() as conn:
-        old = _get(conn, key) if "id" in record else None
-        if old and old["revision"] != expected_revision:
-            return {"conflict": True, "current": old}
-        if not old and "id" in record:
-            raise ValueError("意向不存在；新建时无需 id")
-        ts = now_ms()
-        item = {**(old or {}), **record, "id": key, "revision": expected_revision + 1,
-                "created_ms": old["created_ms"] if old else ts, "updated_ms": ts, "source": source}
-        if item.setdefault("state", "active") not in STATES:
-            raise ValueError("state 须为 active、paused 或 closed")
-        for name in _TEXT_FIELDS:
-            _text(item.setdefault(name, ""), name, required=name == "body")
-        if item.get("commitment") is None:
-            item.pop("commitment", None)
-        else:
-            item["commitment"] = _commitment(item["commitment"])
-        item["links"] = _links(item.get("links", []))
-        if "conditions" in record:
-            original = []
-            if old:
-                snapshot = conn.execute("SELECT snapshot FROM intention_versions WHERE id=? AND revision=?",
-                                        (key, expected_revision)).fetchone()[0]
-                original = json.loads(snapshot)["conditions"]
-            item["conditions"] = _conditions(record["conditions"], old["conditions"] if old else [], original)
-        item.setdefault("conditions", [])
+        return _save(conn, key, record, expected_revision, source, now_ms())
+
+
+def _save(conn, key, record, expected_revision, source, ts, *, seed=False):
+    """供内置日历初始化和普通保存共用；seed 不对外暴露。"""
+    old = _get(conn, key) if "id" in record else None
+    if old and old["revision"] != expected_revision:
+        return {"conflict": True, "current": old}
+    if not old and "id" in record and not seed:
+        raise ValueError("意向不存在；新建时无需 id")
+    item = {**(old or {}), **record, "id": key, "revision": expected_revision + 1,
+            "created_ms": old["created_ms"] if old else ts, "updated_ms": ts, "source": source}
+    if item.setdefault("state", "active") not in STATES:
+        raise ValueError("state 须为 active、paused 或 closed")
+    for name in _TEXT_FIELDS:
+        _text(item.setdefault(name, ""), name, required=name == "body")
+    if item.get("commitment") is None:
+        item.pop("commitment", None)
+    else:
+        item["commitment"] = _commitment(item["commitment"])
+    item["links"] = _links(item.get("links", []))
+    if "conditions" in record:
+        original = []
         if old:
-            updated = conn.execute("""
-                UPDATE intentions SET revision=:revision,state=:state,title=:title,body=:body,
-                    reason=:reason,next_thought=:next_thought,updated_ms=:updated_ms,source=:source
-                WHERE id=:id AND revision=:expected""", dict(item, expected=expected_revision))
-            if updated.rowcount != 1:
-                return {"conflict": True, "current": _get(conn, key)}
-        else:
-            conn.execute("""
-                INSERT INTO intentions(id,revision,state,title,body,reason,next_thought,created_ms,updated_ms,source)
-                VALUES(:id,:revision,:state,:title,:body,:reason,:next_thought,:created_ms,:updated_ms,:source)""",
-                item)
-        _write_version(conn, old, item)
-        return item
+            snapshot = conn.execute("SELECT snapshot FROM intention_versions WHERE id=? AND revision=?",
+                                    (key, expected_revision)).fetchone()[0]
+            original = json.loads(snapshot)["conditions"]
+        item["conditions"] = _conditions(record["conditions"], old["conditions"] if old else [], original)
+    item.setdefault("conditions", [])
+    if key in ROUTINE_IDS:
+        item["routine"] = ROUTINE_IDS[key]
+        rules = item["conditions"]
+        if (item.get("commitment") or len(rules) != 1 or rules[0]["kind"] != "time"
+                or not rules[0]["spec"].get("repeat")):
+            raise ValueError("内置整理只用一条日历重复时间，不绑定反馈约定；可改期、暂停或结束。")
+        if old and not seed and not same_condition(old["conditions"][0], rules[0]):
+            # 主动改期后不再跟随全局默认整点。标题和开关修订不影响继承关系。
+            conn.execute("DELETE FROM meta WHERE key=?", ("routine_default:" + key,))
+    if old:
+        updated = conn.execute("""
+            UPDATE intentions SET revision=:revision,state=:state,title=:title,body=:body,
+                reason=:reason,next_thought=:next_thought,updated_ms=:updated_ms,source=:source
+            WHERE id=:id AND revision=:expected""", dict(item, expected=expected_revision))
+        if updated.rowcount != 1:
+            return {"conflict": True, "current": _get(conn, key)}
+    else:
+        conn.execute("""
+            INSERT INTO intentions(id,revision,state,title,body,reason,next_thought,created_ms,updated_ms,source)
+            VALUES(:id,:revision,:state,:title,:body,:reason,:next_thought,:created_ms,:updated_ms,:source)""",
+            item)
+    _write_version(conn, old, item)
+    return item

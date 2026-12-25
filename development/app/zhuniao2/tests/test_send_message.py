@@ -14,8 +14,7 @@ from test_chat_windows import host, reply, wait_for
 from test_daily_impressions_runtime import reply as tool_reply
 
 
-@pytest.fixture
-def gateway(zb_db, monkeypatch):
+def _gateway(monkeypatch):
     config.patch_config(dict(send_min_gap_ms=0, master_id='42'), persist=False)
     for attr in ('_send_times', '_send_pending', '_last_send'):
         monkeypatch.setattr(humanize, attr, {})
@@ -27,7 +26,6 @@ def gateway(zb_db, monkeypatch):
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: response)
     monkeypatch.setattr(qq, '_sync_transport', lambda: nullcontext(SimpleNamespace(post=post)))
     monkeypatch.setattr(plugins, 'run_reply_polish', lambda w,t: '改写'+t)
-    monkeypatch.setattr(humanize, 'humanize_report', lambda *a,**k: dict(parts=[{'text':'一'},{'text':'二'},{'text':'三'}]))
     spec = TOOLS['send_message']
     def invoke(source='group:51', **args):
         ctx = ExecutionContext('42', source, {'send_message':spec})
@@ -38,6 +36,146 @@ def gateway(zb_db, monkeypatch):
         finally:
             qq._cv_where.reset(key)
     return SimpleNamespace(calls=calls, replies=replies, send=invoke)
+
+
+@pytest.fixture
+def gateway(zb_db, monkeypatch):
+    # Existing transport/commitment tests supply a fixed three-part plan.
+    monkeypatch.setattr(humanize, 'humanize_report', lambda *a,**k: dict(parts=[{'text':'一'},{'text':'二'},{'text':'三'}]))
+    return _gateway(monkeypatch)
+
+
+@pytest.fixture
+def wire(zb_db, monkeypatch):
+    """Use the actual splitter, timing policy, gateway quota and ledger on a synthetic clock."""
+    stub = _gateway(monkeypatch)
+    config.patch_config(dict(split_reply_enabled=True, split_max_parts=2, humanize_enabled=False,
+                             send_min_gap_ms=1250, send_rate_group=2), persist=False)
+    monkeypatch.setattr(humanize, '_rand', lambda: 0.0)
+    stub.now = 0.0
+    stub.posted = []
+
+    def sleep(seconds):
+        stub.now += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: stub.now, time=loop.time.time, sleep=sleep)
+    for module in (humanize, loop, qq):
+        monkeypatch.setattr(module, 'time', clock)
+    monkeypatch.setattr(plugins, 'run_on_outgoing',
+                        lambda w, t: stub.posted.append((stub.now, w, t)))
+    return stub
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_chosen_lines_override_automatic_split_settings_and_wait_for_quota(wire, enabled):
+    config.patch_config(dict(split_reply_enabled=enabled), persist=False)
+    body = '好。\r\n她说：“走吧！”再见。\n\n    第三行……\n最后一行。'
+    expected = ['好。', '她说：“走吧！”再见。', '    第三行……', '最后一行。']
+    result = wire.send(where='group:51', text=body, split=True)
+    assert result['ok'] and result['payload']['已确认段'] == expected, result
+    assert wire.calls == [('send_group_msg', dict(group_id=51, message=[qq.seg_text(s)])) for s in expected]
+    assert [(w, t) for _, w, t in wire.posted] == [('group:51', s) for s in expected]
+    stamps = [stamp for stamp, _, _ in wire.posted]
+    assert all(b - a >= 1.249 for a, b in zip(stamps, stamps[1:]))
+    assert stamps[2] - stamps[0] >= 60 and stamps[3] - stamps[1] >= 60
+
+
+@pytest.mark.parametrize('parts', [
+    ['好。', '真的？！', '嗯……', '再见～'],
+    ['她说：“真的吗？！可以呀……”', '「出发！」', '回来啦。'],
+    ['等等...', '“好了！”', '就这样。'],
+    ['这段没有标点也没有换行哪怕篇幅已经超过二十四个字也不应该拦腰截开'],
+])
+def test_split_short_sentences_preserves_punctuation_and_quotes(wire, parts):
+    result = wire.send(where='private:52', text=''.join(parts), split=True)
+    assert result['ok'] and result['payload']['已确认段'] == parts, result
+    assert wire.calls == [('send_private_msg', dict(user_id=52, message=[qq.seg_text(s)])) for s in parts]
+
+
+def test_independent_default_calls_are_literal_and_polish_is_opt_in(wire, monkeypatch):
+    calls = []
+
+    def polish(where, text):
+        calls.append((where, text))
+        return '润色。\n下一句！\n结束。'
+
+    monkeypatch.setattr(plugins, 'run_reply_polish', polish)
+    bodies = ['  保留缩进。\n还有一行！\n', '第二次。', '第三次……']
+    for body in bodies:
+        assert wire.send(where='group:51', text=body)['ok']
+    assert [p['message'] for _, p in wire.calls] == [[qq.seg_text(s)] for s in bodies]
+    assert not calls and wire.posted[2][0] >= 60
+    result = wire.send(where='private:52', text='原稿。', polish=True, split=True)
+    assert calls == [('private:52', '原稿。')]
+    assert result['payload']['已确认段'] == ['润色。', '下一句！', '结束。']
+
+
+def test_real_plan_stops_and_keeps_first_receipt_on_unknown_or_revocation(wire, monkeypatch):
+    wire.replies.extend([dict(status='ok', retcode=0, data={'message_id': 31}), {}])
+    result = wire.send(where='group:51', text='第一。\n第二！\n第三？', split=True, mentions=['8'])
+    assert result['status'] == 'unknown' and result['payload']['已确认段'] == ['@8 第一。']
+    assert len(wire.calls) == 2 and wire.calls[1][1]['message'] == [qq.seg_text('第二！')]
+    assert len(wire.posted) == 1 and len(humanize._send_times['group:51']) == 2
+
+    def revoke(where, text):
+        token = loop.current_operation()
+        token.gate.revoke(token)
+
+    monkeypatch.setattr(plugins, 'run_on_outgoing', revoke)
+    result = wire.send(where='private:52', text='甲。乙。丙。', split=True)
+    assert result['status'] == 'blocked' and result['payload']['已确认段'] == ['甲。']
+    assert len(wire.calls) == 3
+
+
+@pytest.mark.parametrize('cancel', [True, False])
+def test_split_rechecks_execution_after_rate_wait(wire, monkeypatch, cancel):
+    spec = TOOLS['send_message']
+    allowed = True
+    ctx = ExecutionContext('42', 'group:51', {spec.name: spec}, permission_check=lambda _: allowed)
+    sleep = loop.time.sleep
+
+    def wait(seconds):
+        nonlocal allowed
+        sleep(seconds)
+        if wire.calls:
+            if cancel:
+                ctx.budget.cancel()
+            else:
+                allowed = False
+
+    monkeypatch.setattr(loop.time, 'sleep', wait)
+    with standalone_session():
+        result = call_spec(spec, dict(where='group:51', text='甲。\n乙！\n丙？', split=True), context=ctx)
+    assert len(wire.calls) == 1 and result['status'] == 'blocked'
+    assert result['emitted'] and result['payload']['已确认段'] == ['甲。']
+
+
+@pytest.mark.parametrize('unknown', [False, True])
+def test_one_model_turn_can_send_three_independent_messages_until_unknown(gateway, host, monkeypatch, unknown):
+    monkeypatch.setattr(loop, 'speak_sync', host.real_speak_sync)
+    where = 'group:51'
+    bodies = ['第一句！', '“第二句。”', '第三句……']
+    if unknown:
+        gateway.replies.extend([dict(status='ok', retcode=0, data={'message_id': 1}), {}])
+
+    def model(ctx, messages, **kw):
+        if ctx.where_key == chat_windows.NOTICE:
+            return reply('read', where)
+        calls = [('send_message', dict(where=where, text=text)) for text in bodies]
+        return tool_reply(calls=[*calls, ('no_reply', {})])
+
+    async def run():
+        host.model = model
+        host.turn.start(OutboundGate('service'))
+        try:
+            host.send(1, '合成来信')
+            await wait_for(lambda: db.scalar('SELECT delivery FROM chat_inbox WHERE id=1'))
+        finally:
+            await host.turn.stop()
+
+    asyncio.run(run())
+    assert db.scalar('SELECT delivery FROM chat_inbox WHERE id=1') == ('unknown' if unknown else 'confirmed')
+    assert [p['message'] for _, p in gateway.calls] == [[qq.seg_text(s)] for s in (bodies[:2] if unknown else bodies)]
 
 
 def test_update_during_polish_stops_before_first_gateway_submission(gateway, host, monkeypatch):

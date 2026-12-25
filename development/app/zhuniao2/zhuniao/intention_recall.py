@@ -51,7 +51,7 @@ def _pack(batch, rows, fits, *, current_keys=()):
         card = {"id": row["id"], "revision": row["revision"],
                 "摘要": truncate((row["title"] + " " + row["body"]).strip(), 180),
                 "依据": [[kind, truncate(ref, 320)] for kind, ref in evidence]}
-        if row["scope"] and row["occurrence_key"] not in current_keys:
+        if row["scope"] and row["scope"] != events.ROUTINE_SCOPE and row["occurrence_key"] not in current_keys:
             card["来源"] = "此前查阅时留下的线索，非本次命中"
         if row.get("terms"):
             # 同一事实的多个条件共用一张卡、一个可关联编号，不重复计成多份汇报。
@@ -79,9 +79,11 @@ def prepare(batch, where, inbox_ids, text, request, fits):
     """窗口不发起额外请求；局部查询失败也不能中止原聊天。"""
     page = None
     try:
-        if not autonomy_state.intention_enabled():
+        from . import daily_impressions, execution, routines
+        routine = bool(batch and daily_impressions.bound_batch(execution.current(), batch))
+        if not (routines.enabled() if routine else autonomy_state.intention_enabled()):
             return None
-        scope = ""
+        scope = events.ROUTINE_SCOPE if routine else ""
         current_keys = set()
         if not batch:
             if not any(m.get("role") == "user" and isinstance(m.get("content"), str)
@@ -95,6 +97,12 @@ def prepare(batch, where, inbox_ids, text, request, fits):
             return None
         rows = [row for row in events.items(batch) if row["scope"] == scope]
         page = _pack(batch, rows, fits, current_keys=current_keys)
+        if routine:
+            # 不能把未呈现的主题也算入这一次共读。
+            if not page or len(page.ids) != len(rows):
+                page = None
+                return None
+            page.routine = True
         if page:
             request.append(page.message)
             return page
@@ -125,6 +133,13 @@ class Page:
     settled: bool = False
     usage_shown: bool = False
     known_input: int = 0
+    routine: bool = False
+
+    def enabled(self):
+        if self.routine:
+            from . import routines
+            return routines.enabled()
+        return autonomy_state.intention_enabled()
 
     def cost_note(self, bill):
         """只给本批次一次可忽略的检查点提示，不触发新请求或暂停。"""
@@ -141,7 +156,7 @@ class Page:
 
     def begin(self, request):
         try:
-            self.submitted = (autonomy_state.intention_enabled()
+            self.submitted = (self.enabled()
                               and self.message == {"role": "user", "content": self.expected}
                               and any(m is self.message for m in request)
                               and events.begin(self.batch, self.ids, self.request_id))
@@ -165,7 +180,7 @@ class Page:
     def allows_followup(self, fits, extra):
         """只核验原来已交的整页；核验失败不影响普通聊天。"""
         try:
-            return autonomy_state.intention_enabled() and self.current() and fits(extra)
+            return self.enabled() and self.current() and fits(extra)
         except Exception:
             return False
 

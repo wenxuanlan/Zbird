@@ -38,6 +38,74 @@ def rows():
     return db.rows("SELECT * FROM intention_events ORDER BY due_ms,event_id")
 
 
+def test_routine_clock_collects_and_extends_only_its_scope(events, monkeypatch):
+    ordinary = make(clock(10, interval_ms=10))
+    memory = make(clock(10, interval_ms=10))
+    links = make(clock(10, interval_ms=10))
+    monkeypatch.setattr(intentions, "ROUTINE_IDS",
+                        {memory["id"]: "memory", links["id"]: "associations"}, raising=False)
+    assert events.collect_due(10) == 1
+    assert intentions.get(memory["id"])["conditions"][0]["next_due_ms"] == 10
+    assert events.collect_due(20, routines=True) == 2
+    assert intentions.get(ordinary["id"])["conditions"][0]["next_due_ms"] == 20
+    assert events.collect_due(50, routines=True) == 0
+    assert events.ROUTINE_SCOPE == "routine:daily"
+    batch = events.claim_batch(50)
+    assert [e["id"] for e in events.items(batch)] == [ordinary["id"]]
+    pending = events.items(events.claim_batch(50, scope=events.ROUTINE_SCOPE))
+    assert len(pending) == 2 and {e["id"] for e in pending} == {memory["id"], links["id"]}
+    assert all(json.loads(e["evidence_ref"])["count"] == 5 for e in pending)
+
+
+def test_clock_does_not_extend_pending_range_across_scopes(events, monkeypatch):
+    row = make(clock(10, interval_ms=10))
+    assert events.collect_due(10) == 1
+    previous, = rows()
+    # 模拟同一条件在普通范围已留下待看记录；即使时点相邻也不能串批。
+    monkeypatch.setattr(intentions, "ROUTINE_IDS", {row["id"]: "memory"})
+    assert events.collect_due(20, routines=True) == 1
+    assert events.collect_due(30, routines=True) == 0
+    old, routine = rows()
+    assert old == previous
+    assert routine["scope"] == events.ROUTINE_SCOPE and routine["due_ms"] == 20
+    assert json.loads(routine["evidence_ref"])["count"] == 2
+
+
+def test_claim_only_ids_filters_before_limit_and_keeps_facts_together(events):
+    first = make(clock(10))
+    later = make(clock(20), clock(20), clock(30))
+    assert events.collect_due(30) == 4
+    assert not events.claim_batch(30, only_ids=[])
+    assert not events.claim_batch(19, only_ids=[later["id"]])
+    batch = events.claim_batch(30, only_ids=[later["id"]], limit=1)
+    picked = events.items(batch)
+    assert len(picked) == 2 and all(e["id"] == later["id"] and e["due_ms"] == 20 for e in picked)
+    assert [e["id"] for e in events.items(events.claim_batch(30))] == [first["id"], later["id"]]
+
+
+def test_recovery_never_takes_over_the_other_clock(events):
+    scope = "routine:daily"
+    a, b, c = (make(clock(500)) for _ in range(3))
+    add(events, a, "memory", scope=scope)
+    add(events, b, "associations", scope=scope)
+    add(events, c, "chat", scope="group:8")
+    memory = events.claim_batch(100, scope=scope, only_ids={a["id"]})
+    claimed, = events.items(memory)
+    assert claimed["id"] == a["id"] and events.begin(memory, [claimed["event_id"]], "submitted")
+    other = events.claim_batch(100, scope=scope, only_ids=[b["id"]])
+    chat = events.claim_batch(100, scope="group:8")
+    events.recover()
+    assert events.items(memory) and events.items(other) and not events.items(chat)
+    chat = events.claim_batch(100, scope="group:8")
+    events.recover(routines=True)
+    events.recover(routines=True)
+    assert events.items(chat) and not events.items(memory) and not events.items(other)
+    assert {r["id"]: r["status"] for r in rows()} == {
+        a["id"]: "unknown", b["id"]: "pending", c["id"]: "claimed"}
+    assert not events.claim_batch(100, scope=scope, only_ids=[a["id"]])
+    assert events.claim_batch(100, scope=scope, only_ids=[b["id"]])
+
+
 def test_clock_reschedule_catchup_and_coverage(events):
     a = make(clock(1400))
     b = edit(a, conditions=[dict(a["conditions"][0], next_due_ms=1600)])

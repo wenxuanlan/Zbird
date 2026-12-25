@@ -722,8 +722,8 @@ const 说明: Record<string, string> = {
   typing_ms_per_char: '打字速度，毫秒/字（越大越慢）',
   typing_min_ms: '打字延迟下限（毫秒）',
   typing_max_ms: '打字延迟上限（毫秒）',
-  split_reply_enabled: '长回复是否拆成几条发',
-  split_max_parts: '一条回复最多拆几段',
+  split_reply_enabled: '旧自动回复拆分（不影响 send_message）',
+  split_max_parts: '旧自动回复最多拆几段（不限制主动发言）',
   send_min_gap_ms: '同一会话两条消息最少隔多久（毫秒）',
   send_rate_private: '私聊每分钟最多发几条',
   send_rate_group: '群聊每分钟最多发几条',
@@ -783,8 +783,8 @@ const 说明: Record<string, string> = {
   anime_push_hour: '每天几点推番（整点）',
   anime_source: '番剧数据源地址',
   // 学习
-  learn_enabled: '每日记忆整理的自动调度开关',
-  impression_study_hour: '每日记忆整理时间（本地整点）',
+  learn_enabled: '每日学习开关（记忆与联想词整理）',
+  impression_study_hour: '两项整理的默认整点（本机 0–23 时）',
   // QQ
   qq_enabled: 'QQ 直连开关',
   qq_http_port: 'OneBot/SnowLuma 的 HTTP 端口（发消息用）',
@@ -797,7 +797,7 @@ const 说明: Record<string, string> = {
   // 工作区
   workspace_dir: '所有工具的新下载与默认文件操作根目录（换盘或换目录都改这里）；各工具子目录会自动创建；修改只影响之后的操作，不会自动迁移或删除旧文件',
   // 自由活动
-  intention_wake_enabled: '意向唤醒（默认关；自约到期或事件发生可在活动时段外想起，不自动发消息）',
+  intention_wake_enabled: '普通意向唤醒（不控制内置整理；默认关，自约到期或事件发生可在活动时段外想起，不自动发消息）',
   observation_urls: '允许持续观察的公开 HTTPS 地址',
   free_activity_enabled: '自由活动时段开关（默认关；开了才会到点自己活动）',
   free_activity_windows: '每天的自由活动时段（可多段；结束早于开始=跨夜；空=不安排固定时段）',
@@ -922,6 +922,11 @@ function ConfigGroups({ 组们, 配置, 改了, serverVersion, group, onGroup, o
           return (
             <div key={组} hidden={active !== 组} className="mb-2">
               <div className="text-leaf">{组}</div>
+              {(组 === '每日记忆整理' || 组 === '署理') && <p className="my-2 text-[13px] leading-6 text-mute">
+                署理和每日学习都开启时，记忆整理与联想词整理才会自动调度，不依赖普通意向唤醒。
+                默认整点只影响未自行改期的事务。可在<a href="#intentions">想法与关注</a>分别改期、暂停或结束，
+                在<a href="#corpus">知识库</a>查看整理进度。是否写入由竹鸟决定。
+              </p>}
               {组 === '表情包' && <p className="text-[12px] text-mute">后台自动看图参数（face_look_gap_min / face_look_per_turn）已退役，不再展示；旧配置里的值仍可读取，不会自动删除或迁移。</p>}
               {keys.map((k) => (k === 'free_activity_windows'
                 ? <DailyWindowsSetting key={k} v={配置[k]} serverVersion={serverVersion} 改过={改了.includes(k)} onSave={(v) => onSave(k, v)} />

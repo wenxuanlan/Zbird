@@ -692,7 +692,8 @@ def report() -> dict[str, Any]:
         number = int(value)
         return number if low <= number <= 8_640_000_000_000_000 else None
 
-    return {"scope": "daily_memory", "hour": hour if type(hour) is int and 0 <= hour <= 23 else None,
+    from . import routines
+    return {**routines.report(), "scope": "daily_memory", "hour": hour if type(hour) is int and 0 <= hour <= 23 else None,
             "worker_enabled": worker if type(worker) is bool else None,
             "learn_enabled": learn if type(learn) is bool else None,
             "first_day": day(KEY_IMPRESSION_FIRST_DAY), "attempt_day": day(KEY_IMPRESSION_ATTEMPT_DAY),

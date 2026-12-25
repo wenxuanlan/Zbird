@@ -22,6 +22,8 @@
 {"action":"save","expected_revision":0,"record":{"body":"每天上午九点回顾我的花历","commitment":{"report":"each","to":""},"conditions":[{"kind":"time","spec":{"at":"2027-01-15T09:00:00+08:00","repeat":"daily","zone":"Asia/Shanghai"}}]}}
 ```
 
+zone 可以写具体 IANA 时区，或用 local 跟随后端本机日历；at 仍要带时区。普通到期和持续观察看意向唤醒开关。两项内置整理例外：看署理、每日学习开关和各自状态，不必开启普通唤醒。它们没有反馈约定；改成自己的周期后不再跟随默认整点。静止、结果待核实或主过程忙时不会抢占。细节见 library 的「周期整理」。
+
 repeat 可用 daily、weekly、monthly 或 month_end，按 zone 当地日历重复；每月看原日期，短月取最后一天，每月末则首次就选月底。停机错过的连续几期合为一次机会。没有 repeat 和 zone 时沿用单次或 interval_ms 固定间隔。time 不会替你抓取网页。自动比对用「登记与展开」的 event 和独立观察间隔；不要为了“每天”同时建两份提醒。
 
 不填 commitment 就是普通想法；修订时省略保留原约定，明确传 null 解除，不关闭观察。report 为 changes 时通常有变化才给线索；each 在每次成功检查后给你线索，首检建立基线不算上新。持续同一种故障不重复唤起，恢复有 recovered 标记。to 留空不推断收件人，明确约定后才填 local:desktop、private:数字 或 group:数字。保存没有发言效果，也不会扩大权限。

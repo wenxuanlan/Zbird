@@ -21,6 +21,7 @@ _WRITE_TOOL = 'impression_study_add'
 _PRODUCT_TOOL = 'daily_study_add_product'
 _CATEGORIES = ('印象', '档案', '记住', '事件', '知识', '说法')
 _SOURCE = '每日资料整理'
+_TOPIC_NAMES = {'memory': '记忆整理', 'associations': '联想词整理'}
 
 
 @dataclass
@@ -41,16 +42,31 @@ class _Study:
     page: str = ''
     added: dict[str, int] = field(default_factory=dict)
     error: str = ''
+    batch: str = ''
+    coverage_keys: tuple[str, ...] = (KEY_COVERAGE,)
 
 
 _current: ContextVar[_Study | None] = ContextVar('daily_impression_study', default=None)
 
 
-def _study(context, tool: str) -> _Study | None:
+def _bound_study(context) -> _Study | None:
     state = _current.get()
-    if state is None or context is None or (context.id, context.actor, context.where_key, context.depth) != (
-        state.context_id, ACTOR, WHERE, 0
-    ):
+    if state is None or not state.context_id or context is None:
+        return None
+    if (context.id, context.actor, context.where_key, context.depth) != (state.context_id, ACTOR, WHERE, 0):
+        return None
+    return state
+
+
+def bound_batch(context, batch: str) -> bool:
+    """仅允许本次整理宿主绑定的执行上下文携带对应周期批。"""
+    state = _bound_study(context)
+    return state is not None and bool(state.batch) and state.batch == batch
+
+
+def _study(context, tool: str) -> _Study | None:
+    state = _bound_study(context)
+    if state is None:
         return None
     from .tools import TOOLS
     spec = TOOLS.get(tool)
@@ -68,11 +84,23 @@ def current_page(context: execution.ExecutionContext) -> str:
     return state.page
 
 
-def _save_progress(state):
-    if state.automatic:
-        from .db import meta_set
-        meta_set(KEY_COVERAGE, json.dumps(dict(since=state.since_ms, until=state.until_ms,
-                                               progress=state.progress)))
+def _save_progress(state, remaining=None):
+    if not state.automatic:
+        return
+    from .db import meta_set, tx
+    coverage = dict(since=state.since_ms, until=state.until_ms, progress=state.progress)
+    if remaining is not None:
+        coverage['remaining'] = remaining
+    value = json.dumps(coverage)
+    if not state.batch:
+        meta_set(KEY_COVERAGE, value)
+        return
+    # 共读一份材料的各项进度必须同时落盘，含分片、明确跳过和早停。
+    stamp = now_ms()
+    with tx() as conn:
+        conn.executemany("""INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_ms=excluded.updated_ms""",
+                         ((key, value, stamp) for key in state.coverage_keys))
 
 
 def mark_page_submitted(context: execution.ExecutionContext) -> None:
@@ -173,6 +201,9 @@ def read_page(uid: str = '', before_ts_ms: int = 0, before_id: int = 0,
     from . import db, message_provenance as messages, profile_entries as profile
     from .study import source_rows
     try:
+        # 周期整理允许只查词库；实际决定翻页后才重验上次的消息摘要。
+        if state.batch and state.progress and not state.reviewed_page and not state.page:
+            _uncovered(state)
         skip_sql = ''.join('AND NOT (where_key=? AND (ts_ms,id)<=(?,?)) ' for _ in state.skip_through)
         skip_args = [value for key, edge in state.skip_through.items() for value in (key, *edge)]
         if state.automatic and not mid:
@@ -437,7 +468,67 @@ def add_product(kind: str, content: str, message_ids: list[str], uid: str = '', 
     return {'ok': True, 'text': f'已写入一条{kind}。' if added else f'{kind}已存在，未新增。'}
 
 
-def run(uid: str = '', *, since_ms: int | None = None) -> dict:
+def _legacy_purpose(uid: str, automatic: bool) -> str:
+    purpose = ('用 impression_study_page 分页看资料与当前认识，可按 UID 或 where_key_filter 筛选。'
+               '依据已展示的同一会话真实消息 ID，用 revise_person 整理人物。先看我现在怎么认识他，再决定维持、补充、'
+               '修正、推翻或存疑。人变了用变化，当初理解错了用修正；旧材料重读不是新证据。'
+               '用第一人称写“我眼中的他”，区分本人陈述、他人转述、共同经历和我的判断；按需自建栏目。'
+               '人物有后续起点时用 message_id 和 profile_offset 续看。改旧项附 id、version、reason；'
+               '同一材料的相关栏目一起改，明确对应的长期记忆用 memory_ids 接管，不再重复写印象和旧账。')
+    if not uid:
+        purpose += ('同一主会话也整理长期记住、群事件、知识、说法。记住/事件/说法用 '
+                    'daily_study_add_product 引用实际同会话资料；说法写入共享库，只选适合共享的表达，不复制私聊原文。'
+                    '知识是可复用的做法或事实；仅在已有真实写权限且适合共享时用 write_file/edit_file 编辑知识库/ 下的 Markdown，'
+                    '保留已有内容、不要写入私聊材料或凭空推断；无写权限则如实跳过。')
+    purpose += ('与旧经验、知识或长期记忆矛盾时，先 inspect_memory 核对原文，按原授权用 edit_memory 和版本号纠正，'
+                '区分新情况和我原有的误解，不确定就保留疑问。无新内容可不写；本次内部整理无需另发通知。'
+                '完成可简短结论或 no_reply。')
+    if automatic:
+        purpose += ('按返回的游标翻页，长消息按 next_offset 续读。可以随时结束，未读资料下次接续；'
+                    '主动略过某条余文用 message_id 和 skip_tail=true。')
+    return purpose
+
+
+def _routine_prompt(topics: tuple[str, ...]) -> tuple[str, str]:
+    title = '周期整理：' + '、'.join(_TOPIC_NAMES[topic] for topic in topics) + '。'
+    purpose = ('这是内部整理机会，不是委托。看不看、改不改、何时停都由你决定，可以直接结束或 no_reply。'
+               '不对外发送消息。需要方法时可用 read_method(name="library", section="周期整理")。')
+    if len(topics) == 2:
+        purpose += '两项共用同一份材料，想看时只需读一次。'
+    if 'memory' in topics:
+        purpose += ('可核对人物、长期记忆、群事件、知识或说法。人物用 revise_person，记住、事件、说法用 '
+                    'daily_study_add_product，引用已展示的同一会话真实消息 ID。旧材料不算新依据。'
+                    '修订已有记忆可先 inspect_memory 核对，再按版本 edit_memory。'
+                    '知识库只在已有权限内编辑，私聊内容不写入共享资料。')
+    if 'associations' in topics:
+        purpose += ('也可以只整理词库，不看消息。可用 association_words 的 search 查重、scan 翻页、get 核对主词与别名，'
+                    '有依据时再决定是否 save；修订或删除前用 get 核对并带回原版本 expected_revision。'
+                    '不自动建词，无改动也可结束。')
+    purpose += ('想看消息可用 impression_study_page，按需沿游标翻页，长消息用 message_id 和 offset=next_offset 续读。'
+                '可随时早停，未读部分下次接续；明确略过一条的余文可用 message_id 和 skip_tail=true。')
+    return title, purpose
+
+
+def _changes_by_topic(topics, added, calls) -> dict[str, int]:
+    # 新增、人物修订按实际提交条数，不能再按工具成功重复计数（去重也会返回成功）。
+    changes = dict.fromkeys(topics, 0)
+    if 'memory' in changes:
+        changes['memory'] = sum(added.values())
+    for call in calls:
+        if call.get('ok') is not True:
+            continue
+        name, args = call.get('name'), call.get('args')
+        # 文件工具的回执不含路径，不能把任意成功写文件算作记忆变更。
+        if 'memory' in changes and name == 'edit_memory':
+            changes['memory'] += 1
+        if ('associations' in changes and name == 'association_words' and isinstance(args, dict)
+                and args.get('action') in ('save', 'delete')):
+            changes['associations'] += 1
+    return changes
+
+
+def run(uid: str = '', *, since_ms: int | None = None, batch: str = '',
+        topics: tuple[str, ...] = (), coverage_keys: tuple[str, ...] = ()) -> dict:
     """Settle an ordinary main-runtime source; only count committed tool writes."""
     until_ms = now_ms()
     state = None
@@ -450,8 +541,17 @@ def run(uid: str = '', *, since_ms: int | None = None) -> dict:
             out['分类新增'] = {kind: None if kind == '知识' else counts.get(kind, 0) for kind in _CATEGORIES}
             out['文件写入成功'] = sum(1 for call in (thought.calls if thought else ())
                                       if call.get('ok') and call.get('name') in ('write_file', 'edit_file'))
+        if batch:
+            out['changes_by_topic'] = _changes_by_topic(topics, counts, thought.calls if thought else ())
         return out
 
+    if batch and (not isinstance(batch, str) or not batch.strip() or uid
+                  or not isinstance(topics, tuple) or not topics or not all(t in _TOPIC_NAMES for t in topics)
+                  or len(set(topics)) != len(topics)
+                  or not isinstance(coverage_keys, tuple) or len(coverage_keys) != len(topics)
+                  or not all(isinstance(key, str) and key.strip() for key in coverage_keys)
+                  or len(set(coverage_keys)) != len(coverage_keys)):
+        return result(False, '周期整理的批次、主题或进度键不合法。')
     if type(uid) is not str or (uid and not re.fullmatch(r'[1-9][0-9]*', uid)):
         return result(False, '人物 UID 不合法。')
     if since_ms is not None and (type(since_ms) is not int or not 0 <= since_ms <= until_ms):
@@ -473,53 +573,59 @@ def run(uid: str = '', *, since_ms: int | None = None) -> dict:
             return result(False, '每日资料的会话跳过边界不合法。')
         host = main_runtime.current()
         context = execution.service_context(ACTOR, WHERE, budget=execution.ContinuousBudget(seconds=None))
-        state = _Study(context.id, uid, start, until_ms, skip)
-        state.automatic = since_ms is not None and not uid
+        state = _Study(context.id, uid, start, until_ms, skip, batch=batch,
+                       coverage_keys=coverage_keys if batch else (KEY_COVERAGE,))
+        state.automatic = bool(batch) or (since_ms is not None and not uid)
         if state.automatic:
-            saved = json.loads(meta_get(KEY_COVERAGE, '{}'))
+            saved = json.loads(meta_get(state.coverage_keys[0], '{}'))
             if saved.get('since') == start and start < saved['until'] <= until_ms:
                 state.until_ms = until_ms = saved['until']
                 state.progress = {int(k): tuple(v) for k, v in saved['progress'].items()}
-                _uncovered(state)
-        purpose = ('用 impression_study_page 分页看资料与当前认识，可按 UID 或 where_key_filter 筛选。'
-                   '依据已展示的同一会话真实消息 ID，用 revise_person 整理人物。先看我现在怎么认识他，再决定维持、补充、'
-                   '修正、推翻或存疑。人变了用变化，当初理解错了用修正；旧材料重读不是新证据。'
-                   '用第一人称写“我眼中的他”，区分本人陈述、他人转述、共同经历和我的判断；按需自建栏目。'
-                   '人物有后续起点时用 message_id 和 profile_offset 续看。改旧项附 id、version、reason；'
-                   '同一材料的相关栏目一起改，明确对应的长期记忆用 memory_ids 接管，不再重复写印象和旧账。')
-        if not uid:
-            purpose += ('同一主会话也整理长期记住、群事件、知识、说法。记住/事件/说法用 '
-                        'daily_study_add_product 引用实际同会话资料；说法写入共享库，只选适合共享的表达，不复制私聊原文。'
-                        '知识是可复用的做法或事实；仅在已有真实写权限且适合共享时用 write_file/edit_file 编辑知识库/ 下的 Markdown，'
-                        '保留已有内容、不要写入私聊材料或凭空推断；无写权限则如实跳过。')
-        purpose += ('与旧经验、知识或长期记忆矛盾时，先 inspect_memory 核对原文，按原授权用 edit_memory 和版本号纠正，'
-                    '区分新情况和我原有的误解，不确定就保留疑问。无新内容可不写；本次内部整理无需另发通知。'
-                    '完成可简短结论或 no_reply。')
-        if state.automatic:
-            purpose += ('按返回的游标翻页，长消息按 next_offset 续读。可以随时结束，未读资料下次接续；'
-                        '主动略过某条余文用 message_id 和 skip_tail=true。')
+                if not batch:
+                    _uncovered(state)
+        if batch:
+            title, purpose = _routine_prompt(topics)
+        else:
+            title = '整理指定人物（UID ' + uid + '）的印象。' if uid else '每日整理：印象、人物档案、记住、群事件、知识、说法。'
+            purpose = _legacy_purpose(uid, state.automatic)
         token = _current.set(state)
         try:
-            thought = host.submit_wait_sync(
-                '整理指定人物（UID ' + uid + '）的印象。' if uid else '每日整理：印象、人物档案、记住、群事件、知识、说法。',
-                context=context, automatic_recall=False, purpose=purpose)
+            thought = host.submit_wait_sync(title, context=context, automatic_recall=False, purpose=purpose,
+                                            **({'intention_batch': batch} if batch else {}))
         finally:
+            if batch:
+                # 宿主可能复制过 Context；不能仅在当前线程 reset 后仍让副本认领旧批。
+                state.context_id = ''
             _current.reset(token)
+    except main_runtime.ContextBusy:
+        return {**result(False, '主过程忙。'), 'status': 'busy'}
     except Exception as exc:
         return result(False, '印象整理未完成：' + type(exc).__name__)
+    if batch and execution.unknown_error(thought.error):
+        from . import autonomy_state
+        autonomy_state.update(phase="unknown", reason="自主动作结果未确认，需人工核对")
+        return {**result(False, '整理中的动作结果未确认，需核对。', thought), 'status': 'unknown'}
     if thought.error or state.error:
         return result(False, state.error or '主会话执行失败。', thought)
     if thought.stopped:
         return result(False, '印象整理已停止。', thought)
-    if (not thought.rounds or not state.reviewed_page or thought.reasoned_only
+    if (not thought.rounds or thought.reasoned_only
         or not (thought.text or any(call.get('name') == 'no_reply' and call.get('ok') for call in thought.calls))):
         return result(False, '主会话未完成本次资料来源。', thought)
+    if not state.reviewed_page:
+        if batch:
+            return {**result(False, '本次未阅读消息，保留原进度。', thought), 'status': 'skipped'}
+        return result(False, '主会话未完成本次资料来源。', thought)
     if state.automatic:
-        remaining = _uncovered(state)
+        try:
+            remaining = _uncovered(state)
+            if remaining:
+                _save_progress(state, remaining)
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            if not batch:
+                raise
+            return result(False, '整理进度核对或保存失败：' + type(exc).__name__, thought)
         if remaining:
-            from .db import meta_set
-            meta_set(KEY_COVERAGE, json.dumps(dict(since=start, until=until_ms,
-                     progress=state.progress, remaining=remaining)))
             return {**result(False, '仍有未读材料，下次从未完成处继续。', thought),
                     'status': 'partial', 'remaining': remaining}
     return result(True, '本次整理已结束。', thought)

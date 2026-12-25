@@ -19,6 +19,8 @@ def _status(row: dict, wake_enabled: bool) -> str:
         return "已暂停"
     if row["state"] == "closed":
         return "已结束"
+    if row.get("routine"):
+        return "内置周期事务，按署理和每日整理开关调度"
     if not row["conditions"]:
         return "未设条件，可主动回看"
     return f"{len(row['conditions'])} 个条件" + ("" if wake_enabled else "，意向唤醒已关闭")
@@ -34,7 +36,8 @@ def _terms(row: dict) -> str:
 
 def _summary(row: dict) -> str:
     brief = " ".join((row["title"] + " " + row["body"]).split())
-    return f"{row['id']} v{row['revision']} {row['state']}{_terms(row)}：{truncate(brief, 150)}"
+    label = "【内置周期事务】" if row.get("routine") else ""
+    return f"{label}{row['id']} v{row['revision']} {row['state']}{_terms(row)}：{truncate(brief, 150)}"
 
 
 def _list(state: str, cursor: str, limit: int) -> dict:
@@ -101,7 +104,7 @@ def _read(key: str, history: bool, offset: int, expected_revision: int | None) -
               "关联只记录你认为相关的来源，不自动决定完成或停更。"
               "conditions:[{kind,spec}]。time 的 spec.at 用带时区 ISO 时间；person 用 uid 字符串，"
               "context 用 query，event 用 key，absence 用 key 和 at。时间可加 interval_ms 周期。"
-              "time 也可改用 repeat:daily/weekly/monthly/month_end 加 zone:IANA时区，锚点仍填 at。"
+              "time 也可改用 repeat:daily/weekly/monthly/month_end 加 zone:IANA时区或 local，锚点仍填 at。内置整理只用一条日历重复条件，不绑定反馈约定。"
               "数组整组替换，原条件保留 condition_id。选择接下才加 commitment:{report:changes/each,to:明确地址或空串}；"
               "changes 变化反馈、each 每次反馈，省略保留，null 解除。不代你发送。"),
     ],

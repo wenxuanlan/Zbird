@@ -1,6 +1,8 @@
 """临时库和合成时钟：日历只给一次待看的机会，不替竹鸟作决定。"""
 import json
-from datetime import datetime, timedelta
+import time
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -24,6 +26,56 @@ def cursor(row):
 
 def records():
     return db.rows("SELECT * FROM intention_events ORDER BY due_ms")
+
+
+def test_local_month_end_uses_schedule_clock_in_both_directions(zb_db, monkeypatch):
+    from zhuniao import schedule as scheduler
+
+    monkeypatch.setattr(scheduler.time, "localtime", time.gmtime)
+    at = "2024-02-29T23:00:00.789Z"
+    row = schedule(at, "month_end", "local")
+    assert events.collect_due(ms("2024-04-30T23:00:00.788Z")) == 1
+    assert cursor(row) == ms("2024-04-30T23:00:00.789Z")
+    assert json.loads(records()[0]["evidence_ref"])["count"] == 2
+    with pytest.raises(ValueError):
+        schedule("2024-02-28T23:00Z", "month_end", "local")
+
+
+@pytest.mark.parametrize("at,second,third", [
+    ("2024-03-09T14:00Z", "2024-03-10T13:00Z", "2024-03-11T13:00Z"),
+    ("2024-03-09T07:30Z", "2024-03-10T07:30Z", "2024-03-11T06:30Z"),
+    ("2024-11-02T05:30Z", "2024-11-03T05:30Z", "2024-11-04T06:30Z"),
+    ("2024-11-03T01:30-05:00", "2024-11-04T06:30Z", "2024-11-05T06:30Z"),
+])
+def test_local_wall_clock_rechecks_dst_without_changing_machine_timezone(monkeypatch, at, second, third):
+    from zhuniao import recurrence
+
+    zone = ZoneInfo("America/New_York")
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(time, "localtime", lambda s: (epoch + timedelta(seconds=s)).astimezone(zone).timetuple())
+    spec = dict(at=at, repeat="daily", zone="local")
+    assert recurrence.due_range(spec, ms(at), ms(at))["next_due_ms"] == ms(second)
+    result = recurrence.due_range(spec, ms(at), ms(third) - 1)
+    assert (result["count"], result["last_ms"], result["next_due_ms"]) == (2, ms(second), ms(third))
+
+
+def test_local_platform_limit_does_not_shorten_valid_calendar_or_loop(monkeypatch):
+    from zhuniao import recurrence
+
+    probes = []
+
+    def bounded(seconds):
+        probes.append(seconds)
+        if not 0 <= seconds < 2**31:
+            raise OSError("platform time limit")
+        return time.gmtime(seconds)
+
+    monkeypatch.setattr(time, "localtime", bounded)
+    spec = dict(at="1970-01-01T00:00Z", repeat="daily", zone="local")
+    result = recurrence.due_range(spec, 0, 2**63 - 1)
+    assert result["last_ms"] == ms("2038-01-19T00:00Z")
+    assert result["count"] == 24856 and result["next_due_ms"] is None
+    assert len(probes) < 300
 
 
 def test_calendar_validation_only_reserves_repeat_and_zone():

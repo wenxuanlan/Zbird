@@ -1868,11 +1868,13 @@ class Loop:
 
 @qq._operation(denied=SendResult)
 def speak_sync(where_key: str, text: str, *, split: bool = True, reply_to: str = "", polish: bool = False,
-               mentions: tuple[str, ...] = ()) -> SendResult:
-    """工具用：完整等待限流/拟人间隔，发送前重检；额度竞争时停发。"""
-    text = public_reply(text).strip()
+               mentions: tuple[str, ...] = (), explicit_message: bool = False) -> SendResult:
+    """send_message 明确选择整条或拆分；配图、插件等旧调用沿用自动策略。"""
+    text = public_reply(text)
     local = private_chat.is_local(where_key)
-    if not text or not (local or qq.split_where(where_key)[0]):
+    if local or not explicit_message:
+        text = text.strip()
+    if not text.strip() or not (local or qq.split_where(where_key)[0]):
         return SendResult()
     if mentions and not where_key.startswith("group:"):
         return SendResult()
@@ -1883,7 +1885,8 @@ def speak_sync(where_key: str, text: str, *, split: bool = True, reply_to: str =
     if local or not split:
         parts = [{"text": text, "delay_ms": 0}]
     else:
-        parts = humanize.humanize_report(text, is_group=where_key.startswith("group"), mentioned=True)["parts"]
+        parts = humanize.humanize_report(text, is_group=where_key.startswith("group:"), mentioned=True,
+                                         explicit_split=explicit_message)["parts"]
     sent = SendResult("confirmed" if parts else "blocked")
     for i, part in enumerate(parts):
         wait = 0 if local else max(int(part.get("delay_ms") or 0), humanize.send_wait_ms(where_key))
@@ -1893,6 +1896,19 @@ def speak_sync(where_key: str, text: str, *, split: bool = True, reply_to: str =
         if not _can_speak(where_key):
             sent.status = "blocked"
             break
+        # 多段可能跨过限流窗口。等待中被叫停或撤权，保留已确认段，不再提交余段。
+        context = execution.current() if explicit_message else None
+        if context is not None:
+            from .tools import TOOLS
+            spec = TOOLS.get("send_message")
+            try:
+                context.budget.check()
+            except execution.BudgetExceeded:
+                sent.status = "blocked"
+                break
+            if spec is None or not context.permits(spec):
+                sent.status = "blocked"
+                break
         if i == 0 and not local:
             # 限流、拆句、润色期间也可能来信。一旦提交过第一段就只认原发送回执。
             from .chat_windows import before_first_segment

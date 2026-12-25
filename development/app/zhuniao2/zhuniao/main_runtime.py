@@ -152,6 +152,10 @@ class MainRuntime:
         # 与登记同一事件循环，中间无 await；纯后台视频等待不占住主过程。
         idle_only = (think_kwargs.get("window_notice") or
                      (think_kwargs.get("defer_activity_prompt") and think_kwargs.get("purpose") == "自由活动"))
+        if think_kwargs.get("intention_batch") and context.actor == "impression-study":
+            # 整理在工作线程择机发起，最终以主驱动登记前的空闲状态为准。
+            if not self.activity_available():
+                raise ContextBusy("主过程已在处理其他事务")
         if idle_only and not self.activity_available():
             from .brain import Thought
             return Thought(stopped=True)

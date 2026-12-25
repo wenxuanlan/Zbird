@@ -2,7 +2,7 @@
 
 每 tick 一次，按「该干什么」的顺序干活：
 1. **记忆备份**到期判断；
-2. **每日整理**统一整理人物印象及其余学习产物；
+2. **内置周期事务**由同一意向日历推进，记忆和联想词可以共读；
 3. **候选收图**（不发消息）；重圈再做日常维护——坏掉的表情包、每日追番表、账目（会话记忆的清理不在自动维护里，
    只走显式手动 memory.tidy / purge）。
 
@@ -10,7 +10,7 @@
 这里不再有 do_tasks / do_look，也不要再长回来。
 日摘要同样不在自动圈里：do_daily_summary 保留给显式调用方，tick 不再自动生成。
 
-设计原则：每件事都用 meta 里的时间戳做幂等闸门，
+设计原则：由各业务的事实账和进度记录保持幂等，
 **重启进程不会重复干**，也不会因为错过一次就永远不干。
 """
 
@@ -19,12 +19,11 @@ from __future__ import annotations
 import math
 import threading
 import time
-from datetime import date, timedelta
 from typing import Any
 
 from . import faces, memory_backup, tasks
 from .config import get_config
-from .db import DAILY_READ_COVERAGE, ensure_schema, meta_get, meta_set, run_affected, tx
+from .db import ensure_schema, meta_get, meta_set
 from .logx import get_logger
 from .outbound_gate import (
     GateClosed, OutboundGate, bind_operation, current_operation, operation_scope, service_gate,
@@ -59,10 +58,6 @@ def _mark(key: str) -> None:
     meta_set(key, str(now_ms()))
 
 
-def _hour(now: int) -> int:
-    return time.localtime(now / 1000).tm_hour
-
-
 def _local_day(now: int) -> str:
     tm = time.localtime(now / 1000)
     return f"{tm.tm_year:04d}-{tm.tm_mon:02d}-{tm.tm_mday:02d}"
@@ -79,65 +74,15 @@ def do_study(*, force: bool = False) -> dict[str, Any]:
 
 
 def do_daily_impressions(*, started: int | None = None) -> dict[str, Any]:
-    """Attempt the latest due local day once, advancing only the covered material cutoff."""
+    """兼容心跳入口；日历、合批、材料范围和结果交给内置周期事务。"""
+    from . import routines
     try:
-        cfg = get_config()
-        if not cfg.get("worker_enabled", True) or not cfg.get("learn_enabled", True):
-            return {"ok": False, "status": "disabled"}
-        hour = cfg.get("impression_study_hour", 23)
-        if type(hour) is not int or not 0 <= hour <= 23:
-            return {"ok": False, "status": "invalid_hour"}
         token = current_operation()
         if token is not None:
             token.gate.check(token)
             if not token.gate.snapshot()["accepting"]:
                 return {"ok": False, "status": "closed"}
-        now = now_ms() if started is None else started
-        today = _local_day(now)
-        due = today if _hour(now) >= hour else (date.fromisoformat(today) - timedelta(days=1)).isoformat()
-        first = meta_get(KEY_IMPRESSION_FIRST_DAY)
-        if not first:
-            # A first daytime tick is not a missed run; later restarts may catch up.
-            run_affected("INSERT OR IGNORE INTO meta(key,value,updated_ms) VALUES(?,?,?)",
-                         (KEY_IMPRESSION_FIRST_DAY, today, now))
-            first = meta_get(KEY_IMPRESSION_FIRST_DAY)
-        if due < first:
-            return {"ok": False, "status": "not_due"}
-        if meta_get(KEY_IMPRESSION_ATTEMPT_DAY) >= due:
-            return {"ok": False, "status": "already_attempted"}
-        # Claim and initialize coverage atomically, before calling the host.
-        with tx() as conn:
-            if not conn.execute(
-                "INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_ms=excluded.updated_ms "
-                "WHERE meta.value<excluded.value", (KEY_IMPRESSION_ATTEMPT_DAY, due, now),
-            ).rowcount:
-                return {"ok": False, "status": "already_attempted"}
-            last = conn.execute("SELECT value FROM meta WHERE key=?", (KEY_IMPRESSION_SUCCESS_MS,)).fetchone()
-            if last is not None:
-                since = int(last[0])
-            else:
-                conn.execute("INSERT OR IGNORE INTO meta(key,value,updated_ms) VALUES(?,?,?)",
-                             (KEY_IMPRESSION_COVERAGE_START_MS, str(max(0, now - 86_400_000)), now))
-                since = int(conn.execute("SELECT value FROM meta WHERE key=?",
-                                         (KEY_IMPRESSION_COVERAGE_START_MS,)).fetchone()[0])
-        from . import daily_impressions
-
-        result = daily_impressions.run(since_ms=since)
-        if isinstance(result, dict) and result.get("status") == "partial":
-            return result
-        if not isinstance(result, dict) or result.get("ok") is not True:
-            return {"ok": False, "status": "failed", "为什么": result.get("为什么", "整理未完成")
-                    if isinstance(result, dict) else "整理未完成"}
-        cutoff = result.get("until_ms")
-        if type(cutoff) is not int or not since <= cutoff <= now_ms():
-            return {"ok": False, "status": "invalid_cutoff"}
-        with tx() as conn:
-            conn.execute("INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?) "
-                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_ms=excluded.updated_ms",
-                         (KEY_IMPRESSION_SUCCESS_MS, str(cutoff), now_ms()))
-            conn.execute("DELETE FROM meta WHERE key=?", (DAILY_READ_COVERAGE,))
-        return {"ok": True, "status": "completed", "新增": result.get("新增", 0), "until_ms": cutoff}
+        return routines.tick(now_ms() if started is None else started)
     except GateClosed:
         return {"ok": False, "status": "closed"}
     except Exception as exc:
@@ -376,6 +321,8 @@ def start_result(*, gate: OutboundGate | None = None) -> dict[str, Any]:
             return {"ok": False, "status": "gate_closed", "text": "署理未启动：发送代不再接受新工序"}
         gap = int(get_config().get("worker_tick_s", 60))
         ensure_schema()  # 独立 start 也显式准备数据库，不依赖 meta_set 偷建库
+        from . import routines
+        routines.start(now_ms())
         meta_set(KEY_JOB, str(now_ms()))
         _stop = threading.Event()  # 每代独立；永不清除旧代的停止信号
         _thread_gate = selected

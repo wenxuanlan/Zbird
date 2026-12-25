@@ -7,6 +7,8 @@ from uuid import uuid4
 from . import db, intentions
 from .textutil import now_ms as _now
 
+ROUTINE_SCOPE = "routine:daily"
+
 
 def record(conn, *, id, revision, condition_id, occurrence_key, evidence_ref, due_ms, scope="") -> str:
     """用调用方的事务登记一项证据。只接收引用或结构化观察摘要，不取聊天原文。"""
@@ -56,14 +58,14 @@ def _clock_fields(raw):
     return value if isinstance(value, dict) else {}
 
 
-def _extend_clock(conn, condition, evidence):
+def _extend_clock(conn, condition, evidence, scope):
     """主过程持续忙时，连续的同一周期只延长尚未领取的时钟范围。"""
     previous = conn.execute("""
         SELECT event_id,evidence_ref FROM intention_events
-        WHERE id=? AND revision=? AND condition_id=? AND scope=''
+        WHERE id=? AND revision=? AND condition_id=? AND scope=?
           AND status='pending' AND submitted_ms IS NULL AND occurrence_key=?||':'||due_ms
         ORDER BY due_ms DESC LIMIT 1""",
-        (condition["id"], condition["revision"], condition["condition_id"], condition["kind"])).fetchone()
+        (condition["id"], condition["revision"], condition["condition_id"], scope, condition["kind"])).fetchone()
     if previous is None:
         return False
     old = _clock_fields(previous["evidence_ref"])
@@ -126,17 +128,20 @@ def _clock_range(conn, cond, now_ms):
     return evidence, following
 
 
-def collect_due(now_ms: int) -> int:
-    """每个时钟条件最多登记一次，合并停机期间的时点并原子推进游标。"""
+def collect_due(now_ms: int, *, routines: bool = False) -> int:
+    """普通意向和内置整理分别推进游标，各自原子合并停机期间的时点。"""
+    from .intentions import ROUTINE_IDS
     if now_ms < 0:
         return 0
     now_ms = min(now_ms, 2**63 - 1)  # 游标和 SQLite 查询参数同为有符号 64 位整数。
+    scope = ROUTINE_SCOPE if routines else ""
     total = 0
     with db.tx() as conn:
         due = conn.execute("""
             SELECT c.* FROM intention_conditions c JOIN intentions USING(id,revision)
             WHERE state='active' AND next_due_ms<=? AND kind IN ('time','absence')
-            ORDER BY next_due_ms""", (now_ms,)).fetchall()
+              AND (c.id IN (SELECT value FROM json_each(?)))=?
+            ORDER BY next_due_ms""", (now_ms, json.dumps(list(ROUTINE_IDS)), routines)).fetchall()
         for row in due:
             cond = dict(row, spec=_clock_fields(row["spec"]))
             evidence, following = _clock_range(conn, cond, now_ms)
@@ -144,10 +149,10 @@ def collect_due(now_ms: int) -> int:
                 # 错过多个周期时，首个未观察到变化的截止可能晚于原始游标。
                 first = evidence["first_ms"]
                 periodic = "interval_ms" in evidence or "repeat" in evidence
-                if not periodic or not _extend_clock(conn, cond, evidence):
+                if not periodic or not _extend_clock(conn, cond, evidence, scope):
                     key = record(conn, id=row["id"], revision=row["revision"],
                                  condition_id=row["condition_id"], occurrence_key=f"{row['kind']}:{first}",
-                                 evidence_ref=evidence, due_ms=first)
+                                 evidence_ref=evidence, due_ms=first, scope=scope)
                     total += bool(key)
             conn.execute("""UPDATE intention_conditions SET next_due_ms=?
                             WHERE id=? AND revision=? AND condition_id=?""",
@@ -155,10 +160,11 @@ def collect_due(now_ms: int) -> int:
     return total
 
 
-def claim_batch(now_ms: int, *, scope: str = "", limit: int = 48) -> str:
-    """按事实而非条件数分页。整组领取，但不跨越窗口或未来时点。"""
+def claim_batch(now_ms: int, *, scope: str = "", limit: int = 48, only_ids=None) -> str:
+    """先限定可领的意向，再按事实而非条件数分页。整组领取，不跨窗口或未来时点。"""
     if type(limit) is not int or limit < 1:
         raise ValueError("limit 须为正整数")
+    ids = None if only_ids is None else json.dumps(list(only_ids))
     from . import observations
     allowed = observations.source_scope() if not scope else None
     batch = uuid4().hex
@@ -168,8 +174,9 @@ def claim_batch(now_ms: int, *, scope: str = "", limit: int = 48) -> str:
             WHERE status='pending' AND scope=? AND due_ms<=? AND (id,revision,occurrence_key) IN (
                 SELECT id,revision,occurrence_key FROM intention_events JOIN intentions USING(id,revision)
                 WHERE state='active' AND status='pending' AND scope=? AND due_ms<=?
+                  AND (? IS NULL OR id IN (SELECT value FROM json_each(?)))
                 GROUP BY id,revision,occurrence_key ORDER BY MIN(due_ms),MIN(event_id) LIMIT ?
-            )""", (batch, _now(), scope, now_ms, scope, now_ms, limit))
+            )""", (batch, _now(), scope, now_ms, scope, now_ms, ids, ids, limit))
         removed = observations.withdraw_unsubmitted(conn, batch, allowed) if claimed.rowcount and not scope else 0
     return batch if claimed.rowcount > removed else ""
 
@@ -268,14 +275,14 @@ def release(batch_id: str):
     finish(batch_id, "unknown")
 
 
-def recover():
-    """宿主启动时仅执行一次。操作中断的批次不推定为已见，也不重复执行。"""
+def recover(*, routines: bool = False):
+    """各宿主只恢复自己中断的批次，不推定为已见，也不重复执行。"""
     with db.tx() as conn:
         conn.execute("""
             UPDATE intention_events SET updated_ms=?,
                 status=CASE WHEN submitted_ms IS NULL THEN 'pending' ELSE 'unknown' END,
                 batch_id=CASE WHEN submitted_ms IS NULL THEN '' ELSE batch_id END
-            WHERE status='claimed'""", (_now(),))
+            WHERE status='claimed' AND (scope=?)=?""", (_now(), ROUTINE_SCOPE, routines))
 
 
 def disposition(batch_id: str, id: str, revision: int, choice: str, *,

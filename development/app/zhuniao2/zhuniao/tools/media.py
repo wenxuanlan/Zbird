@@ -621,7 +621,7 @@ def _message_receipt(where, result, reference, mentions):
 
 @register(
     "send_message",
-    "向一个会话发文字。默认整条发送，保留换行。引用和群内点名可一起用，仅在首段生效。"
+    "向一个会话发文字。默认整条发送，保留换行。可连续独立调用，引用和群内点名仅在各次首段生效。"
     "普通正文不外发，发送后可继续做事或用 no_reply 收尾。本机私密对话请显式填 local:desktop。",
     [Param("where", "string", "必须明确指定 group:群号、private:QQ号、local:desktop，不使用 current", required=True),
      Param("text", "string", "正文；真正点名用 mentions", required=True),
@@ -629,7 +629,7 @@ def _message_receipt(where, result, reference, mentions):
      Param("reply_row", "integer", "引用目标 QQ 会话已读记录的 id，与 reply_to 二选一"),
      Param("reply_to", "string", "同会话的 QQ message_id（可为负）或桌面消息 id，不是 history_id"),
      Param("mentions", "array", "群内要 @ 的成员 QQ 号列表"),
-     Param("split", "bool", "按聊天习惯拆句，默认否", default=False),
+     Param("split", "bool", "默认否。QQ 设为真时按非空行分条，无换行则按句末标点拆分，保留标点。桌面始终整条。", default=False),
      Param("polish", "bool", "启用已配置的回复润色，默认否", default=False)],
     scope="通用",
 )
@@ -697,7 +697,7 @@ def send_message(where: str, text: str, split: bool = False, reply_to: str = "",
             return _message_blocked("commitment_mismatch", reason)
         scope = commitments.sending(page, event_id, where)
     with scope:
-        sent, error = _send_once(loop_mod.speak_sync, where, text, split=split, reply_to=reply_to,
+        sent, error = _send_once(loop_mod.speak_sync, where, text, split=split, explicit_message=True, reply_to=reply_to,
                                  polish=polish, **({"mentions": at} if at else {}))
     receipt = _message_receipt(where, error or sent, reply_to, at)
     if event_id is not _OMITTED:

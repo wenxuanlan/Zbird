@@ -263,5 +263,25 @@ async function settle() { for (let i = 0; i < 12; i++) await Promise.resolve(); 
   assert(!JSON.stringify(row()).includes(conflict));
   assert.equal(token().value, '4096');
   console.log('PASS Settings: 输出预算和缩窗失败行内展示服务端原因、保留草稿、手动修订后清理提示');
+  const study = config.type({ ...config.props, group: '每日记忆整理',
+    配置: { worker_enabled: true, learn_enabled: true, impression_study_hour: 23 } });
+  const panel = nodes(study).find(n => n.props?.hidden === false);
+  assert.match(JSON.stringify(panel), /署理.*每日学习.*记忆整理.*联想词整理/);
+  assert.match(JSON.stringify(panel), /不依赖普通意向唤醒/);
+  assert.match(JSON.stringify(panel), /默认整点只影响未自行改期/);
+  assert(nodes(panel).some(n => n.props.href === '#intentions'));
+  const hour = nodes(panel).find(n => n.props.k === 'impression_study_hour');
+  const startHour = cursor;
+  const hourRow = () => { cursor = startHour; return hour.type(hour.props); };
+  const changeHour = async value => {
+    nodes(hourRow()).find(n => n.type === 'input').props.onChange({ target: { value } });
+    await nodes(hourRow()).find(n => n.type === 'Btn' && n.props.children === '存').props.onClick();
+  };
+  calls.length = 0;
+  await changeHour('24');
+  assert.equal(calls.length, 0);
+  await changeHour('0');
+  assert.deepEqual(calls.filter(c => c[0] === 'PUT'), [['PUT', '/settings', { 竹鸟配置: { impression_study_hour: 0 } }]]);
+  console.log('PASS Settings: 两项整理共用开关、独立改期入口与默认整点校验');
   console.log('PASS Settings runtime: real exports/component, four endpoints, bounds, GET-only fixed-open permissions, unknown gate, ref lock, success reread, failure/no retry, CAS warning, lazy mount, retired proxy-credentials/帮手 config removed, read-error no credential fallback, mandate approvals read-only (QQ 私聊 同意/拒绝 编号, no POST)');
 })().catch(e => { console.error(e); process.exitCode = 1; });

@@ -7,8 +7,8 @@ build-backend = "setuptools.build_meta"
 name = "zhuniao"
 license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
-version = "2.7.0.dev0"
-description = "竹鸟 2.7 开发版 — 自主活动与长期事务"
+version = "2.7.2"
+description = "竹鸟 2.7.2 — 自主活动与长期事务"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.116.0",

@@ -7,6 +7,7 @@ import { ObservationList, type ObservationEdit } from './Observations';
 import './Intentions.css';
 
 const states = { active: '进行中', paused: '已暂停', closed: '已结束' };
+const routineNames = { memory: '记忆整理', associations: '联想词整理' };
 const reports = { changes: '有变化才说', each: '每次检查后都想听到结果' };
 const repeats = { daily: '每天', weekly: '每周', monthly: '每月', month_end: '每月末' };
 const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -31,7 +32,11 @@ type Draft = {
   links: Link[];
   conditions: Condition[];
 };
-export type Intention = Draft & { id: string; revision: number; source: string; created_ms: number; updated_ms: number };
+// 内置身份由服务端提供，不进入编辑草稿或保存参数。
+export type Intention = Draft & {
+  id: string; revision: number; source: string; created_ms: number; updated_ms: number;
+  routine?: keyof typeof routineNames;
+};
 type Detail = Intention & { history: Intention[] };
 export type Page = { items: Intention[]; next_cursor: string | null; total: number };
 
@@ -61,6 +66,7 @@ const timed = (c: Condition) => c.kind === 'time' || c.kind === 'absence';
 const dateText = (ms: number) => new Date(ms).toLocaleString('zh-CN', { hour12: false });
 function sourceText(source: string) {
   if (source === 'management') return '管理端';
+  if (source === 'builtin:calendar') return '内置日历';
   return source === 'model' || source.startsWith('model:') ? '竹鸟' : source;
 }
 
@@ -100,11 +106,12 @@ function calendar(c: Condition, repeat: string): Condition {
   }
   return { ...c, spec };
 }
+const zoneText = (zone: unknown) => zone === 'local' ? '本机时区' : String(zone ?? '');
 function describe(c: Condition) {
   const field = keyFields[c.kind];
   const when = c.spec.at || (c.next_due_ms === null ? '' : dateText(c.next_due_ms));
   const repeat = repeats[c.spec.repeat as keyof typeof repeats];
-  return [kinds[c.kind], field && c.spec[field.key], when, repeat, c.spec.zone,
+  return [kinds[c.kind], field && c.spec[field.key], when, repeat, zoneText(c.spec.zone),
     c.spec.interval_ms && `每 ${c.spec.interval_ms} 毫秒`].filter(Boolean).join(' · ');
 }
 
@@ -159,6 +166,7 @@ export function Intentions({ target }: { target?: string } = {}) {
   }, [filter, cursors]);
 
   const changes = draft ? changed(editable(selected ?? undefined), draft) : {};
+  const routine = selected?.routine;
   const commitment = draft?.commitment;
   const dirty = Object.keys(changes).length > 0;
   const observing = observation !== 'idle';
@@ -241,6 +249,12 @@ export function Intentions({ target }: { target?: string } = {}) {
 
   async function save() {
     if (!draft || !dirty || writing.current || observing || !draft.body.trim()) return;
+    if (routine) {
+      const [clock] = draft.conditions;
+      if (commitment || draft.conditions.length !== 1 || clock.kind !== 'time'
+          || !Object.hasOwn(repeats, String(clock.spec.repeat)) || clock.spec.interval_ms !== undefined)
+        return setError('内置整理只能使用一条日历重复时间，不能绑定反馈约定。');
+    }
     if (commitment?.to && commitment.to !== 'local:desktop') {
       const target = /^(?:private|group):([1-9][0-9]*)$/.exec(commitment.to);
       if (!target || !Number.isSafeInteger(Number(target[1])))
@@ -275,6 +289,7 @@ export function Intentions({ target }: { target?: string } = {}) {
       });
       if (!result.id || (selected && result.id !== selected.id) || result.revision !== (selected?.revision ?? 0) + 1)
         throw Error('保存回执的意向编号或版本不符，请重读确认。');
+      if (result.routine !== routine) throw Error('保存回执的事务类型不符，请重读确认。');
       setSelected({ ...result, history: [...(selected?.history ?? []), result] });
       setStale('');
       setDraft(editable(result));
@@ -317,6 +332,7 @@ export function Intentions({ target }: { target?: string } = {}) {
             <h2>意向</h2>
             <Btn kind="primary" disabled={locked} onClick={() => void open()}>新增意向</Btn>
           </div>
+          <a className="text-sm" href="#corpus">记忆与联想词整理 · 查看进度与排期 →</a>
           <div className="flex flex-wrap items-center gap-2">
             <Select label="按状态筛选" value={filter} options={[{ value: '', label: '全部状态' }, ...options(states)]}
               onChange={v => { setFilter(v); setCursors(['']); }} />
@@ -330,7 +346,8 @@ export function Intentions({ target }: { target?: string } = {}) {
                 <button key={item.id} type="button"
                   disabled={locked} aria-current={item.id === selected?.id} onClick={() => void open(item.id)}>
                   <strong>{cut(item.title || item.body, 40)}</strong>
-                  <span>{item.commitment && '已接约定 · '}{states[item.state]} · {ts(item.updated_ms)}</span>
+                  <span>{item.routine ? '内置 · ' + routineNames[item.routine] + ' · ' : item.commitment && '已接约定 · '}
+                    {states[item.state]} · {ts(item.updated_ms)}</span>
                 </button>
               ))}
             </div>
@@ -373,7 +390,16 @@ export function Intentions({ target }: { target?: string } = {}) {
               <label className="block">正文（必填）
                 <Area label="正文" rows={3} value={draft.body} onChange={body => edit({ body })} />
               </label>
-              <div className="idea-commitment">
+              {routine ? <div className="idea-commitment">
+                <strong>内置事务 · {routineNames[routine]}</strong>
+                <p>由署理和每日学习开关共同控制，不依赖普通意向唤醒。到点只提供整理机会，读哪些材料、是否写入由竹鸟决定，不自动汇报。</p>
+                <p>可单独改期、暂停、恢复或结束。改期后不再跟随默认整点。</p>
+                <p className="flex flex-wrap gap-x-4">
+                  <a href="#corpus">查看两项整理进度 →</a>
+                  <a href="#settings?section=models">署理与默认整点设置 →</a>
+                  {routine === 'associations' && <a href="#context-links">查看上下文联想 →</a>}
+                </p>
+              </div> : <div className="idea-commitment">
                 <label className="flex items-center gap-2">
                   <input type="checkbox" aria-label="记录已接约定" checked={!!commitment}
                     onChange={e => edit({ commitment: e.target.checked
@@ -394,7 +420,7 @@ export function Intentions({ target }: { target?: string } = {}) {
                   </div>
                   <p className="text-mute">可填 local:desktop、private:数字 或 group:数字。记录偏好不会授权或自动发送消息。</p>
                 </> : selected?.commitment && <p className="text-warn">保存后解除约定，保留意向、条件和关联。</p>}
-              </div>
+              </div>}
               <div className="idea-pair">
                 <label>来由或修订说明
                   <Area label="来由或修订说明" rows={2} value={draft.reason} onChange={reason => edit({ reason })} />
@@ -421,8 +447,10 @@ export function Intentions({ target }: { target?: string } = {}) {
                 </div>
               ))}
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
-                <span>想起的条件（可选）</span>
-                <Btn onClick={() => edit({ conditions: [...draft.conditions, { kind: 'time', spec: {}, next_due_ms: null }] })}>添加条件</Btn>
+                {routine ? <span>整理时间（日历重复）</span> : <>
+                  <span>想起的条件（可选）</span>
+                  <Btn onClick={() => edit({ conditions: [...draft.conditions, { kind: 'time', spec: {}, next_due_ms: null }] })}>添加条件</Btn>
+                </>}
               </div>
               {draft.conditions.map((c, i) => {
                 const field = keyFields[c.kind];
@@ -430,31 +458,31 @@ export function Intentions({ target }: { target?: string } = {}) {
                 return (
                   <div key={c.condition_id ?? i} className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Select label="条件类型" value={c.kind} options={options(kinds)}
-                        onChange={kind => update({ ...c, kind: kind as Condition['kind'], spec: {}, next_due_ms: null })} />
+                      {!routine && <Select label="条件类型" value={c.kind} options={options(kinds)}
+                        onChange={kind => update({ ...c, kind: kind as Condition['kind'], spec: {}, next_due_ms: null })} />}
                       {field && <Input label={field.label} placeholder={field.label} className="basis-32"
                         value={String(c.spec[field.key] ?? '')}
                         onChange={v => update({ ...c, spec: { ...c.spec, [field.key]: v } })} />}
                       {timed(c) && <>
                         <label>本地时间 <Input label="本地时间" type="datetime-local" value={localTime(c)} onChange={v => update(reschedule(c, v))} /></label>
                         {c.kind === 'time' && <label>日历重复 <Select label="日历重复" value={String(c.spec.repeat ?? '')}
-                          options={[{ value: '', label: c.spec.interval_ms != null ? '固定间隔' : '仅一次' }, ...options(repeats)]}
+                          options={routine ? options(repeats) : [{ value: '', label: c.spec.interval_ms != null ? '固定间隔' : '仅一次' }, ...options(repeats)]}
                           onChange={v => update(calendar(c, v))} /></label>}
-                        {!c.spec.repeat && <details className="idea-interval">
+                        {!routine && !c.spec.repeat && <details className="idea-interval">
                           <summary>{c.spec.interval_ms == null ? '固定间隔（可选）' : '每 ' + c.spec.interval_ms + ' 毫秒'}</summary>
                           <label>周期（毫秒） <Input label="周期（毫秒）" className="w-32" placeholder="留空不重复"
                             value={String(c.spec.interval_ms ?? '')} onChange={v => update(interval(c, v))} /></label>
                         </details>}
                       </>}
-                      <Btn onClick={() => edit({ conditions: draft.conditions.filter((_, n) => n !== i) })}>移除条件</Btn>
+                      {!routine && <Btn onClick={() => edit({ conditions: draft.conditions.filter((_, n) => n !== i) })}>移除条件</Btn>}
                     </div>
                     {!!c.spec.repeat && <p className="text-mute">
-                      按 {String(c.spec.zone)} 当地时间重复。{c.spec.repeat === 'month_end' ? '首次请选择月末最后一天。' : '从首次时间算起。'}
+                      按 {zoneText(c.spec.zone)} 重复。{c.spec.repeat === 'month_end' ? '首次请选择月末最后一天。' : '从首次时间算起。'}
                       {c.spec.zone !== browserZone() && '修改时间或周期将改用浏览器时区 ' + browserZone() + '。'}
                     </p>}
                     {timed(c) && <p className="text-mute">
-                      {c.spec.at ? '约定：' + String(c.spec.at) + ' · ' : ''}
-                      {c.next_due_ms === null ? '未安排下一次' : '下一次：' + dateText(c.next_due_ms)}
+                      {c.spec.at ? (routine ? '首次：' : '约定：') + String(c.spec.at) + ' · ' : ''}
+                      {c.next_due_ms === null ? '未安排下一次' : (draft.state === 'active' ? '下一次：' : '原定时间：') + dateText(c.next_due_ms)}
                     </p>}
                   </div>
                 );
@@ -490,7 +518,7 @@ export function Intentions({ target }: { target?: string } = {}) {
                 </section>
               ))}
             </details>}
-            {selected && <ObservationList key={selected.id + ':' + selected.revision} item={selected}
+            {selected && !routine && <ObservationList key={selected.id + ':' + selected.revision} item={selected}
               onEdit={setObservation} disabled={saving || !!stale} />}
           </>}
         </div>
