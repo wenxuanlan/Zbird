@@ -1,0 +1,38 @@
+name: Publish 2.6 source
+on:
+  push:
+    tags: ['v2.6.0']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publish-source-2-6
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/tags/v2.6.0' && github.repository == 'wenxuanlan/Zbird'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Archive the reviewed source only
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          grep -Fxq 'version = "2.6.0"' development/app/zhuniao2/pyproject.toml
+          grep -Fxq '__version__ = "2.6.0"' development/app/zhuniao2/zhuniao/__init__.py
+          grep -Fq '"version": "2.6.0"' development/app/web/package.json
+          test -s development/RELEASE-2.6.md
+          git archive --format=zip --prefix=Zbird-2.6.0/ -o Zbird-2.6.0-source.zip HEAD development LICENSE THIRD_PARTY_NOTICES.md
+          sha256sum Zbird-2.6.0-source.zip > SHA256SUMS
+      - name: Publish without replacing an existing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create v2.6.0 Zbird-2.6.0-source.zip SHA256SUMS --verify-tag \
+            --title '竹鸟 Zbird 2.6.0 · 源码版' --notes-file development/RELEASE-2.6.md
