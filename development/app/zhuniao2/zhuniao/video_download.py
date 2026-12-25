@@ -10,6 +10,7 @@ import shutil
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 import uuid
+import weakref
 
 from . import host_commands as host
 from .config import get_config
@@ -17,7 +18,7 @@ from .file_url import _linked
 from .paths import get_paths
 
 # Process-local metadata only: restart/host eviction means unknown, never resumed.
-_JOBS: dict[str, tuple[str, str, str, Path]] = {}
+_JOBS: dict[str, tuple[weakref.ReferenceType, str, Path]] = {}
 PROGRESS = 'ZBVD_PROGRESS:'
 FINAL = 'ZBVD_FILE:'
 
@@ -178,7 +179,9 @@ def start(url: str, timeout_s: int, playlist: bool, *, context, spec,
             for old in list(_JOBS):
                 if old not in host._JOBS:
                     _JOBS.pop(old, None)
-            _JOBS[jid] = (actor, where, engine, folder)
+            job = host._JOBS.get(jid)
+            if job is not None:
+                _JOBS[jid] = (weakref.ref(job), engine, folder)
     if not result.get('ok'):
         return {**result, 'text': '下载未成功启动；勿自动重试，请先核实。',
                 'payload': {**payload, 'folder': str(folder)}}
@@ -241,18 +244,27 @@ def _files(folder: Path) -> tuple[list[str], bool]:
     return sorted(files), partial
 
 
+def _metadata(jid: str):
+    """Host owns the job. Bind the download to that exact instance, not a chat or a recycled id."""
+    with host._LOCK:
+        meta = _JOBS.get(jid)
+        job = host._JOBS.get(jid)
+        if job is not None and meta is not None and meta[0]() is job:
+            return meta[1:]
+    return None
+
+
 def status(jid: str, *, actor: str, where_key: str) -> dict[str, Any]:
     result = host.status(jid, actor=actor, where_key=where_key)  # Identity before metadata/files.
     if not result.get('ok'):
         if result.get('error_code') == 'jid_unknown':
             return {**result, 'text': '下载状态 unknown：服务重启、作业淘汰或编号不存在；不代表仍在运行。',
-                    'payload': {'jid': jid, 'status': 'unknown'}}
+                    'payload': {'jid': jid, 'status': 'unknown', 'job_state': 'unknown'}}
         return result
-    with host._LOCK:
-        meta = _JOBS.get(jid)
-    if meta is None or meta[:2] != (actor, where_key):
-        return _fail('video_download_unknown', '没有当前会话的下载元信息，状态 unknown。')
-    _, _, engine, folder = meta
+    meta = _metadata(jid)
+    if meta is None:
+        return _fail('video_download_unknown', '没有匹配的下载作业记录，状态 unknown。')
+    engine, folder = meta
     view = dict(result['payload'])
     try:
         paths, partial = _files(folder)
@@ -266,6 +278,9 @@ def status(jid: str, *, actor: str, where_key: str) -> dict[str, Any]:
     if state == 'exitcode':
         state = ('completed' if view.get('exit_code') == 0 and view.get('cleaned') and paths and not partial
                  else 'failed' if view.get('cleaned') else 'cleanup_pending')
+    if state != 'running':
+        from .job_notices import phase
+        view['job_state'] = phase(state)
     view['paths_complete'] = state == 'completed'
     view.update(status=state, engine=engine, folder=str(folder), paths=paths if state == 'completed' else [],
                 partial=partial or has_files and state != 'completed')
@@ -286,10 +301,9 @@ def cancel(jid: str, *, actor: str, where_key: str) -> dict[str, Any]:
     if not verified.get('ok'):
         return verified
     with host._LOCK:
-        meta = _JOBS.get(jid)
-    if meta is None or meta[:2] != (actor, where_key):
-        return _fail('video_download_unknown', '不是当前会话可识别的下载作业。')
-    result = host.cancel(jid, actor=actor, where_key=where_key)
+        if _metadata(jid) is None:
+            return _fail('video_download_unknown', '没有匹配的下载作业记录，未取消。')
+        result = host.cancel(jid, actor=actor, where_key=where_key)
     if not result.get('ok'):
         return result
     current = status(jid, actor=actor, where_key=where_key)

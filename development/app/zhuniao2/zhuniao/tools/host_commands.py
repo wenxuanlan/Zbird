@@ -23,7 +23,8 @@ def _gate(name: str) -> str:
     if not isinstance(actor, str) or not actor.strip():
         return "当前上下文没有有效执行身份，拒绝。"
     where_key = getattr(context, "where_key", "")
-    if not isinstance(where_key, str) or not where_key.strip():
+    if not isinstance(where_key, str) or (not where_key.strip() and execution.job_owner(context) is None
+                                         and not execution.executor_id(context)):
         return "当前上下文没有会话标识，拒绝。"
     spec = TOOLS.get(name)
     if spec is None or not context.permits(spec):

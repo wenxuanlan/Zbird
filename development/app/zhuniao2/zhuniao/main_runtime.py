@@ -105,6 +105,17 @@ class MainRuntime:
         self._accepting = True
         self._driver = self._loop.create_task(self._drive(), context=Context())
 
+    def new_input_operation(self):
+        self._owner()
+        if not self._accepting:
+            raise RuntimeError('main runtime not accepting')
+        return self._gate.new_operation()
+
+    def notice_port(self, *, dependencies=None):
+        from .inputs import NoticePort
+        from .tools import tool_snapshot
+        return NoticePort(self, grants=tool_snapshot, dependencies=dependencies)
+
     def _owner(self):
         if asyncio.get_running_loop() is not self._loop:
             raise RuntimeError('main runtime requires its owner loop')

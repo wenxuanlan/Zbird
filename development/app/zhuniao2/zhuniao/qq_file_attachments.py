@@ -1,5 +1,5 @@
 """Private QQ file capabilities; only the trusted WS boundary may issue them."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import secrets
 import threading
@@ -23,6 +23,27 @@ class Attachment:
     file_hash: str
     url: str
     expires: float
+    account: str
+    owner: object | None = field(repr=False)
+
+    @property
+    def source(self):
+        return dict(account=self.account, where=self.where, uid=self.actor, message_id=self.message_id)
+
+
+def receiving_account():
+    from . import qq
+    return str(qq._strict_id(qq.ONLINE['qq号']) or '')
+
+
+def receiving_owner():
+    """WS runs outside execution.bind. Snapshot the installed session, never the first reader."""
+    from . import main_runtime
+    try:
+        runtime = main_runtime.current()
+    except RuntimeError:
+        return None
+    return getattr(getattr(runtime, '_session', None), '_owner', None)
 
 
 def metadata(data):
@@ -57,11 +78,21 @@ def _expire():
 
 def receive(incoming, event):
     """Called by WS before provenance/history; original event is never model input."""
-    from .qq import _segments
+    from .qq import _segments, _strict_id
     actor, where = str(incoming.get('uid') or ''), str(incoming.get('where') or '')
     segments = _segments(event.get('message'))
     if not isinstance(segments, list):
         return
+    account = receiving_account()
+    sender = event.get('sender')
+    mid = event.get('message_id')
+    valid = (event.get('post_type') == 'message' and event.get('message_type') == 'private'
+             and actor.isascii() and actor.isdigit() and not actor.startswith('0')
+             and actor == str(event.get('user_id') or '') and where == 'private:' + actor
+             and (not isinstance(sender, dict) or 'user_id' not in sender or str(sender['user_id']) == actor)
+             and type(mid) in (int, str) and mid and str(mid).strip() and mid == incoming.get('message_id')
+             and ('self_id' not in event or (account and str(_strict_id(event['self_id'])) == account)))
+    owner = receiving_owner() if valid and account else None
     issued, seen = [], set()
     with _LOCK:
         _expire()
@@ -79,16 +110,13 @@ def receive(incoming, event):
             info = metadata(data)
             ident = ''
             digest, url = str(data.get('file_hash') or ''), str(data.get('url') or '')
-            if (event.get('post_type') == 'message' and event.get('message_type') == 'private'
-                    and actor.isascii() and actor.isdigit() and not actor.startswith('0')
-                    and actor == str(event.get('user_id') or '') and incoming.get('message_id')
-                    and where == 'private:' + actor and len(issued) < LIMIT
+            if (valid and len(issued) < LIMIT
                     and len(fid) <= 1024 and len(digest) <= 256 and len(url) <= 8192):
                 if len(_ITEMS) >= LIMIT:
                     del _ITEMS[next(iter(_ITEMS))]
                 ident = secrets.token_hex(16)
-                _ITEMS[ident] = Attachment(actor, where, str(incoming.get('message_id') or ''),
-                    info['name'], info['size'], fid, digest, url, time.monotonic() + TTL)
+                _ITEMS[ident] = Attachment(actor, where, str(mid), info['name'], info['size'],
+                                          fid, digest, url, time.monotonic() + TTL, account, owner)
             issued.append(dict(info, attachment_id=ident))
     incoming['文件'] = issued
     marks = '\n'.join(f"[会话附件编号：{item['attachment_id']}]" for item in issued if item['attachment_id'])
@@ -97,14 +125,32 @@ def receive(incoming, event):
             incoming[key] = str(incoming.get(key) or '') + '\n' + marks
 
 
-def resolve(ident, actor, where):
+def _lookup(ident):
     with _LOCK:
         _expire()
         item = _ITEMS.get(ident) if isinstance(ident, str) else None
-        if (not actor or where != 'private:' + actor or item is None
-                or item.actor != actor or item.where != where):
+        if item is None or item.account != receiving_account():
             raise ValueError('qq_attachment_unavailable')
         return item
+
+
+def resolve(ident, actor, where):
+    """Original private source check for receipt display and scoped delegations."""
+    item = _lookup(ident)
+    if not actor or where != 'private:' + actor or item.actor != actor or item.where != where:
+        raise ValueError('qq_attachment_unavailable')
+    return item
+
+
+def resolve_for_context(ident, ctx):
+    from . import execution
+    owner = execution.job_owner(ctx)
+    if owner is None:
+        return resolve(ident, ctx.actor, ctx.where_key)
+    item = _lookup(ident)
+    if not item.account or item.owner is not owner:
+        raise ValueError('qq_attachment_unavailable')
+    return item
 
 
 def describe(files, actor, where):

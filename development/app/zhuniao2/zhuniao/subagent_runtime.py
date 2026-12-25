@@ -48,6 +48,8 @@ class Host:
 
 _lock = threading.Lock()
 _jobs: dict[str, _Job] = {}
+# Instance-local bindings survive plugin reload, never a runtime reset.
+_subagent_bindings: dict[str, Any] = {}
 _notices: list[dict[str, Any]] = []
 _seen: dict[tuple[str, int], None] = {}
 _host: Host | None = None
@@ -81,6 +83,9 @@ def bind_host(loop: Any, wake: Callable[[], Any]) -> Host:
     global _host, _accepting
     host = Host(loop, wake)
     with _lock:
+        if _host is None and not _accepting and not _jobs:
+            # After a clean service generation ended, no principal may recover these bindings.
+            _subagent_bindings.clear()
         _host = host
         _accepting = True
         pending = bool(_notices)
@@ -291,5 +296,6 @@ def reset() -> None:
             raise RuntimeError('cannot reset while subagent threads are registered')
         _notices.clear()
         _seen.clear()
+        _subagent_bindings.clear()
         _host = None
         _accepting = True

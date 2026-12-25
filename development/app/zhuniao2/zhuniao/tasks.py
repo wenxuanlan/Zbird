@@ -30,6 +30,45 @@ SKIP = "跳过"
 
 STATUSES = (OPEN, DONE, GIVE_UP, SKIP)
 
+# 库中只存随机关联号。重启后无法核验原主体，不按发言者重新认领。
+_PRINCIPAL_PREFIX = "task_principal:"
+_DELEGATION_NAMESPACE = uuid.uuid4()
+
+
+def delegated(context):
+    return bool(context and (context.depth or context.parent_id or context.delegation_root_id))
+
+
+def _label(context, *, register=False):
+    from . import execution
+    if delegated(context):
+        # 只认直接执行编号，不认同一父级或根委派；换进程即失效，无需长留每个子上下文。
+        return uuid.uuid5(_DELEGATION_NAMESPACE, context.id).hex
+    return execution.principal_label(context, register=register)
+
+
+def principal_access(task, context, conn):
+    """None 仅表示旧记录；新任务只认原主过程或准确绑定的在跑工作。"""
+    from . import execution, task_scene
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (_PRINCIPAL_PREFIX + task["tid"],)).fetchone()
+    if row is None:
+        return None
+    label = _label(context)
+    if label is not None and label == row["value"]:
+        return True
+    if context is None or execution.job_owner(context) is not None:
+        return False
+    run_id = context.delegation_root_id or context.parent_id or context.id
+    if not run_id:
+        return False
+    try:
+        run = task_scene._brief_run(task, task_scene.load(task["tid"], conn), conn, run_id)
+    except ValueError:
+        return False
+    return (run["origin"] == "chat" and context.actor == run["owner"]
+            and context.where_key == run["source_where"])
+
+
 # 允许迁移（不新增状态）：
 # finish: OPEN/GIVE_UP/SKIP -> DONE；DONE -> DONE 可补写结果，不重复计数。
 # give_up: OPEN/SKIP -> GIVE_UP；GIVE_UP -> GIVE_UP 可补写原因；DONE 不得降级。
@@ -60,6 +99,8 @@ def create(
 ) -> dict[str, Any]:
     """开一个活；任务数量不设业务上限。"""
 
+    from . import execution, task_scene
+    label = _label(execution.current(), register=True)
     with _write_scope(_batch) as conn:
         tid = _new_tid()
         ts = now_ms()
@@ -71,6 +112,16 @@ def create(
                 ts, ts, OPEN, 1 if self_continue else 0, 0, 0, int(priority), engine,
             ),
         )
+        if label is not None:
+            conn.execute("INSERT INTO meta(key,value,updated_ms) VALUES(?,?,?)",
+                         (_PRINCIPAL_PREFIX + tid, label, ts))
+            try:
+                source, mid = execution.trusted_chat_owner()
+            except PermissionError:
+                pass  # 自主工作没有原始来信，不据地址补造。
+            else:
+                if (source.actor, source.where_key) == (who, where_key):
+                    task_scene.save(tid, {"source_message_id": mid}, conn)
     _mirror_task(tid, _batch)
     return {"ok": True, "tid": tid, "目标": goal, "状态": OPEN, "下一步": next_step}
 
@@ -79,8 +130,12 @@ def create(
 def delegate(goal: str, jid: str, *, tid: str = "", where_key: str = "", who: str = "", _batch=None) -> dict[str, Any]:
     """登记或复用当前委托人的任务；后台分身结束后仍由主代理核验目标。"""
     if tid:
+        from . import execution
         task = _batch.execute("SELECT * FROM tasks WHERE tid=?", (tid,)).fetchone()
-        if not task or task["where_key"] != where_key or task["who"] != who or task["status"] != OPEN:
+        access = principal_access(task, execution.current(), _batch) if task else False
+        if access is None:
+            access = task["where_key"] == where_key and task["who"] == who
+        if not access or task["status"] != OPEN:
             return {"ok": False, "为什么": "任务不存在、已结束或不属于当前委托人/会话"}
         if str(task["engine"]).startswith("subagent:"):
             job = _batch.execute("SELECT status FROM jobs WHERE jid=?", (task["engine"].split(":", 1)[1],)).fetchone()
@@ -121,12 +176,16 @@ def get(tid: str) -> dict[str, Any] | None:
 
 
 def require_owned(tid: str, context=None) -> dict[str, Any]:
-    from . import execution, task_scene, work_runs
+    from . import db, execution, task_scene, work_runs
     context = context or execution.current()
     task = get(tid)
-    if context is None or not task or task["who"] != context.actor:
+    if context is None or not task:
         raise PermissionError("任务不存在或不属于当前执行身份")
-    if context.where_key != task["where_key"] and task_scene.load(tid).get("delivery"):
+    with db.ro() as conn:
+        access = principal_access(task, context, conn)
+    if access is False or (access is None and task["who"] != context.actor):
+        raise PermissionError("任务不存在或不属于当前执行身份")
+    if access is None and context.where_key != task["where_key"] and task_scene.load(tid).get("delivery"):
         raise PermissionError("请回到约定的原私聊办理")
     run = work_runs.get(context.id)
     if run and run.get("tid") != tid:
@@ -138,11 +197,29 @@ def open_tasks() -> list[dict[str, Any]]:
     return rows("SELECT * FROM tasks WHERE status=? ORDER BY priority DESC, updated_ms DESC", (OPEN,))
 
 
-def listing(*, status: str = "", limit: int = 50) -> list[dict[str, Any]]:
-    if status:
-        out = rows("SELECT * FROM tasks WHERE status=? ORDER BY updated_ms DESC LIMIT ?", (status, int(limit)))
+def listing(*, status: str = "", limit: int = 50, context=None) -> list[dict[str, Any]]:
+    from . import db, execution, work_runs
+    sql = "SELECT t.* FROM tasks t"
+    args = []
+    if context is not None:
+        # 在 LIMIT 前过滤，不能让别人的新任务挤掉本主过程的工作。
+        label = _label(context)
+        worker_tid = ""
+        if execution.job_owner(context) is None:
+            run = work_runs.get(context.delegation_root_id or context.parent_id or context.id)
+            if run:
+                with db.ro() as conn:
+                    task = conn.execute("SELECT * FROM tasks WHERE tid=?", (run["tid"],)).fetchone()
+                    if task and principal_access(task, context, conn):
+                        worker_tid = task["tid"]
+        sql += " LEFT JOIN meta p ON p.key=? || t.tid WHERE (p.key IS NULL OR p.value=? OR t.tid=?)"
+        args.extend((_PRINCIPAL_PREFIX, label, worker_tid))
     else:
-        out = rows("SELECT * FROM tasks ORDER BY updated_ms DESC LIMIT ?", (int(limit),))
+        sql += " WHERE 1"
+    if status:
+        sql += " AND t.status=?"
+        args.append(status)
+    out = rows(sql + " ORDER BY t.updated_ms DESC LIMIT ?", (*args, int(limit)))
     for t in out:
         t["步骤数"] = int(scalar("SELECT COUNT(*) FROM task_steps WHERE tid=?", (t["tid"],), default=0) or 0)
     return out
@@ -415,7 +492,8 @@ def _submission(tid, delivery, active):
 
 def brief(tid: str, *, run_id: str = "", context=None) -> str:
     """当前任务的临时只读简报；工作请求指定运行编号，独立查阅可省略。"""
-    from . import db, task_delivery, task_scene
+    from . import db, execution, task_delivery, task_scene
+    context = context or execution.current()
     with db.ro() as conn:
         conn.execute("BEGIN")
         task = conn.execute("SELECT * FROM tasks WHERE tid=?", (tid,)).fetchone()
@@ -423,6 +501,8 @@ def brief(tid: str, *, run_id: str = "", context=None) -> str:
             if run_id:
                 raise ValueError("任务不存在")
             return "没有这个活。"
+        if context is not None and principal_access(task, context, conn) is False:
+            raise ValueError("任务不存在或不属于当前执行身份")
         scene, active, package, steps = task_scene.brief_sources(task, conn, run_id=run_id)
 
     opened = task["status"] == OPEN
@@ -489,7 +569,7 @@ def brief(tid: str, *, run_id: str = "", context=None) -> str:
         if submission not in task_delivery.HELD and (not active or active["status"] in ("queued", "running")):
             path = "" if verified else "verify_task 核验通过 → "
             if submission == "pending":
-                path += "send_file(name=文件名) 回原私聊，确认提交 → "
+                path += "由原任务用 send_file(name=文件名) 回原私聊，确认提交 → "
             lines.append(f"未完成：{path}finish_task 收尾。进展用 checkpoint_task，等待用 wait_task。")
     if task["steps"] or scene["wait"] or next_step_cut:
         lines.append("详情：task_progress(detail=true)")

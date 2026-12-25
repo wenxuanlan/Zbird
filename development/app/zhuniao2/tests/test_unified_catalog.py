@@ -10,6 +10,7 @@ from test_main_session import context, submit
 from test_window_continuity import desk
 from zhuniao import brain, context_budget, execution, llm, responses, work_context
 from zhuniao.tools import ToolSpec, tool_snapshot
+from zhuniao.tools.qq_actions import project
 
 
 def test_same_folded_menu_for_every_window_notice_and_activity(desk):
@@ -17,7 +18,7 @@ def test_same_folded_menu_for_every_window_notice_and_activity(desk):
     menus = []
     def model(messages, **kw):
         schemas = schemas_by_name(kw['tools'])
-        assert capabilities(messages, kw['tools']) == (set(grants) - WRITE_TOOLS) | {'chat_inbox'}
+        assert capabilities(messages, kw['tools']) == (set(project(grants)) - WRITE_TOOLS) | {'chat_inbox'}
         assert str(messages).index('【可查的工具目录') < str(messages).index('【本次材料来源，非发送目标】')
         menus.append((schemas, directory(messages), set(execution.current().grants), brain.latest_metrics()))
         return reply('略过')
@@ -32,7 +33,7 @@ def test_same_folded_menu_for_every_window_notice_and_activity(desk):
     for schemas, index, actual, metrics in menus:
         assert (schemas, index) == menus[0][:2] and actual == (set(grants) - WRITE_TOOLS)
         assert {'read_file', 'search_files', 'command_status', 'run_command', 'recent_chat', 'chat_inbox', 'load_tools'} <= schemas.keys()
-        assert set(schemas) - {'load_tools'} | set(index) == (set(grants) - WRITE_TOOLS) | {'chat_inbox'}
+        assert set(schemas) - {'load_tools'} | set(index) == (set(project(grants)) - WRITE_TOOLS) | {'chat_inbox'}
         assert 'calendar_list' in index and 'calendar_list' not in schemas
         assert 'select_execution_source' not in index
         assert metrics['deferred_tools'] == len(index) and metrics['catalog_tokens_estimate'] > 0

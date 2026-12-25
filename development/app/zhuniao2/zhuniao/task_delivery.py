@@ -13,12 +13,29 @@ ACCEPTED = ("confirmed", "manual_sent")
 HELD = ("sending", "unknown", "not_sent")
 
 
+def _account():
+    from .qq_file_attachments import receiving_account
+    return receiving_account()
+
+
+def check_account(delivery):
+    if "account" in delivery and delivery["account"] != _account():
+        raise PermissionError("原私聊接收账号已变化，请核对交付约定。")
+
+
+def check_source(task, delivery, ctx):
+    check_account(delivery)
+    if (task["who"] != ctx.actor or task["where_key"] != ctx.where_key
+            or delivery["target"] != ctx.where_key or ctx.where_key != "private:" + ctx.actor):
+        raise ValueError("须由原委托人在原私聊办理。")
+
+
 def contract(ctx, message_id, name, contains, revision=1):
     if not file_url.valid_name(name) or name.startswith(".zb-trash"):
         raise ValueError("delivery_file 请填文件名，不带目录。")
     if ctx.where_key != "private:" + ctx.actor or not ctx.actor.isdecimal() or not message_id:
         raise ValueError("文件交付需要原 QQ 私聊的真实来信。")
-    return dict(file=name, target=ctx.where_key, message_id=message_id, revision=revision,
+    return dict(file=name, target=ctx.where_key, message_id=message_id, revision=revision, account=_account(),
                 original_file=name, original_message_id=message_id,
                 contains=task_scene.text(contains, "delivery_contains", limit=500),
                 status="pending", updated_ms=now_ms())
@@ -59,11 +76,12 @@ def direct_conflict(path):
         source, mid = None, ""
     if source and registered(source, mid, path.name):
         return True
+    # files/ 是共享的；换一条输入不能绕过同一份文件尚未解除的交付约定。
     return bool(db.one("""
         SELECT 1 FROM tasks t JOIN meta m ON m.key=? || t.tid
-         WHERE t.status=? AND t.who=? AND json_valid(m.value)
+         WHERE t.status=? AND json_valid(m.value)
            AND json_extract(m.value,'$.delivery.file')=? COLLATE NOCASE LIMIT 1""",
-        (task_scene.PREFIX, tasks.OPEN, ctx.actor, path.name)))
+        (task_scene.PREFIX, tasks.OPEN, path.name)))
 
 
 def needs_clarification(ctx, goal):
@@ -76,7 +94,7 @@ def needs_clarification(ctx, goal):
 
 def _artifact(d, ctx):
     from .tools import TOOLS, workspace
-    if ctx.where_key != d["target"] or not ctx.permits(TOOLS["read_file"]):
+    if not ctx.permits(TOOLS["read_file"]):
         raise PermissionError("请在原任务中核对文件和当前读取权限。")
     try:
         with work_grants.operation(ctx.file_policy), workspace._LOCK:
@@ -100,7 +118,9 @@ def inspect(tid, d):
     ctx = execution.current()
     if not ctx:
         raise ValueError("请由原任务读取并核验交付文件。")
-    tasks.require_owned(tid, ctx)
+    task = tasks.require_owned(tid, ctx)
+    if task["where_key"] != d["target"] or d["target"] != "private:" + task["who"]:
+        raise ValueError("交付目标与原任务来源不符")
     return _artifact(d, ctx)[1]
 
 
@@ -110,6 +130,8 @@ def _matches(tid, d, run):
             and receipt.get("tid") == tid and receipt.get("action_id")
             and receipt["action_id"] == d.get("submitted_action_id")
             and run and run.get("origin") == "chat" and run["id"] == receipt.get("run_id")
+            and run["tid"] == tid and run["session_id"] == "task:" + tid
+            and receipt.get("account") == d.get("account")
             and run["source_where"] == d["target"] == "private:" + run["owner"]
             and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("sha256")))
             and receipt["sha256"] == d.get("submitted_sha256")
@@ -133,6 +155,7 @@ def check_run(scene, ctx):
     """Check today's capabilities, not the names saved by an old process."""
     from .tools import TOOLS
     d = scene["delivery"]
+    check_account(d)
     if d["status"] in HELD:
         raise PermissionError("上次文件提交待核对或补发许可")
     if ctx.where_key != d["target"] or ctx.where_key != "private:" + ctx.actor:
@@ -167,16 +190,16 @@ def _claim(ctx, run, d, digest):
         fresh = work_runs.get(run["id"])
         scene = task_scene.load(tid, conn)
         check = scene["verification"]
-        if (fresh["status"] != "running" or not task["self_continue"]
-                or fresh["owner"] != ctx.actor or task["who"] != ctx.actor
-                or task["where_key"] != ctx.where_key or fresh["source_where"] != ctx.where_key
-                or ctx.where_key != d["target"] or ctx.where_key != "private:" + ctx.actor):
+        check_source(task, d, ctx)
+        if (not task_scene.matches_run(task, scene, fresh) or fresh["origin"] != "chat"
+                or fresh["id"] != ctx.id or fresh["status"] != "running" or not task["self_continue"]
+                or tasks.principal_access(task, ctx, conn) is False):
             raise ValueError("只能由正在执行的原私聊任务提交。")
         if (scene["delivery"] != d or d["status"] != "pending" or check["status"] != "verified"
                 or check.get("revision") != d["revision"] or check.get("sha256") != digest):
             raise ValueError("文件或约定未通过最新核验，先用 verify_task 核验。")
         receipt = dict(tid=tid, run_id=ctx.id, action_id=uuid.uuid4().hex, sha256=digest,
-                       target=d["target"], file=d["file"], revision=d["revision"],
+                       target=d["target"], file=d["file"], revision=d["revision"], account=d.get("account"),
                        message_id=d["message_id"], status="sending", started_ms=now_ms())
         scene["delivery"].update(status="sending", receipt=receipt, submitted_action_id=receipt["action_id"],
                                  submitted_sha256=digest, updated_ms=now_ms())
@@ -215,6 +238,7 @@ def submit(run, name, where, *, remote=False):
         return dict(ok=False, text="已保留上次提交记录，等待核对或补发许可。")
     staged = None
     try:
+        check_account(d)
         data, digest = _artifact(d, ctx)
         # Gateway can read asynchronously. Stage the exact verified bytes in
         # the same bounded slots as URL uploads; do not reopen a mutable path.
@@ -294,8 +318,9 @@ def revise(tid, file, contains, goal):
         scene = task_scene.load(tid, conn)
         old = scene.get("delivery")
         run = task_scene.latest_run(tid)
-        if not old or old["target"] != ctx.where_key or task["where_key"] != ctx.where_key:
+        if not old:
             raise ValueError("须由原委托人在原私聊修改。")
+        check_source(task, old, ctx)
         if old["status"] in HELD or (run and run["status"] not in ("paused", "queued", "waiting")):
             raise ValueError("请先核对上次提交或等执行暂停。")
         if (mid == old["message_id"] or (run and mid == run["message_id"])

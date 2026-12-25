@@ -181,6 +181,11 @@ def tool_snapshot() -> dict[str, ToolSpec]:
     return active_tools(TOOLS.copy())
 
 
+def model_view(grants):
+    """Compact presentation only; never use as the dispatch authorization."""
+    return qq_actions.project(grants)
+
+
 def validate_spec(spec: ToolSpec) -> None:
     if not isinstance(spec.name, str) or not spec.name.strip():
         raise ValueError("工具名字为空")
@@ -412,7 +417,7 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
         t0 = time.time()
         ok, err, reason = True, "", ""
         try:
-            with execution.bind(context):
+            with execution.bind_action(context, spec, call_args):
                 if name in {"open_video", "watch_video_segment"}:
                     from .. import video_watch
                     raw = video_watch.trace_call(name, call_id, spec.handler, call_args)
@@ -441,9 +446,9 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
                 ok = raw["ok"] is True
                 if not ok:
                     err = str(raw.get("error") or raw.get("error_code") or "工具返回业务失败")
-            if isinstance(raw, dict) and (raw.get("status") == "unknown" or raw.get("error_code") == "qq_result_unknown"):
+            if unknown := execution.unknown_result(raw):
                 ok = False
-                err = "qq_result_unknown"
+                err = unknown
         except Exception:
             ok = False
             text = "工具已调用，但返回结果无法解析；请查询实际结果，再决定是否重试。"
@@ -481,7 +486,7 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
                 fields = ("observation_id", "rule_revision", "run_id", "script_version", "id", "revision")
                 details.update({k: payload[k] for k in fields if k in payload})
         _event("tool_result", context=context, tool=name,
-               status="unknown" if err == "qq_result_unknown" else "ok" if ok else "failed",
+               status="unknown" if err in execution.UNKNOWN_CODES else "ok" if ok else "failed",
                ms=ms, call_id=call_id, text=summary, details=details)
         try:
             audit_copy = tool_record(audit_scope, {"args": args, "result": text, "error": err})
@@ -497,6 +502,10 @@ def call_spec(spec: ToolSpec | None, args: dict[str, Any] | None = None, *, name
             for key in ("status", "error_code"):
                 if isinstance(raw.get(key), str):
                     result[key] = raw[key]
+        if err in execution.UNKNOWN_CODES:
+            result["error_code"] = err
+            if result.get("status") != "processing":
+                result["status"] = "unknown"
         if failure_stage:
             result["stage"] = failure_stage
         if name == 'read_image' and ok:
@@ -627,6 +636,8 @@ def count() -> int:
 
 # ---- 登记各家的工具（导入即登记）----
 from . import activity_memory, association_words, basic, browser, desktop, documents, free_activity, host_commands, images, intentions, kb, media, memory_manage, method_guides, moderation, music, net, observations, owner, planner, promises, qq, qq_admin, qq_albums, qq_extras, qq_faces, qq_files, qq_queries, qq_qzone, qq_social, skills, spaces, system, task_tools, video, video_download, work_context, workspace  # noqa: E402,F401
+
+from . import qq_actions  # noqa: E402,F401 — bind only after the original actions exist
 
 __all__ = [
     "Param",

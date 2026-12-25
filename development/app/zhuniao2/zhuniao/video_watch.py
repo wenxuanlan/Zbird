@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 import hashlib
 import io
 import json
@@ -10,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -117,6 +119,72 @@ def _identity():
     return c.actor, c.where_key
 
 
+@dataclass(frozen=True)
+class Reference:
+    """Only a freshly verified source can issue this in-process capability."""
+    original: execution.ExecutionContext
+    key: tuple
+    created: float
+    source: str
+    account: str
+    stopped: threading.Event | None
+
+    @property
+    def kind(self):
+        return self.key[0] if self.key[0] in ('local', 'qq') else 'bili'
+
+    def permitted(self, context):
+        from .video_jobs import permitted
+        if time.time() - self.created > TTL or (self.stopped and self.stopped.is_set()):
+            return False
+        if self.kind == 'qq':
+            from .qq_file_attachments import receiving_account
+            if not self.account or self.account != receiving_account():
+                return False
+        spec = self.original.grants.get('open_video')
+        return spec is not None and permitted(self.original, context, spec, local=self.kind == 'local')
+
+
+# Writes are serialized by _LOCK. Transcript reads only take an immutable snapshot.
+_REFERENCES: dict[str, Reference] = {}
+
+
+def reference(ident):
+    return _REFERENCES.get(ident) if isinstance(ident, str) else None
+
+
+def _cache_id(actor, where, key):
+    context = execution.current()
+    owner = execution.job_owner(context)
+    if owner is None and not execution.executor_id(context):
+        return hashlib.sha256(json.dumps([actor, where, *key], ensure_ascii=False).encode()).hexdigest()
+    for ident, ref in list(_REFERENCES.items()):
+        if time.time() - ref.created > TTL:
+            del _REFERENCES[ident]
+        elif ref.key == key and execution.job_owner(ref.original) is owner and ref.permitted(context):
+            return ident
+    # Never claim a deterministic legacy cache, including at the identical address.
+    return secrets.token_hex(32)
+
+
+def _publish(staged, folder, manifest, key, account=''):
+    from .video_jobs import BACKGROUND
+    context = execution.current()
+    ref = None
+    if execution.job_owner(context) is not None or execution.executor_id(context):
+        job = BACKGROUND.get()
+        ref = Reference(job.original if job else context, key, manifest['created'],
+                        manifest['source'], account, job.stopped if job else None)
+        if not ref.permitted(context):
+            raise VideoError('video_cache_expired_or_forbidden')
+        # Marker only. Neither a credential nor an owner can be recovered from disk.
+        manifest['runtime_only'] = True
+        _save(staged, manifest)
+    os.replace(staged, folder)
+    if ref is not None:
+        _REFERENCES[folder.name] = ref
+
+
 def _safe(path):
     path = Path(path)
     if any(file_url._linked(p) for p in (path, *path.parents)):
@@ -179,6 +247,7 @@ def _quota(root, reserve=0, *, protect=None):
         for p in target.rglob('*'):
             _safe(p)
         shutil.rmtree(target)
+        _REFERENCES.pop(target.name, None)
         # ponytail: rescan after each eviction; track per-directory sizes if cache count grows.
         total = usage()
         if total + reserve <= CACHE_LIMIT:
@@ -384,7 +453,18 @@ def _load(video_id, actor, where, *, allow_legacy=False):
     except FileNotFoundError:
         raise VideoError('video_cache_missing_reopen') from None
     manifest = json.loads(raw)
-    if manifest.get('actor') != actor or manifest.get('where_key') != where or time.time() - manifest['created'] > TTL:
+    context = execution.current()
+    ref = reference(video_id)
+    if (execution.job_owner(context) is not None or execution.executor_id(context)
+            or manifest.get('runtime_only') or ref is not None):
+        if (ref is None or not manifest.get('runtime_only') or not ref.permitted(context)
+                or (actor, where) != (context.actor, context.where_key)
+                or (manifest.get('actor'), manifest.get('where_key')) != (ref.original.actor, ref.original.where_key)
+                or manifest.get('created') != ref.created or manifest.get('source') != ref.source
+                or manifest.get('source_kind', 'bili') != ref.kind
+                or (ref.kind == 'local' and manifest.get('file_generation') != context.file_policy.generation)):
+            raise VideoError('video_cache_expired_or_forbidden')
+    elif manifest.get('actor') != actor or manifest.get('where_key') != where or time.time() - manifest['created'] > TTL:
         raise VideoError('video_cache_expired_or_forbidden')
     if manifest.get('source_kind') == 'local':
         _local_permission(manifest.get('file_generation'))
@@ -938,18 +1018,26 @@ def _cached(ident, actor, where):
 def _open_material(actor, where, *, attachment_id='', path=''):
     from . import video_attachments, work_grants
     attachment = None
+    account = ''
     if attachment_id:
         try:
-            attachment = video_attachments.resolve(attachment_id, actor, where)
+            attachment = video_attachments.resolve_for_context(attachment_id, execution.current())
         except ValueError as exc:
             raise VideoError(str(exc)) from None
+        if execution.job_owner(execution.current()) is not None or execution.executor_id(execution.current()):
+            from .qq_file_attachments import receiving_account
+            from .video_jobs import BACKGROUND
+            job = BACKGROUND.get()
+            account = receiving_account()
+            if not account or attachment.account != account or (job and job.account != account):
+                raise VideoError('video_cache_expired_or_forbidden')
     if not _LOCK.acquire(blocking=False):
         raise VideoError('video_busy')
     staged = None
     try:
         root = _root()
         if attachment is not None:
-            ident = hashlib.sha256(json.dumps([actor, where, 'qq', attachment_id], ensure_ascii=False).encode()).hexdigest()
+            ident = _cache_id(actor, where, ('qq', attachment_id))
             cached = _cached(ident, actor, where)
             if cached is not None:
                 return _watch(ident, 0, min(2100, cached['duration_s']), False, actor, where)
@@ -1004,7 +1092,8 @@ def _open_material(actor, where, *, attachment_id='', path=''):
             _container(media)
             source, title, kind = '本地视频', '本地视频', 'local'
             key = digest.hexdigest() + ':' + generation
-        ident = hashlib.sha256(json.dumps([actor, where, kind, key], ensure_ascii=False).encode()).hexdigest()
+        if attachment is None:
+            ident = _cache_id(actor, where, (kind, key))
         folder = root / ident
         m = _cached(ident, actor, where)
         if m is None:
@@ -1014,7 +1103,7 @@ def _open_material(actor, where, *, attachment_id='', path=''):
                      title=title, source_kind=kind, file_generation=generation,
                      duration_s=duration, audio=audio, fps=fps, subtitle_status='missing', subtitles=[], batches={})
             _save(staged, m)
-            os.replace(staged, folder)
+            _publish(staged, folder, m, (kind, key), account)
             staged = None
         return _watch(ident, 0, min(2100, m['duration_s']), False, actor, where)
     finally:
@@ -1030,10 +1119,10 @@ def open_video(url='', attachment_id='', path=''):
     if attachment_id or path:
         return _open_material(actor, where, attachment_id=attachment_id, path=path)
     bvid, page = parse_source(url)
-    ident = hashlib.sha256(json.dumps([actor, where, bvid, page], ensure_ascii=False).encode()).hexdigest()
     if not _LOCK.acquire(blocking=False):
         raise VideoError('video_busy')
     try:
+        ident = _cache_id(actor, where, (bvid, page))
         root = _root()
         folder = root / ident
         if folder.exists():
@@ -1050,7 +1139,7 @@ def open_video(url='', attachment_id='', path=''):
             staged = Path(tempfile.mkdtemp(prefix='.prepare-', dir=root))
             try:
                 m = _prepare(bvid, page, staged, actor, where)
-                os.replace(staged, folder)
+                _publish(staged, folder, m, (bvid, page))
             finally:
                 if staged.exists():
                     shutil.rmtree(staged)

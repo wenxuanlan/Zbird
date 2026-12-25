@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 
-from . import execution, visual_batches, work_grants
+from . import execution, video_jobs, video_watch, visual_batches, work_grants
 from .outbound_gate import current_operation
 from .visual_batches import VideoProjection, sample_times, video_counts, video_key
 
@@ -36,7 +36,7 @@ class TimeoutNotice:
 
     def visible(self, context, request, conversation):
         owner = self.original
-        if ((owner.actor, owner.where_key, owner.skill_origin)
+        if (not video_jobs.same_owner(owner, context) or (owner.actor, owner.where_key, owner.skill_origin)
                 != (context.actor, context.where_key, context.skill_origin)
                 or owner.file_policy is not context.file_policy):
             return []
@@ -81,34 +81,32 @@ class Recording:
     label: str
     parts: list[dict]
     parked: bool = False
+    restore_for: str = ''
+    reference: video_watch.Reference | None = None
 
     @property
     def video_id(self):
         return self.key[0]
 
     def permitted(self, context):
-        spec = self.original.grants[self.tool]
-        if (not self.original.permits(spec) or not context.permits(spec)
-                or self.original.file_policy is not context.file_policy):
-            return False
-        try:
-            work_grants.require(context.file_policy)
-        except PermissionError:
-            return False
-        if not self.local:
-            return True
-        read = self.original.grants.get('read_file')
-        return read is not None and self.original.permits(read) and context.permits(read)
+        return (video_jobs.permitted(self.original, context, self.original.grants[self.tool], local=self.local)
+                and (self.reference is None or self.reference.permitted(context)))
 
 
 def _records(history, context):
     return [v for v in history.get((context.actor, context.where_key), ())
-            if v.original.skill_origin == context.skill_origin]
+            if v.original.skill_origin == context.skill_origin and video_jobs.same_owner(v.original, context)]
+
+
+def _owned(history, context):
+    if execution.job_owner(context) is None:
+        return _records(history, context)
+    return [v for entries in history.values() for v in entries if video_jobs.same_owner(v.original, context)]
 
 
 def visible_runs(history, context):
     """可复用的视频引用来自通过原始及当前许可复核的提交，不凭历史文本恢复。"""
-    return {record.source['run_id'] for record in _records(history, context) if record.permitted(context)}
+    return {record.source['run_id'] for record in _owned(history, context) if record.permitted(context)}
 
 
 def remember(history, source, context, material, parts):
@@ -118,7 +116,10 @@ def remember(history, source, context, material, parts):
         return
     records = _records(history, context)
     video_id = material['video_id']
+    reference = video_watch.reference(video_id)
     local = material['local']
+    if local is None and reference is not None:
+        local = reference.kind == 'local'
     if local is None:
         local = next((v.local for v in reversed(records) if v.video_id == video_id),
                      'read_file' in context.grants)
@@ -138,6 +139,7 @@ def remember(history, source, context, material, parts):
     record = Recording(source=dict(source), original=context, tool=material['tool'], key=key,
                        coverage_rank=(counts['image_parts'], len(sample_times(body)[0])),
                        local=local, comparison=material.get('comparison', ''), label=label,
+                       reference=reference,
                        parts=same.parts if same else deepcopy(body))
     history.setdefault((context.actor, context.where_key), []).append(record)
 
@@ -149,11 +151,12 @@ _SWITCH = frozenset({"web_search", "web_read", "browser_open", "run_command", "c
 def after_tool(history, context, name, ok):
     if name not in _SWITCH and not (name in ("free_activity_goal", "video_transcript") and ok):
         return
-    records = _records(history, context)
+    records = _owned(history, context)
     if records and not records[-1].parked:
         # 最新回执被归档时，旧记录也不能因此自动展开。
         for record in records:
             record.parked = True
+            record.restore_for = ''
 
 
 def messages(history, context, current, visible, conversation, fits, *, pending=()):
@@ -164,7 +167,12 @@ def messages(history, context, current, visible, conversation, fits, *, pending=
         records[:] = [v for v in records if v.source['video_ref'] in live]
         if not records:
             del history[key]
-    records = _records(history, context)
+    records = _owned(history, context)
+    if execution.job_owner(context) is not None:
+        # 主过程共享可查的回执，不共享自动投影。显式恢复只消费一次。
+        records = [v for v in records if v.restore_for == context.id]
+        for record in records:
+            record.restore_for = ''
     if not records:
         return []
     token = current_operation()
@@ -227,34 +235,41 @@ def messages(history, context, current, visible, conversation, fits, *, pending=
 
 def control(session, history, visible, context, action, video_id):
     # Visible receipts and both authorizations, not knowledge of a cache id, confer access.
-    records = [r for r in _records(history, context)
+    records = [r for r in _owned(history, context)
                if r.source in visible and r.permitted(context) and (not video_id or r.video_id == video_id)]
+    if action == 'restore' and not video_id and execution.job_owner(context) is not None:
+        records = [r for r in records if r.original.id == context.id]
     if action == 'status':
-        lines = []
+        from .job_notices import phase
+        lines, jobs = [], []
         if not video_id and session:
             for source in session._snapshot():
-                other = source.context
-                if ((other.actor, other.where_key, other.skill_origin)
-                        != (context.actor, context.where_key, context.skill_origin)
-                        or other.file_policy is not context.file_policy):
-                    continue
                 for job in source.video_jobs:
-                    if other.permits(job.spec) and context.permits(job.spec):
+                    if job.visible(context):
                         state = '处理结束，待通知' if job.future.done() else job.stage
+                        status = 'pending_notice' if job.future.done() else 'queued' if job.stage == '排队中' else 'running'
+                        jobs.append({'job_id': job.id, 'job_state': phase(status), 'stage': state})
                         lines.append(f'job_id={job.id} {job.spec.name}：{state}，完成后自动通知。')
         for record in reversed(records[-6:]):
             lines.append(('已收起 ' if record.parked else '已提交 ') + record.label
                          + visual_batches.coverage(record.parts))
         if len(records) > 6:
             lines.append('这里只列最近六批，可指定 video_id 查询。')
-        return dict(ok=True, text='\n'.join(lines) or '当前无可见的视频任务或提交记录。')
+        return dict(ok=True, text='\n'.join(lines) or '当前无可见的视频任务或提交记录。', payload={'jobs': jobs})
     if not records:
         return dict(ok=False, text='当前没有符合条件且仍可用的提交回执。')
     if action == 'park':
         for record in records:
             record.parked = True
+            record.restore_for = ''
         return dict(ok=True, text='已收起历史视频图文，原材料仍保留。')
     target = records[-1]
+    if execution.job_owner(context) is not None:
+        for record in records:
+            if record.video_id == target.video_id:
+                record.parked = False
+                record.restore_for = context.id
+        return dict(ok=True, text='已选择该片，下次请求按预算附入一次。')
     for record in records:
         if record.video_id == target.video_id:
             record.parked = False

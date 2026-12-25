@@ -8,6 +8,7 @@ from . import context_budget
 BACKGROUND_TARGET = 32_000
 # Historical records predating structured unknown outcomes have this exact host suffix.
 UNKNOWN_SUFFIX = '\n结果未知：这条请求可能已经发出去了，不要重试。'
+ACTION_UNKNOWN_SUFFIX = '\n结果未知：动作可能已生效，先核实，不要重试。'
 
 
 def task_index():
@@ -74,7 +75,7 @@ def _required(group, live, latest, pinned, videos, images, pending):
         return True
     return any(row.get('tool_call_id') in pinned or
                (row.get('source') or {}).get('status') == 'unknown' or
-               str(row.get('content') or '').endswith(UNKNOWN_SUFFIX) for row in group[1:])
+               str(row.get('content') or '').endswith((UNKNOWN_SUFFIX, ACTION_UNKNOWN_SUFFIX)) for row in group[1:])
 
 
 class WorkingSet:

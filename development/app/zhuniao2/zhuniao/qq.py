@@ -157,10 +157,9 @@ def can_speak(where_key: str) -> bool:
             from . import execution, private_chat
 
             # Local needs its own gate-valid target policy; QQ mute/quota do not apply.
-            # A bound execution must be for this exact target; the trusted main loop
-            # binding stays coordinated by the local transport, not widened here.
+            # Main dispatch carries a checked explicit destination; never replace the input address.
             context = execution.current()
-            if context is not None and context.where_key != where_key:
+            if context is not None and context.where_key != where_key and not execution.explicit_destination(where_key):
                 return False
             return bool(private_chat.is_local(where_key)) and bool(private_chat.can_send(where_key))
         kind, target = split_where(where_key)

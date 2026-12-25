@@ -49,6 +49,21 @@ def latest_run(tid, conn=None):
     return max(found, key=lambda r: (r["created_ms"], r["id"]), default=None)
 
 
+def matches_run(task, scene, run):
+    """来源是受托执行的核对依据，不是主过程的身份。"""
+    if (not run or run["tid"] != task["tid"] or run["owner"] != task["who"]
+            or run["session_id"] != "task:" + task["tid"]):
+        return False
+    if run.get("origin") == "management":
+        return run["source_where"] == "management:tasks" and not scene.get("delivery")
+    if run.get("origin") != "chat" or run["source_where"] != task["where_key"]:
+        return False
+    if scene.get("source_message_id") and run["message_id"] != scene["source_message_id"]:
+        return False
+    delivery = scene.get("delivery")
+    return not delivery or delivery.get("target") == task["where_key"] == "private:" + task["who"]
+
+
 def _brief_run(task, scene, conn, run_id):
     """主请求只认本次执行；独立查阅按 latest_run 的顺序取本任务最新运行。"""
     if run_id:
@@ -59,12 +74,7 @@ def _brief_run(task, scene, conn, run_id):
             (work_runs.KEY_PREFIX + "*", task["tid"]))
     run = max(work_runs._decode([dict(r) for r in rows]), key=lambda r: (r["created_ms"], r["id"]), default=None)
     # 管理页可接手同一主人仅登记的普通任务；文件交付始终绑定原私聊。
-    source_ok = run and (
-        (run.get("origin") == "chat" and run["source_where"] == task["where_key"])
-        or (run.get("origin") == "management" and run["source_where"] == "management:tasks"
-            and not scene.get("delivery")))
-    if not (run and run["tid"] == task["tid"] and run["owner"] == task["who"]
-            and run["session_id"] == "task:" + task["tid"] and source_ok):
+    if not matches_run(task, scene, run):
         run = None
     if run_id and (not run or run["id"] != run_id or run["status"] != "running"
                    or task["status"] != tasks.OPEN or not task["self_continue"]):
@@ -295,6 +305,9 @@ def control(tid, action, *, confirm_unknown=False, note="",
             task = tasks.get(tid)
             if not task or task["who"] != context.actor:
                 raise PermissionError("历史任务不属于当前管理身份，不自动接管")
+            with db.ro() as conn:
+                if tasks.principal_access(task, context, conn) is not None:
+                    raise PermissionError("主过程任务不能按发言者转为管理任务")
             work_runs.enqueue_chat(tid, context, "", origin="management")
     with work_runs.CHAT_LOCK, write_scope() as conn:
         task = _open(tid, conn)
@@ -328,6 +341,10 @@ def control(tid, action, *, confirm_unknown=False, note="",
         elif action == "resume":
             from . import task_delivery
             delivery = scene.get("delivery") or {}
+            if scene.get("source_message_id") and not matches_run(task, scene, run):
+                raise ValueError("执行与原任务来源不符")
+            if delivery:
+                task_delivery.check_account(delivery)
             if pinned and (run["id"] != expected_run_id or delivery.get("revision") != expected_delivery_revision):
                 raise ValueError("交付版本或执行编号已变，请刷新后重新核对")
             if delivery.get("status") in task_delivery.HELD:

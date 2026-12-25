@@ -427,6 +427,8 @@ class _Proposal:
     where_key: str
     expires_at: float
     file_policy: work_grants.Selection
+    main_owner: object | None = field(default=None, repr=False)
+    executor_id: str = field(default="", repr=False)
 
 
 @dataclass
@@ -458,12 +460,11 @@ class _Job:
     watcher: Any = None         # 看门狗线程：作业收尾的唯一所有者
     file_policy: work_grants.Selection | None = None
     main_owner: object | None = field(default=None, repr=False)
+    executor_id: str = field(default="", repr=False)
+    completion_seen: bool = False
 
     def belongs_to(self, actor, where_key):
-        if self.main_owner is not None:
-            return self.main_owner is _main_owner(actor, where_key)
-        return (self.actor, self.where_key) == (actor, where_key)
-
+        return _belongs(self, actor, where_key)
 
 def _live_count() -> int:
     """占并发名额的作业：还在跑，或者终态但没确认清理（没清干净不能悄悄让位）。"""
@@ -509,6 +510,8 @@ def _identity(actor: Any, where_key: Any) -> str:
 
     if not isinstance(actor, str) or not actor.strip() or len(actor) > 128:
         return "actor 为空或无效"
+    if where_key == "" and (_main_owner(actor, where_key) is not None or _executor_id(actor, where_key)):
+        return ""
     if not isinstance(where_key, str) or not where_key.strip() or len(where_key) > 256:
         return "会话标识（where_key）为空或无效"
     return ""
@@ -859,13 +862,28 @@ def _start_impl(job: _Job, cwd: Path) -> None:
 
 
 def _main_owner(actor, where_key):
-    from .execution import current
+    from .execution import current, job_owner
     ctx = current()
-    if (ctx is not None and not ctx.depth and not ctx.parent_id
-            and ctx.approval_source == 'open:tool-policy'
-            and (ctx.actor, ctx.where_key) == (actor, where_key)):
-        return ctx.main_owner
+    if ctx is not None and (ctx.actor, ctx.where_key) == (actor, where_key):
+        return job_owner(ctx)
     return None
+
+
+def _executor_id(actor, where_key):
+    from .execution import current, executor_id
+    ctx = current()
+    return executor_id(ctx) if ctx and (ctx.actor, ctx.where_key) == (actor, where_key) else ""
+
+
+def _belongs(record, actor, where_key):
+    owner = _main_owner(actor, where_key)
+    if record.main_owner is not None or owner is not None:
+        return record.main_owner is owner
+    delegate = _executor_id(actor, where_key)
+    if record.executor_id or delegate:
+        return bool(delegate) and record.executor_id == delegate
+    # Only legacy callers without a principal use the original exact address.
+    return (record.actor, record.where_key) == (actor, where_key)
 
 
 def _current_file_policy() -> work_grants.Selection:
@@ -904,7 +922,8 @@ def propose(command: str, cwd: str, *, actor: str, where_key: str, timeout_s: in
         if _live_count() >= JOBS_MAX:
             return _fail("jobs_full", f"并发作业已满 {JOBS_MAX} 个，等结束再提案。")
         _PENDING[token] = _Proposal(token, command, str(resolved), timeout_s, actor, where_key,
-                                    now + PENDING_TTL_S, policy)
+                                    now + PENDING_TTL_S, policy, _main_owner(actor, where_key),
+                                    _executor_id(actor, where_key))
     text = (
         f"命令提案 token={token}\n"
         f"批准：/批准命令 {token}\n"
@@ -941,8 +960,8 @@ def decide(token: str, approve: bool, *, actor: str, where_key: str,
         prop = _PENDING.get(token)
         if prop is None:
             return _fail("token_unknown", "这个批准令牌不存在、已用过或已过期。")
-        if prop.actor != actor or prop.where_key != where_key:
-            return _fail("token_foreign", "这个批准令牌不属于当前会话，未消费、未执行。")
+        if not _belongs(prop, actor, where_key):
+            return _fail("token_foreign", "这个批准令牌不属于当前执行主体，未消费、未执行。")
         if _now() >= prop.expires_at:
             _PENDING.pop(token, None)
             return _fail("token_expired", "批准令牌已过期（5 分钟），提案作废，未执行。")
@@ -965,9 +984,9 @@ def decide(token: str, approve: bool, *, actor: str, where_key: str,
         return _fail(exc.code, f"执行前复核工作目录失败，命令未执行：{exc.text}",
                      {"token": token, "jid": ""})
 
-    job = _Job(jid=uuid.uuid4().hex[:16], actor=actor, where_key=where_key, command=prop.command,
+    job = _Job(jid=uuid.uuid4().hex[:16], actor=prop.actor, where_key=prop.where_key, command=prop.command,
                cwd=str(cwd), timeout_s=prop.timeout_s, started_at=_now(), started_wall=time.time(),
-               file_policy=prop.file_policy, main_owner=_main_owner(actor, where_key))
+               file_policy=prop.file_policy, main_owner=prop.main_owner, executor_id=prop.executor_id)
     job.starting = True  # 注册那一刻就算「启动中」：shutdown 只取消、绝不碰启动句柄
     with _LOCK:
         if not _ADMISSION:
@@ -1142,8 +1161,10 @@ def status(jid: str, *, actor: str, where_key: str) -> dict[str, Any]:
         if job is None:
             return _fail("jid_unknown", "没有这个作业（可能还在跑但编号不对，或已超出保留上限）。")
         if not job.belongs_to(actor, where_key):
-            return _fail("jid_foreign", "这个作业不属于当前会话。")
+            return _fail("jid_foreign", "这个作业不属于当前执行主体。")
+        from .job_notices import phase
         view = _view(job)
+        view["job_state"] = phase(job.status, stopping=job.cancel_requested, exit_code=job.exit_code)
     tail = view["output_tail"]
     shown = tail[-OUTPUT_SHOW:]
     head = (f"作业 {job.jid}：{view['status']}"
@@ -1152,7 +1173,9 @@ def status(jid: str, *, actor: str, where_key: str) -> dict[str, Any]:
     head += f"\n工作目录：{job.cwd}\n超时：{job.timeout_s} 秒"
     if view["duration_s"] is not None:
         head += f"，耗时 {view['duration_s']} 秒"
-    if view["running"]:
+    if view["job_state"] == "stopping":
+        head += "，已请求停止，仍在运行（command_status 再查）"
+    elif view["running"]:
         head += "，仍在运行（command_status 再查）"
     if view["status"] in TERMINAL and view["cleanup_pending"]:
         head += "\n注意：进程清理未确认（cleanup_pending），不能视为安全结束；请 shutdown 重试回收。"
@@ -1175,7 +1198,7 @@ def cancel(jid: str, *, actor: str, where_key: str) -> dict[str, Any]:
         if job is None:
             return _fail("jid_unknown", "没有这个作业。")
         if not job.belongs_to(actor, where_key):
-            return _fail("jid_foreign", "这个作业不属于当前会话。")
+            return _fail("jid_foreign", "这个作业不属于当前执行主体。")
         if job.status != RUNNING:
             if not job.cleaned:
                 return _fail("unclean",

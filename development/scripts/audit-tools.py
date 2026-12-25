@@ -83,14 +83,20 @@ def audit():
     schemas = tools.openai_tool_specs(context=ctx, include_danger=True)
     visible = {n for n, spec in snapshot.items() if ctx.permits(spec)}
     assert {s["function"]["name"] for s in schemas} == visible
+    display = tools.model_view({n: snapshot[n] for n in visible})
+    aliases = visible - display.keys()
+    schemas = [s for s in schemas if s["function"]["name"] in display]
     assert "recent_chat" in visible
     schemas.append(chat_windows.schema())
     menu = tool_catalog.menu(schemas, set())
     core = {s["function"]["name"] for s in menu.schemas}
-    short = json.loads(menu.prefix[1]["content"].split("\n", 1)[1])
+    groups = tool_catalog.parse_directory(menu.prefix[1]["content"])
+    short = {name: hint for items in groups.values() for name, hint in items.items()}
+    assert sum(map(len, groups.values())) == len(short)
+    assert all(tool_catalog.catalog_group(n) == g for g, items in groups.items() for n in items)
     assert len(core) == len(menu.schemas) and tool_catalog.LOAD in core
     assert not core.intersection(short) and set(short) == menu.deferred
-    assert core | set(short) == visible | dynamic
+    assert core | set(short) == set(display) | dynamic
     opened = set()
     assert menu.expand(sorted(short), opened, ctx)[0] and opened == set(short)
     full = tool_catalog.menu(schemas, opened)
@@ -104,22 +110,25 @@ def audit():
     print("# 竹鸟 2.6 工具逐项清单\n")
     print(f"合成新库：内置 {len(base)}，插件 {len(snapshot)-len(base)}，主过程入口 2；"
           f"人物旧账停用后减少 {len(retired)}。本次配置直接展示 {len(core)}（含两个入口），"
-          f"折叠 {len(short)}，策略未展示 {len(snapshot)-len(visible)}。\n")
+          f"折叠 {len(short)}，策略未展示 {len(snapshot)-len(visible)}。折叠目录分为 {len(groups)} 个用途组。"
+          f"另有 {len(aliases)} 个旧名仅作兼容，不重复展示。\n")
     print("逐项校验签名及声明、模拟最少/完整传参绑定，并校验目录展开前后的定义一致性。"
           "星号表示处理器接收可变关键字，绑定不能证明其内部消费了全部字段。"
           "风险列沿用 danger 元数据，不代表其他工具没有副作用。非真实外部调用验收。\n")
-    print("|工具|实现模块/插件|展示|声明必填字段|风险标记|")
-    print("|---|---|---|---|---|")
+    print("|工具|实现模块/插件|展示|声明必填字段|风险标记|用途组|")
+    print("|---|---|---|---|---|---|")
     for name, spec in sorted(snapshot.items()):
         module = inspect.getmodule(spec.handler)
         provider = module.__name__.split(".")[-1] if name in base else spec.source
         mode = "常驻" if name in core else "折叠" if name in short else "策略未展示"
+        if name in aliases:
+            mode = "兼容旧名"
         if name in retired:
             mode += "·旧账停用后移除"
         required = ", ".join(p.name for p in spec.params if p.required) or "—"
-        print(f"|{name}|{provider}{'＊' if variadic[name] else ''}|{mode}|{required}|{'是' if spec.danger else '—'}|")
-    print("|chat_inbox|chat_windows + brain|随原生 recent_chat 与收件箱|action|—|")
-    print("|load_tools|tool_catalog + brain|折叠目录时|names|—|")
+        print(f"|{name}|{provider}{'＊' if variadic[name] else ''}|{mode}|{required}|{'是' if spec.danger else '—'}|{tool_catalog.catalog_group(name)}|")
+    print(f"|chat_inbox|chat_windows + brain|随原生 recent_chat 与收件箱|action|—|{tool_catalog.catalog_group('chat_inbox')}|")
+    print(f"|load_tools|tool_catalog + brain|折叠目录时|names|—|{tool_catalog.catalog_group('load_tools')}|")
 
 
 def main():

@@ -98,11 +98,9 @@ def _check_tools(parent, names: frozenset[str]) -> dict[str, Any] | None:
     return None
 
 
-def _archive_tools(meta: dict[str, Any], parent) -> frozenset[str] | None:
-    """恢复已存工具名单；旧存档缺字段取父当前全部可用工具，损坏或重复拒绝。"""
+def _archive_tools(meta: dict[str, Any]) -> frozenset[str] | None:
+    """缺名单的历史结论仍可读，但不能凭今天的全部权限猜出原委派范围。"""
 
-    if "tools" not in meta:
-        return _tool_names(None, parent)
     raw = meta.get("tools")
     if not isinstance(raw, list) or not raw or any(
             not isinstance(n, str) or not n.strip() or n != n.strip() for n in raw):
@@ -114,8 +112,70 @@ def _archive_tools(meta: dict[str, Any], parent) -> frozenset[str] | None:
 
 
 def _not_found() -> dict[str, Any]:
-    # 跨 owner/session 与格式不对一律同一句，不泄露别处是否真的存在。
-    return {"ok": False, "text": "没有这个子会话，或它不属于当前委托人和会话。", "payload": None}
+    return {"ok": False, "text": "没有这个子会话，或它不属于当前执行主体。", "payload": None}
+
+
+# 和线程表同寿命，插件热重载仍能核验；持久层只记「必须有进程内绑定」，不记身份。
+_BINDINGS = subagent_runtime._subagent_bindings
+
+
+def _legacy(parent) -> bool:
+    """仅兼容没有主决策或独立授权标记的旧式根调用。"""
+    return not (parent.main_decision or parent.main_owner is not None or parent.approval_source
+                or parent.depth or parent.parent_id or parent.delegation_root_id
+                or parent.memory_scope != "session")
+
+
+class _Binding:
+    def __init__(self, parent, meta):
+        self.main = execution.job_owner(parent)
+        self.execution_id = parent.id
+        self.origin = {k: meta[k] for k in ("jid", "tid", "owner", "where", "task", "tools")}
+
+    def matches(self, parent, meta) -> bool:
+        if not all(meta.get(k) == v for k, v in self.origin.items()):
+            return False
+        current = execution.job_owner(parent)
+        if self.main is not None:
+            return current is self.main
+        # 委派只认直接执行者，不能用相同来处或共同的根委派认领兄弟任务。
+        return (current is None and parent.id == self.execution_id
+                and parent.actor == meta["owner"] and parent.where_key == meta["where"])
+
+
+def _owns(jid, meta, parent) -> bool:
+    if meta is None or parent is None or meta.get("jid", jid) != jid:
+        return False
+    binding = _BINDINGS.get(jid)
+    if binding is not None:
+        return meta.get("process_bound") is True and binding.matches(parent, meta)
+    # 重启后不能把带标记的存档降级成旧记录，也不把旧记录收编到主过程。
+    return ("process_bound" not in meta and _legacy(parent)
+            and meta.get("owner") == parent.actor and meta.get("where") == parent.where_key)
+
+
+def _owns_run(jid, meta, item) -> bool:
+    return (_owns(jid, meta, item["parent"]) and bool(item.get("run_token"))
+            and meta.get("run_token") == item["run_token"])
+
+
+def _delegate(parent, task: str, jid: str, tid: str):
+    """显式复用已关联的任务时，核对原分身归属，仍由任务层检查目标和状态。"""
+    from zhuniao import mirror_projection, tasks
+
+    who, where = parent.actor, parent.where_key
+    with mirror_projection.write_scope() as writer:
+        if tid:
+            row = writer.execute("SELECT engine, who, where_key FROM tasks WHERE tid=?", (tid,)).fetchone()
+            if row and str(row["engine"]).startswith("subagent:"):
+                previous = _jid(row["engine"].split(":", 1)[1])
+                meta, _ = _meta_load(previous)
+                if (not previous or not _owns(previous, meta, parent) or meta.get("tid") != tid
+                        or _status(meta) in _LIVE_STATUSES or _status(meta) == "unknown"):
+                    return {"ok": False, "为什么": "原分身归属或状态不允许重新委派。"}
+                if execution.job_owner(parent) is not None:
+                    who, where = row["who"], row["where_key"]
+        return tasks.delegate(task, jid, tid=tid, where_key=where, who=who, _batch=writer)
 
 
 def _jid(raw: Any) -> str:
@@ -183,21 +243,32 @@ def _update(jid: str, mutate, *, writer=None) -> dict[str, Any] | None:
     return None
 
 
-def _mark_status(jid: str, status: str, reason: str = "", *, only_live: bool = False,
-                 writer=None) -> bool:
-    """合并式改状态：终态不被降级覆盖；only_live 时只改还在跑的存档。"""
+def _mark_status(jid, status, reason, *, parent, run_token) -> bool:
+    """停止或启动失败只能改本轮，不能覆盖终态或刚预留的下一轮。"""
 
     def mutate(meta: dict[str, Any]) -> dict[str, Any] | None:
-        current = _status(meta)
-        if only_live and current not in _LIVE_STATUSES:
-            return None
-        if current in ('stopped', 'done', 'error', 'unknown'):
+        if (not _owns(jid, meta, parent) or meta.get("run_token") != run_token
+                or _status(meta) not in _LIVE_STATUSES):
             return None
         meta["status"] = status
         meta["reason"] = str(reason or "")
         return meta
 
-    return _update(jid, mutate, writer=writer) is not None
+    return _update(jid, mutate) is not None
+
+
+def _missing_worker(jid, meta, raw) -> bool:
+    """仅结算观察到的那份残留，不能把并发续问的新轮次误判为失联。"""
+    from zhuniao import mirror_projection, tasks
+
+    reason = "没有对应的后台线程，执行状态未知，需核实"
+    lost = dict(meta, status="unknown", reason=reason, updated_ms=_now_ms(),
+                version=int(meta.get("version") or 0) + 1)
+    with mirror_projection.write_scope() as writer:
+        if not _meta_save(jid, lost, raw, writer=writer):
+            return False
+        tasks.close_delegate(jid, "unknown", reason, 0, 0.0, _batch=writer)
+    return True
 
 
 def _clean_conversation(raw: Any) -> list[dict[str, Any]]:
@@ -317,10 +388,7 @@ class Subagent:
         brief = f"{背景}\n\n{task}".strip() if str(背景 or "").strip() else task
 
         jid = f"sa{uuid.uuid4().hex}"
-        from zhuniao import tasks
-
-        registered = tasks.delegate(task, jid, tid=str(tid or "").strip(),
-                                    where_key=parent.where_key, who=parent.actor)
+        registered = _delegate(parent, task, jid, str(tid or "").strip())
         if not registered.get("ok"):
             return {"ok": False, "text": registered.get("为什么", "任务登记失败"), "payload": registered}
         tid = registered["tid"]
@@ -340,18 +408,34 @@ class Subagent:
             "tool_count": 0,
             "tools": sorted(child.grants),  # 记实际到手名单，续聊严格按存档复核
         }
-        raw = _meta_save(jid, meta, "")
-        if not raw:
-            # jid 是随机的，撞上只可能是存档坏了；不派出没有存档的分身。
-            self._close_quietly(jid, "算了", "子会话存档登记冲突")
-            return {"ok": False, "text": "子会话存档登记冲突，没有派出分身。", "payload": {"tid": tid, "jid": jid}}
+        if not _legacy(parent):
+            meta["process_bound"] = True
+
+        def prepare():
+            # 与线程登记共用收件锁：不能先露出一份可被误判为重启残留的 queued。
+            if meta.get("process_bound"):
+                _BINDINGS[jid] = _Binding(parent, meta)
+            saved = False
+            try:
+                saved = bool(_meta_save(jid, meta, ""))
+                return saved
+            finally:
+                if not saved:
+                    _BINDINGS.pop(jid, None)
 
         item = dict(kind="spawn", text=brief, parent=parent, child=child, rounds=rounds,
-                    run_token=meta['run_token'], started=time.monotonic())
-        outcome = subagent_runtime.submit(jid, self._worker, item)
+                    run_token=meta['run_token'], started=time.monotonic(), host=subagent_runtime._host)
+        outcome = subagent_runtime.submit(jid, self._worker, item, prepare=prepare)
+        if outcome == "conflict":
+            self._close_quietly(jid, "算了", "子会话存档登记冲突")
+            return {"ok": False, "text": "子会话存档登记冲突，没有派出分身。", "payload": {"tid": tid, "jid": jid}}
         if outcome != "started":
             status = "error" if outcome == "failed" else "unknown"
-            self._mark_quietly(jid, status, "后台线程没有启动，分身没有派出")
+            try:
+                _mark_status(jid, status, "后台线程没有启动，分身没有派出",
+                             parent=parent, run_token=item["run_token"])
+            except Exception:  # noqa: BLE001
+                log.exception("子代理状态落库失败（%s）", jid)
             self._close_quietly(jid, "error" if outcome == "failed" else "unknown",
                                 "后台线程没有启动，分身没有派出")
             return {"ok": False, "text": "后台执行器没有接住这个分身，没有派出；需人工核实。",
@@ -381,7 +465,7 @@ class Subagent:
         if not self._active():
             return {"ok": False, "text": _STALE, "error_code": "plugin_generation_closed"}
         meta, _raw = _meta_load(key)
-        if meta is None or meta.get("owner") != parent.actor or meta.get("where") != parent.where_key:
+        if not _owns(key, meta, parent):
             return _not_found()
         tid = str(meta.get("tid") or "")
         status = _status(meta)
@@ -391,9 +475,9 @@ class Subagent:
         if status in ("stopped", "unknown"):
             return {"ok": False, "text": "这个子会话已停止或状态未知，不能续聊；需人工核实后重新委派。",
                     "payload": payload}
-        names = _archive_tools(meta, parent)
+        names = _archive_tools(meta)
         if names is None:
-            return {"ok": False, "text": "子会话存档里的工具范围不可信（名单损坏或重复），不能续聊；需人工核实。", "payload": payload}
+            return {"ok": False, "text": "子会话存档里的工具范围不可信（名单缺失、损坏或重复），不能续聊；需人工核实。", "payload": payload}
         refused = _check_tools(parent, names)  # 存档名单严格复核：撤销即拒，不缩不给
         if refused is not None:
             return {**refused, "payload": payload}
@@ -414,16 +498,18 @@ class Subagent:
                         name in parent.grants and parent.permits(parent.grants[name]))
         rounds = _rounds(parent, 轮数上限)
         item = dict(kind="message", text=text, parent=parent, child=child, rounds=rounds,
-                    started=time.monotonic())
+                    started=time.monotonic(), host=subagent_runtime._host)
         live = subagent_runtime.live(key)
         if live is None and status in ("running", "queued"):
             # 读取期间线程可能刚完成，重新确认持久状态，不误伤正常结算。
             fresh, _ = _meta_load(key)
-            if fresh is not None and _status(fresh) in ('done', 'error'):
+            if not _owns(key, fresh, parent):
+                return _not_found()
+            if fresh != meta:
                 return self.message_subagent(key, text, 轮数上限)
             # 旧进程残留：标 unknown，不拿半截会话重跑。
-            self._mark_quietly(key, "unknown", "没有对应的后台线程，执行状态未知，需核实")
-            self._close_quietly(key, "unknown", "执行状态未知，需核实")
+            if not _missing_worker(key, meta, _raw):
+                return {"ok": False, "text": "分身状态已变化，请重新查询。", "payload": payload}
             return {"ok": False, "text": "这个子会话的执行线程已经不在了，状态未知；需人工核实后重新委派。",
                     "payload": {**payload, "status": "unknown"}}
         outcome = subagent_runtime.enqueue(key, item)
@@ -440,8 +526,8 @@ class Subagent:
 
         def prepare():
             latest, raw = _meta_load(key)
-            if (latest is None or _status(latest) not in ('done', 'error') or
-                    latest.get('owner') != parent.actor or latest.get('where') != parent.where_key or
+            if (not _owns(key, latest, parent) or _status(latest) not in ('done', 'error') or
+                    _archive_tools(latest) != names or
                     _resumable(latest.get('conversation')) is None):
                 return False
             nxt = {**latest, 'status': 'queued', 'run_token': pending_token,
@@ -476,7 +562,7 @@ class Subagent:
         if not key:
             return _not_found()
         meta, _raw = _meta_load(key)
-        if meta is None or meta.get("owner") != parent.actor or meta.get("where") != parent.where_key:
+        if not _owns(key, meta, parent):
             return _not_found()
         tid = str(meta.get("tid") or "")
         status = _status(meta)
@@ -485,8 +571,9 @@ class Subagent:
         text = f"子会话 {key}（任务 #{tid}）状态：{status}。\n最新结论：{result or '（还没有结论）'}"
         if reason:
             text += f"\n备注：{reason}"
+        from zhuniao.job_notices import phase
         return {"ok": True, "text": text, "payload": {"tid": tid, "jid": key, "status": status,
-                                                     "结论": result, "reason": reason}}
+                                                     "job_state": phase(status), "结论": result, "reason": reason}}
 
     def stop_subagent(self, jid: str) -> dict[str, Any]:
         """停止一个分身：只发停止信号；线程真没停就如实报 stopping，不假 clean。"""
@@ -498,7 +585,7 @@ class Subagent:
         if not key:
             return _not_found()
         meta, _raw = _meta_load(key)
-        if meta is None or meta.get("owner") != parent.actor or meta.get("where") != parent.where_key:
+        if not _owns(key, meta, parent):
             return _not_found()
         tid = str(meta.get("tid") or "")
         status = _status(meta)
@@ -507,7 +594,8 @@ class Subagent:
         # 线程真没停就如实报 stopping，不假 clean。
         live, dropped = subagent_runtime.request_stop(key)
         if live == "stopping":
-            if not _mark_status(key, "stopping", "已请求停止，等待后台线程收手", only_live=True):
+            if not _mark_status(key, "stopping", "已请求停止，等待后台线程收手",
+                                parent=parent, run_token=meta.get("run_token")):
                 # 停止信号已经发出；存档被并发改写时如实说明，最终状态以回执为准。
                 return {"ok": True, "text": "停止信号已发出；存档被其它进程并发改写，"
                                             "最终状态以内部回执为准，需人工核实。",
@@ -520,13 +608,10 @@ class Subagent:
             return {'ok': False, 'text': '执行状态未知，停止不能代替核实历史副作用。', 'payload': payload}
         if status in ("stopped", "done", "error"):
             return {"ok": False, "text": f"这个子会话已经结束（{status}），不需要停止。", "payload": payload}
-        # 没有 live 线程：可能是空闲、也可能是旧进程残留；直接标 stopped，不假装跑过。
-        reason = "已按要求停止；没有后台线程在跑"
-        if not _mark_status(key, "stopped", reason):
-            return {"ok": False, "text": "子会话存档被其它进程改写，停止状态没有落库；需人工核实。", "payload": payload}
-        self._close_quietly(key, "算了", "已按要求停止，没有给出结论")
-        return {"ok": True, "text": "已停止这个子会话；没有后台线程在跑，任务已记为未完成。",
-                "payload": {**payload, "status": "stopped"}}
+        if not _missing_worker(key, meta, _raw):
+            return {"ok": False, "text": "分身状态已变化，请重新查询。", "payload": payload}
+        return {"ok": False, "text": "没有对应的后台线程，无法确认停止，需人工核实。",
+                "payload": {**payload, "status": "unknown"}}
 
     # ---------------------------------------------------------------- 后台
     def _worker(self, job, item: dict[str, Any]) -> None:
@@ -537,8 +622,7 @@ class Subagent:
         except BaseException:  # noqa: BLE001 - 线程不能静默死掉
             log.exception("子代理后台线程一轮异常（%s）", job.jid)
             meta, raw = _meta_load(job.jid)
-            if (meta is not None and _status(meta) in _LIVE_STATUSES
-                    and item.get('run_token') and meta.get('run_token') == item['run_token']):
+            if _owns_run(job.jid, meta, item) and _status(meta) in _LIVE_STATUSES:
                 self._finish(job, item, meta, raw, "unknown",
                              "后台线程异常退出，执行状态未知，需核实",
                              _clean_conversation(meta.get("conversation")), 0, 0,
@@ -557,42 +641,40 @@ class Subagent:
         # FIFO末尾补问只能继承自己前一轮；spawn/idle已在提交时预留。
         if not item.get('run_token'):
             latest, old = _meta_load(jid)
-            if (latest is None or not item.get('previous_token') or
+            if (not _owns(jid, latest, parent) or not item.get('previous_token') or
                     latest.get('run_token') != item['previous_token'] or
-                    latest.get('owner') != parent.actor or latest.get('where') != parent.where_key or
+                    _archive_tools(latest) != frozenset(child.grants) or
                     _status(latest) not in ('done', 'error')):
-                self._notify_failure(jid, parent, '前轮所有权已失效，补问未执行', 'archive_conflict')
+                self._notify_failure(jid, item, '前轮所有权已失效，补问未执行', 'archive_conflict')
                 return
             token = uuid.uuid4().hex
             pending = {**latest, 'run_token': token, 'status': 'queued',
                        'version': int(latest.get('version') or 0) + 1, 'updated_ms': _now_ms()}
             if not _meta_save(jid, pending, old):
-                self._notify_failure(jid, parent, '补问预留冲突，未执行', 'archive_conflict')
+                self._notify_failure(jid, item, '补问预留冲突，未执行', 'archive_conflict')
                 return
             item['run_token'] = token
         if not self._active():
             meta, raw = _meta_load(jid)
-            if (meta is not None and meta.get('run_token') == item['run_token'] and
-                    meta.get('owner') == parent.actor and meta.get('where') == parent.where_key and
+            if (_owns_run(jid, meta, item) and
                     _status(meta) in ('queued', 'stopping')):
                 self._finish(job, item, meta, raw, 'unknown', '插件已重载，本轮没有执行',
                              [], 0, 0, started, reason='plugin_generation_closed')
             else:
-                self._notify_failure(jid, parent, '旧轮所有权失效，未改存档', 'archive_conflict')
+                self._notify_failure(jid, item, '旧轮所有权失效，未改存档', 'archive_conflict')
             return
         meta = raw = None
         for _attempt in range(3):
             meta, raw = _meta_load(jid)
             if meta is None:
-                self._notify_failure(jid, parent, "存档不可读，本轮没有执行", "archive_unreadable")
+                self._notify_failure(jid, item, "存档不可读，本轮没有执行", "archive_unreadable")
                 return
-            if (meta.get('run_token') != item['run_token'] or meta.get('owner') != parent.actor or
-                    meta.get('where') != parent.where_key):
-                self._notify_failure(jid, parent, '提交轮次所有权已失效', 'archive_conflict')
+            if not _owns_run(jid, meta, item):
+                self._notify_failure(jid, item, '提交轮次所有权已失效', 'archive_conflict')
                 return
             status = _status(meta)
             if status == 'running':
-                self._notify_failure(jid, parent, '另一轮仍持有存档，拒绝接管', 'archive_conflict')
+                self._notify_failure(jid, item, '另一轮仍持有存档，拒绝接管', 'archive_conflict')
                 return
             if status in ("stopping", "stopped", "unknown") or (status == "done" and item.get("kind") == "spawn"):
                 if status == "stopping":
@@ -601,7 +683,7 @@ class Subagent:
                                  _clean_conversation(meta.get("conversation")), 0, 0, started,
                                  reason="stopped_before_round")
                 else:
-                    self._notify_failure(jid, parent, f"状态是 {status}，本轮没有执行", "not_started")
+                    self._notify_failure(jid, item, f"状态是 {status}，本轮没有执行", "not_started")
                 return
             nxt = dict(meta)
             nxt["status"] = "running"
@@ -615,14 +697,14 @@ class Subagent:
                 meta, raw = nxt, saved
                 break
         else:
-            self._notify_failure(jid, parent, "存档写入冲突，本轮没有执行", "archive_conflict")
+            self._notify_failure(jid, item, "存档写入冲突，本轮没有执行", "archive_conflict")
             return
         conversation = _clean_conversation(meta.get("conversation"))
         messages = [{"role": "system", "content": _FIXED_SYSTEM}]
         messages.extend(conversation)
         messages.append({"role": "user", "content": text})
         try:
-            thought = self._call_think(text, child=child, rounds=rounds, messages=messages, job=job, run_token=item['run_token'])
+            thought = self._call_think(text, child=child, rounds=rounds, messages=messages, job=job, item=item)
         except BaseException as exc:
             if not isinstance(exc, Exception):
                 # 线程被取消：留下 unknown，绝不冒充成功；审计失败不能顶掉取消。
@@ -668,7 +750,7 @@ class Subagent:
                      actual_rounds, tool_count, started, reason=note)
 
     def _call_think(self, text: str, *, child, rounds: int | None, messages: list[dict[str, Any]],
-                    job, run_token: str) -> Any:
+                    job, item) -> Any:
         from zhuniao import brain
 
         allowed = frozenset(child.grants)
@@ -676,7 +758,7 @@ class Subagent:
         def checkpoint(_name: str) -> None:
             child.budget.check()
             current, _ = _meta_load(job.jid)
-            if current is None or current.get('run_token') != run_token:
+            if not _owns_run(job.jid, current, item):
                 raise brain.ThinkStopped('子会话所有权已失效')
             if job.stop.is_set():
                 raise brain.ThinkStopped("子代理已请求停止")
@@ -691,20 +773,20 @@ class Subagent:
             return_conversation=True, checkpoint=checkpoint, messages=messages,
             shared_context=False, memory_block="",
             next_step_messages=lambda: _injected(job),
-            conversation_checkpoint=lambda convo: self._save_conversation(job.jid, convo, run_token),
+            conversation_checkpoint=lambda convo: self._save_conversation(job.jid, convo, item),
         )
         if self._think is not None:
             return self._think(text, **kwargs)
         return brain.think(text, **kwargs)
 
-    def _save_conversation(self, jid: str, conversation: list[dict[str, Any]], run_token: str) -> None:
+    def _save_conversation(self, jid: str, conversation: list[dict[str, Any]], item) -> None:
         """工具边界的完整会话落库：合并最新存档，只动 conversation，不覆盖停止标志。"""
 
         clean = _clean_conversation(conversation)
         if not clean:
             return
         saved = _update(jid, lambda meta: {**meta, "conversation": clean}
-                        if meta.get('run_token') == run_token and _status(meta) in _LIVE_STATUSES else None)
+                        if _owns_run(jid, meta, item) and _status(meta) in _LIVE_STATUSES else None)
         if saved is None:
             raise RuntimeError('子代理会话保存冲突，禁止继续新动作')
 
@@ -726,8 +808,7 @@ class Subagent:
             meta_latest, raw_latest = _meta_load(jid)
             if meta_latest is None:
                 break
-            token = meta.get('run_token')
-            if (meta_latest.get('run_token') != token or
+            if (not _owns_run(jid, meta_latest, item) or
                     meta_latest.get('round') != meta.get('round') or
                     meta_latest.get('owner') != meta.get('owner') or
                     meta_latest.get('where') != meta.get('where')):
@@ -754,7 +835,7 @@ class Subagent:
                 stored = True
             break
         if not stored:
-            self._notify_failure(jid, item.get("parent"), "存档写入冲突，结论没有落库，任务状态未动；需人工核实",
+            self._notify_failure(jid, item, "存档写入冲突，结论没有落库，任务状态未动；需人工核实",
                                  "archive_conflict")
             return False
         subagent_runtime.notify(dict(
@@ -762,15 +843,22 @@ class Subagent:
             where=str(nxt.get("where") or ""), status=status,
             result=truncate(nxt["result"], 2000), version=nxt["version"],
             round=nxt["round"], tool_count=nxt["tool_count"], reason=nxt["reason"],
-            parent=item.get("parent"), active=self._active, task=str(nxt.get("task") or "")))
+            parent=item["parent"], active=self._receipt_guard(item), task=str(nxt.get("task") or "")))
         return True
 
-    def _notify_failure(self, jid: str, parent, text: str, reason: str) -> None:
-        """本轮没跑/没落库：固定 reason 记进回执，不无声吞掉。"""
+    def _receipt_guard(self, item):
+        # Loop 取件和调用工具时都检查 active，宿主换代不能继承上一宿主的待投回执。
+        host = item["host"]
+        return lambda: self._active() and (host is None or host is subagent_runtime._host)
+
+    def _notify_failure(self, jid: str, item, text: str, reason: str) -> None:
+        """失去本轮归属时只记日志，不把新轮任务投给旧父，也不抢其去重键。"""
 
         meta, _raw = _meta_load(jid)
-        meta = meta or {}
-        status = _status(meta) if meta else "unknown"
+        if not _owns_run(jid, meta, item):
+            log.warning("子代理未投递回执（%s）：%s", jid, reason)
+            return
+        status = _status(meta)
         if status not in ("stopped", "error", "unknown"):
             status = "unknown"
         subagent_runtime.notify(dict(
@@ -778,7 +866,7 @@ class Subagent:
             where=str(meta.get("where") or ""), status=status, result=text,
             version=int(meta.get("version") or 0), round=int(meta.get("round") or 0),
             tool_count=int(meta.get("tool_count") or 0), reason=reason,
-            parent=parent, active=self._active, task=str(meta.get("task") or "")))
+            parent=item["parent"], active=self._receipt_guard(item), task=str(meta.get("task") or "")))
 
     # ---------------------------------------------------------------- 内部
     def _active(self) -> bool:
@@ -793,16 +881,10 @@ class Subagent:
         except Exception:  # noqa: BLE001 - 收尾失败不能顶掉正在返回的结果
             log.exception("子代理收尾失败（%s）", jid)
 
-    def _mark_quietly(self, jid: str, status: str, reason: str) -> None:
-        try:
-            _mark_status(jid, status, reason)
-        except Exception:  # noqa: BLE001
-            log.exception("子代理状态落库失败（%s）", jid)
-
     def reconcile(self) -> None:
         """插件装载时一次：只修旧进程残留的 live 存档，不碰本进程仍 live 的线程。"""
 
-        from zhuniao import db, mirror_projection, tasks
+        from zhuniao import db
 
         prefix = _META_PREFIX
         rows = db.rows("SELECT key, value FROM meta WHERE key LIKE ?", (prefix + "%",))
@@ -819,11 +901,7 @@ class Subagent:
                 continue  # 损坏：看板会标 unknown，不去猜
             if not isinstance(meta, dict) or _status(meta) not in _LIVE_STATUSES:
                 continue
-            reason = "进程重启后没有对应的后台线程，执行状态未知，需核实"
-            with mirror_projection.write_scope() as writer:
-                if not _mark_status(jid, "unknown", reason, only_live=True, writer=writer):
-                    continue
-                tasks.close_delegate(jid, "unknown", reason, 0, 0.0, _batch=writer)
+            _missing_worker(jid, meta, row["value"])
 
     # ---------------------------------------------------------------- 登记
     def get_tools(self) -> list[dict[str, Any]]:
@@ -833,9 +911,9 @@ class Subagent:
                 "说明": "登记任务并在后台派出分身，立即返回 jid；结论出来会作为内部回执交给你。默认使用父上下文当前允许的全部工具；显式 tools 仅缩小本次任务的工具选择，每项均复核父当前授权。不自动继承聊天、人格或私人历史。已有start_task任务时必须传tid复用；回执不等于原始目标完成，核验后再finish_task。要追问同一个分身用message_subagent，不要重复派。",
                 "参数": [
                     {"名字": "任务", "type": "string", "说明": "要分身干的事，写具体", "必填": True},
-                    {"名字": "背景", "type": "string", "说明": "分身不知道的当前聊天前情（可选）"},
+                    {"名字": "背景", "type": "string", "说明": "分身需要了解的任务背景（可选）"},
                     {"名字": "轮数上限", "type": "int", "说明": "最多几轮工具调用，默认 8"},
-                    {"名字": "tid", "type": "string", "说明": "已有任务编号；必须属于当前委托人和会话，空则自动登记"},
+                    {"名字": "tid", "type": "string", "说明": "可复用的已有任务编号，空则自动登记"},
                     {"名字": "tools", "type": "array", "说明": "可选：非空字符串数组，仅缩小本次任务的工具选择；不传则使用父上下文当前 permits 的全部工具。空数组或字符串不合法；名单里任何一项父上下文此刻未授权都整次拒绝，不静默缩。命令按宿主账户执行，不是工作区沙箱。"},
                 ],
                 "处理": self.spawn_subagent,
@@ -843,7 +921,7 @@ class Subagent:
             },
             {
                 "名字": "message_subagent",
-                "说明": "接着问同一个分身：它正在跑就排队（本轮跑完、到工具边界时处理），空闲就后台续接同一份会话存档，结论仍走内部回执。工具范围按存档重建，撤销或过期即拒绝续聊。回执仍不等于原始目标完成。只用于追问，不要用它重复建任务；跨委托人或跨会话一律拒绝。",
+                "说明": "接着问自己派出的分身：运行中排队，空闲就后台续接同一份存档。切换信息来源不用重新委派。工具范围按原委派复核，撤销或过期即拒绝续聊。结论仍走内部回执，不等于原始目标完成。",
                 "参数": [
                     {"名字": "jid", "type": "string", "说明": "spawn_subagent 返回的子会话编号（sa 开头的 34 位）", "必填": True},
                     {"名字": "message", "type": "string", "说明": "要追问的内容，写具体", "必填": True},
@@ -854,7 +932,7 @@ class Subagent:
             },
             {
                 "名字": "read_subagent",
-                "说明": "只读查看某个子会话的最新结论和状态（结论最多 2000 字），不返回完整对话。跨委托人或跨会话一律视为不存在。",
+                "说明": "只读查看自己派出的分身的最新结论和状态（结论最多 2000 字），不返回完整对话。其他执行主体的分身视为不存在。",
                 "参数": [
                     {"名字": "jid", "type": "string", "说明": "spawn_subagent 返回的子会话编号（sa 开头的 34 位）", "必填": True},
                 ],

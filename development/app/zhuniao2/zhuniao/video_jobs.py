@@ -8,12 +8,39 @@ from dataclasses import dataclass, field, replace
 from threading import Event
 from uuid import uuid4
 
-from . import execution, visual_batches
+from . import execution, visual_batches, work_grants
 from .outbound_gate import GateClosed
 from .visual_batches import video_counts
 
 BACKGROUND = ContextVar('video_background', default=None)
 TOOLS = frozenset({'open_video', 'watch_video_segment'})
+
+
+def same_owner(original, context):
+    owner = execution.job_owner(original)
+    current = execution.job_owner(context)
+    if owner is not None or current is not None:
+        return owner is current
+    if execution.executor_id(original) or execution.executor_id(context):
+        return execution.executor_id(original) == execution.executor_id(context)
+    return (original.actor, original.where_key, original.skill_origin) == (
+        context.actor, context.where_key, context.skill_origin)
+
+
+def permitted(original, context, spec, *, local=False):
+    if (not same_owner(original, context) or original.file_policy is not context.file_policy
+            or not original.permits(spec) or not context.permits(spec)):
+        return False
+    try:
+        work_grants.require(context.file_policy)
+        if execution.job_owner(original) is not None or execution.executor_id(original):
+            original.budget.check()
+    except (PermissionError, execution.BudgetExceeded):
+        return False
+    if not local:
+        return True
+    read = original.grants.get('read_file')
+    return read is not None and original.permits(read) and context.permits(read)
 
 
 def builtin(spec):
@@ -72,10 +99,28 @@ class Job:
     args: dict
     call_id: str
     comparison: str
+    original: execution.ExecutionContext = field(repr=False)
+    account: str = ''
     id: str = field(default_factory=lambda: uuid4().hex[:16])
     stopped: Event = field(default_factory=Event)
     future: Future = field(init=False)
     stage: str = '排队中'
+
+    def visible(self, context):
+        if self.stopped.is_set() or not builtin(self.spec):
+            return False
+        if self.account:
+            from .qq_file_attachments import receiving_account
+            if self.account != receiving_account():
+                return False
+        if self.spec.name == 'watch_video_segment' and execution.job_owner(context) is not None:
+            from .video_watch import reference
+            ref = reference(self.args.get('video_id'))
+            # The queue receipt exists even before the worker validates the id.
+            # A missing reference cannot release media: _load still requires it.
+            if ref is not None and not ref.permitted(context):
+                return False
+        return permitted(self.original, context, self.spec, local=bool(self.args.get('path')))
 
     def cancel(self):
         self.stopped.set()
@@ -129,13 +174,21 @@ class VideoPool:
             self._running.clear()
 
     def submit(self, session, source, spec, args, call_id, comparison, dispatch, context):
-        existing = next((j for j in source.video_jobs if j.spec is spec and j.args == args), None)
+        # Only the original live input owns collection and the notification. Repeated requests
+        # under the same principal may read the receipt, not move/re-enqueue the job.
+        inputs = session._snapshot() if execution.job_owner(context) is not None else (source,)
+        existing = next((j for lease in inputs for j in lease.video_jobs
+                         if j.spec is spec and j.args == args and j.visible(context)), None)
         if existing:
             job = existing
         else:
             if len(source.video_jobs) >= 3 or sum(len(s.video_jobs) for s in session._snapshot()) >= 8:
                 return dict(ok=False, text='后台视频任务已满，本次未受理。已有任务完成会自动通知。')
-            job = Job(spec, deepcopy(args), call_id, comparison)
+            account = ''
+            if args.get('attachment_id') and (execution.job_owner(context) is not None or execution.executor_id(context)):
+                from .qq_file_attachments import receiving_account
+                account = receiving_account()
+            job = Job(spec, deepcopy(args), call_id, comparison, context, account)
             job.future = self._executor.submit(self._run, copy_context(), job, dispatch, context, source.id)
             source.video_jobs.append(job)
             source.video_continuation = True
@@ -157,7 +210,7 @@ def collect(source, context, visuals):
             batch, note = job.future.result()
         except Exception:
             batch, note = None, '处理已停止或失败，未取得完整观察。'
-        if not builtin(job.spec) or not context.permits(job.spec):
+        if not job.visible(context):
             batch, note = None, '原视频授权不可用，材料已丢弃。'
         source.video_states[job.id] = 'prepared' if batch else 'failed'
         if batch:

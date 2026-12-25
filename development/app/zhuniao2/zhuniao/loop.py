@@ -1242,7 +1242,7 @@ class Loop:
         local_lines = []
         if local:
             # 固定来源说明：这是桌面私聊，不是 QQ；由服务端加，绝不让用户自称。
-            local_lines.append("【来源】这是本机桌面的私密对话；默认回复和附件都发回 local:desktop，不是 QQ。")
+            local_lines.append("【来源】这是本机桌面的私密对话；地址为 local:desktop，不是 QQ；没有默认收件人。")
             try:
                 committed = await self._tracker.run(
                     private_chat.prepare_incoming, inc,

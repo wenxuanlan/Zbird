@@ -2,7 +2,7 @@
 
 单进程服务，谁要跟她打交道都走这里：
 - **界面**（app/web 的 dist）读她的一切、改配置、让她干活；
-- **QQ 直连**（qq.py 的 OneBot WS 收、HTTP 发）由这个进程自己跑，不经过任何插件层。
+- **可选收件适配器**由本进程管理；QQ 直连关闭也可使用本地入口。
 
 为什么不用 MaiBot 自己的 WebUI：那是麦麦的控制台。竹鸟要有自己的驾驶舱——
 记忆、人物、活、日志、脾气，全在一页里看得到。
@@ -30,6 +30,7 @@ from ..execution import management_context
 
 log = get_logger("service")
 from .. import __version__ as VERSION
+_DEFAULT_QQ = object()
 
 
 def _mask(cfg: Any) -> dict[str, Any]:
@@ -54,14 +55,19 @@ def _ok(**kw: Any) -> dict[str, Any]:
     return {"ok": True, **kw}
 
 
-def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, context=None) -> FastAPI:
+def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, context=None,
+               qq: Any = _DEFAULT_QQ, adapters: tuple[Any, ...] = ()) -> FastAPI:
     """Construct the app with an optional explicitly supplied trusted Runtime.
 
     No runtime is built here and no configuration automatically activates one.
     The service owner validates and owns the supplied object; None preserves
     the default unconfigured path. Schema initialization happens at startup.
+    Pass qq=None for local-only wiring. Explicit adapters receive the live
+    main runtime and gate in start(runtime=..., gate=...).
     """
     if context is not None:
+        if adapters or (qq is not _DEFAULT_QQ and qq is not None):
+            raise ValueError('adapters belong to the legacy service')
         if study_runtime is not None or daily_summary_runtime is not None:
             raise ValueError('study/daily_summary runtime belongs to the legacy service')
         from .context_app import create_context_app
@@ -106,7 +112,10 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
         return JSONResponse({"ok": False, "为什么": str(exc)[:500], "接口": request.url.path}, status_code=500)
 
     # ================================================================ 生命周期
-    from .. import plugins, qq, schedule
+    from .. import plugins, schedule
+    if qq is _DEFAULT_QQ:
+        from .. import qq
+    qq_enabled = qq is not None and bool(get_config().get("qq_enabled", True))
     from ..loop import Loop
 
     from ..chat_windows import ChatInbox
@@ -115,7 +124,7 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
     from ..free_activity_runtime import Runtime as FreeActivityRuntime
 
     free_activity_runtime = FreeActivityRuntime(turn_loop=turn_loop)
-    owner = ServiceOwner(turn_loop=turn_loop, qq=qq, plugins=plugins,
+    owner = ServiceOwner(turn_loop=turn_loop, qq=qq, qq_enabled=qq_enabled, adapters=adapters, plugins=plugins,
                          schedule=schedule, init_schema=init_schema,
                          study_runtime=study_runtime, daily_summary_runtime=daily_summary_runtime,
                          free_activity_runtime=free_activity_runtime)
@@ -262,7 +271,7 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
             "数据库": db,
             "模型": _safe(llm.health),
             "署理": schedule.status(),
-            "QQ": _safe(qq.status),
+            "QQ": _safe(qq.status) if qq_enabled else {"在线": False, "说明": "QQ 未启用"},
                 "表情包": faces.stats(),
         "知识库": _safe(lambda: __import__("zhuniao.corpus", fromlist=["kb_stats"]).kb_stats()["总数"]),
             "工具数": _safe(lambda: __import__("zhuniao.tools", fromlist=["count"]).count()),
@@ -582,6 +591,9 @@ def create_app(*, study_runtime: Any = None, daily_summary_runtime: Any = None, 
     def qq_wire() -> dict[str, Any]:
         """QQ 专线状态：网关在不在、登的是谁、好友/群多少、能调多少接口。"""
 
+        if not qq_enabled:
+            return {"QQ": {"在线": False, "号": "—", "昵称": "", "好友": 0, "群": 0,
+                           "接口数": 0, "网关": "", "说明": "QQ 未启用"}}
         from ..tools import qq as qq_mod
 
         info = qq_mod._llbot("get_login_info", {}) or {}

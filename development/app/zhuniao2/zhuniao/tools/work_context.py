@@ -50,6 +50,8 @@ def bind_session(owner: str, session_id: str, *, shared: bool = False) -> None:
     """把当前执行上下文绑定到这个工作会话；不绑定，两个工具都拒绝。"""
 
     for label, value in (("owner", owner), ("session_id", session_id)):
+        if shared and label == "session_id" and value == "":
+            continue  # A local event has no chat address. The shared store has its own key.
         if type(value) is not str or not value.strip() or len(value) > work_context.MAX_IDENTITY:
             raise ValueError(f"{label} 必须是不超过 {work_context.MAX_IDENTITY} 字符的非空字符串")
     _BOUND.set({"owner": owner, "session_id": session_id, "shared": shared,

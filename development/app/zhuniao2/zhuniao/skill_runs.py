@@ -114,8 +114,21 @@ def _scope(ctx, *, active=False) -> tuple[str, str, str, str]:
         work_grants.require(ctx.file_policy)
         if workspace != _canonical(get_paths().workspace_dir):
             raise PermissionError("工作区已变更，不能继续本次技能。")
-    origin = "child:" + ctx.id if ctx.memory_scope == "none" or ctx.depth > 0 else ctx.skill_origin
+    label = execution.principal_label(ctx, register=True)
+    if label:
+        origin = "principal:" + label + ":" + ctx.file_policy.generation
+    else:
+        origin = "child:" + ctx.id if ctx.memory_scope == "none" or ctx.depth > 0 else ctx.skill_origin
+        if origin.startswith("principal:"):
+            raise PermissionError("无效的技能归属。")
     return ctx.actor, ctx.where_key, workspace, origin
+
+
+def _scope_filter(scope):
+    # Preserve the actual input on each row. Do not wildcard the address of legacy runs.
+    if scope[3].startswith("principal:"):
+        return "workspace=? AND origin=?", scope[2:]
+    return _SCOPE, scope
 
 
 def _identifier(value, field, *, optional=False):
@@ -129,8 +142,9 @@ def _get(conn, run_id, scope=None):
     sql = "SELECT * FROM skill_runs WHERE run_id=?"
     params = (run_id,)
     if scope is not None:
-        sql += " AND " + _SCOPE
-        params += scope
+        clause, selector = _scope_filter(scope)
+        sql += " AND " + clause
+        params += selector
     row = conn.execute(sql, params).fetchone()
     return dict(row) if row is not None else None
 
@@ -138,7 +152,7 @@ def _get(conn, run_id, scope=None):
 def _require_run(conn, run_id, scope):
     row = _get(conn, run_id, scope)
     if row is None:
-        raise ValueError("本来源没有这个技能运行。")
+        raise ValueError("当前执行主体没有这个技能运行。")
     return row
 
 
@@ -171,7 +185,7 @@ def _result(row, *, just_emitted=False, replayed=False, current=False):
     data.update(output=json.loads(row["output"]), emitted=bool(row["emitted"]), just_emitted=just_emitted)
     code = row["error_code"]
     if code:
-        if code != "qq_result_unknown" or current:
+        if code not in execution.UNKNOWN_CODES or current:
             data["error_code"] = code
         else:
             data["recorded_error_code"] = code
@@ -195,8 +209,9 @@ def _summaries(limit, *, skill_id="", scope=None):
         filters.append("skill_id=?")
         args += (skill_id,)
     if scope is not None:
-        filters.append(_SCOPE)
-        args += scope
+        clause, selector = _scope_filter(scope)
+        filters.append(clause)
+        args += selector
     clause = " WHERE " + " AND ".join(filters) if filters else ""
     return [_summary(row) for row in db.rows(
         """SELECT run_id,skill_id,revision,status,step,updated_ms,emitted,error,
@@ -218,14 +233,15 @@ def _update(conn, run_id, **fields):
 
 
 def _duplicate(conn, scope, request_id, action, *, skill_id, revision, run_id, persist=False):
-    request = conn.execute("SELECT run_id,action FROM skill_run_requests WHERE " + _SCOPE + " AND request_id=?",
-                           (*scope, request_id)).fetchone()
+    clause, selector = _scope_filter(scope)
+    request = conn.execute("SELECT run_id,action FROM skill_run_requests WHERE " + clause + " AND request_id=?",
+                           (*selector, request_id)).fetchone()
     if request:
         row = _require_run(conn, request["run_id"], scope)
         if (request["action"] != action
                 or (action == "run" and (row["skill_id"], row["revision"]) != (skill_id, revision))
                 or (action == "resume" and row["run_id"] != run_id)):
-            raise ValueError("同一来源的 request_id 已用于另一运行操作，请换编号。")
+            raise ValueError("同一执行主体的 request_id 已用于另一运行操作，请换编号。")
         return _terminal(row, persist=conn if persist else None)
     return None
 
@@ -246,7 +262,7 @@ def _checkpoint(ctx, check, scope):
     check()
     ctx.budget.check()
     if _scope(ctx, active=True) != scope:
-        raise PermissionError("执行来源或工作区已变更。")
+        raise PermissionError("执行主体或工作区已变更。")
 
 
 def _fail_code(exc):
@@ -263,11 +279,11 @@ def _finish(conn, row, status, *, error="", error_code="", **fields):
     return _get(conn, row["run_id"])
 
 
-def _record_unavailable(row, *, just_emitted, fields=None, live_unknown=False):
-    code = "qq_result_unknown" if live_unknown else "skill_record_unavailable"
+def _record_unavailable(row, *, just_emitted, fields=None, live_unknown=""):
+    code = live_unknown or "skill_record_unavailable"
     fallback = {**row, **(fields or {}), "status": "unknown" if fields else "failed",
                 "error": "运行记录暂不可写，不能自动重放；请先核实。", "error_code": code}
-    return _result(fallback, just_emitted=just_emitted, current=live_unknown)
+    return _result(fallback, just_emitted=just_emitted, current=bool(live_unknown))
 
 
 def _drive(row, flow, ctx, scope, dispatch, check):
@@ -283,7 +299,7 @@ def _drive(row, flow, ctx, scope, dispatch, check):
             if instruction == "tool":
                 # Values in the engine are never shared with the actual tool.
                 args = json.loads(skill_flow.dumps(data))
-                if tool in skill_flow.SEND_TOOLS:
+                if tool in skill_flow.SEND_TOOLS and execution.job_owner(ctx) is None:
                     local = args["where"] == "local:desktop"
                     from_local = ctx.where_key == "local:desktop"
                     if (local and not from_local) or (tool == "send_image" and local != from_local):
@@ -349,7 +365,9 @@ def _drive(row, flow, ctx, scope, dispatch, check):
             error = _UNKNOWN if outcome == "unknown" else _STEP_FAILED if outcome == "failed" else ""
 
         just_emitted |= receipt["emitted"]
-        live_unknown = code == "qq_result_unknown"
+        if outcome == "unknown" and tool in skill_flow.SEND_TOOLS and args.get("where") == "local:desktop":
+            code = "local_result_unknown"
+        live_unknown = code if code in execution.UNKNOWN_CODES else ""
         emitted = bool(row["emitted"]) or receipt["emitted"]
         values[step] = receipt
         output = skill_flow.dumps(receipt)
@@ -369,7 +387,7 @@ def _drive(row, flow, ctx, scope, dispatch, check):
                              (outcome, int(receipt["emitted"]), now_ms(), run_id, step))
                 if outcome != "completed":
                     return _result(_finish(conn, row, outcome, error=error, error_code=code, **fields),
-                                   just_emitted=just_emitted, current=live_unknown)
+                                   just_emitted=just_emitted, current=bool(live_unknown))
                 if index + 1 == len(flow.nodes):
                     return _result(_finish(conn, row, "completed", cursor=index + 1, **fields),
                                    just_emitted=just_emitted)

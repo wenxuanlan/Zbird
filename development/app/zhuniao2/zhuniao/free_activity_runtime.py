@@ -997,8 +997,8 @@ class Runtime:
             return
         self._absorb(state, thought)
         if thought.error and not thought.stopped:
-            if "qq_result_unknown" in thought.error:
-                self._end_for_unknown("qq_result_unknown：动作结果未知")
+            if execution.unknown_error(thought.error):
+                self._end_for_unknown(execution.unknown_error(thought.error) + "：动作结果未知")
                 return
             self._note_error(thought.error[:300])
             self._count_failure()
@@ -1091,7 +1091,7 @@ class Runtime:
             thought = await asyncio.shield(op)
             if thought is None:
                 return False
-            if "qq_result_unknown" in thought.error:
+            if execution.unknown_error(thought.error):
                 autonomy_state.update(phase="unknown", reason="自主动作结果未确认，需人工核对")
             if thought.error or not thought.rounds:
                 self._defer_intentions()
@@ -1313,7 +1313,7 @@ class Runtime:
         def task_permission(name):
             fresh = work_runs.get(run_id)
             return bool(fresh and fresh["status"] == "running" and (original_guard is None or original_guard(name)))
-        context = replace(context, id=run_id, permission_check=task_permission,
+        context = replace(context, id=run_id, entrusted=True, main_owner=None, permission_check=task_permission,
                           skill_origin="task:" + (run.get("tid") or run_id))
         with work_runs.CHAT_LOCK:
             claimed = work_runs.update(run_id, status="running")
@@ -1342,7 +1342,7 @@ class Runtime:
             self._work_pause(run_id, self._last_error or "这一轮异常结束，动作是否已执行未知：需人工核对",
                              status="unknown")
             return
-        if thought.stopped and thought.error and "qq_result_unknown" in thought.error:
+        if thought.stopped and thought.error and execution.unknown_error(thought.error):
             self._work_pause(run_id, "动作结果未知，需人工核对，不自动重试", status="unknown")
             return
         if thought.stopped and thought.error and not self._work_stop_reason:
@@ -1680,16 +1680,9 @@ class Runtime:
         from .tools import tool_snapshot
         registry = tool_snapshot()
         grants = registry if tools is None else {name: registry[name] for name in tools if name in registry}
-        base = execution.ExecutionContext(
-            actor=f"free-activity:{state.get('session_id') or ''}",
-            where_key=str(state.get("session_id") or ""),
-            skill_origin=f"activity:{state.get('session_id') or ''}",
-            grants=grants,
-            budget=budget,
-            approvals=frozenset(grants),
-            approval_source="open:tool-policy",
-            memory_scope="session",
-        )
+        event = str(state.get("session_id") or "")
+        base = execution.main_input(execution.InputSource(f"free-activity:{event}", event),
+                                    grants, budget, skill_origin=f"activity:{event}")
         if tools == frozenset():
             return base  # 到点仅保存总结，不再开工具
         if not state.get("authorization_id"):
@@ -1707,7 +1700,7 @@ class Runtime:
                     and not autonomy_state.load()["still"] and not fresh.get("ended_ms")
                     and name in grants and chat.permits(grants[name]))
         return replace(chat, grants=grants, approvals=frozenset(grants), skill_origin=base.skill_origin,
-                       approval_source="open:tool-policy", budget=budget, permission_check=guard)
+                       approval_source=execution.OPEN_POLICY, budget=budget, permission_check=guard)
 
 
     def _deps(self, *, chat: Callable[..., Any] | None = None) -> SimpleNamespace:

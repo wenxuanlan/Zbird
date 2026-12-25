@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .. import faces, file_url, gallery, humanize
+from .. import execution, faces, file_url, gallery, humanize
 from ..config import get_config
 from ..db import bump_stat
 from ..paths import get_paths, media_file
@@ -161,13 +161,22 @@ def save_to_gallery(path: str, reason: str = "", kind: str = "图") -> dict[str,
     return {"text": f"存进图库了（#{gid}）。", "payload": {"id": gid}}
 
 
+def _private_original(path, where):
+    # The raw desktop store does not become a public export by changing the active input.
+    from .. import private_chat
+    if private_chat.is_local(where):
+        return False
+    root = get_paths().workspace_dir / "private-chat"
+    return path.absolute().is_relative_to(root.absolute()) or path.resolve().is_relative_to(root.resolve())
+
+
 def _media_address(where, source):
     """Addressing is independent of the source; preserve the local attachment boundary."""
     from .. import qq
 
     if not isinstance(where, str) or not where:
         return "", {"ok": False, "error_code": "invalid_where", "text": "必须明确指定收件会话 where，本次未提交。"}
-    if qq.is_local(where) != qq.is_local(source):
+    if qq.is_local(where) != qq.is_local(source) and not execution.explicit_destination(where):
         return "", {"ok": False, "error_code": "desktop_boundary", "text": "桌面附件只能发回桌面。"}
     if qq.is_local(where):
         return where, None
@@ -187,7 +196,7 @@ def _media_address(where, source):
     "心情到位就发，别硬凑；同一轮最多一张；本工具只发表情包。"
     "要发 see_faces 里指定的一张，传 face_id=该本地编号（不是 QQ 编号）。"
     "发指定表情请调用本工具并传 face_id；不指定编号时仍可按 emotion 选择。"
-    "正文不要用 [编号] 代替调用。明确指定 QQ 会话或当前本地回合的 local:desktop；须已开启表情且库中有可用文件。",
+    "正文不要用 [编号] 代替调用。明确指定 QQ 会话或本机私密对话 local:desktop；须已开启表情且库中有可用文件。",
     [Param("where", "string", "明确的收件地址 group:群号、private:QQ号 或 local:desktop", required=True),
      Param("emotion", "string", "想要什么情绪：开心｜无语｜疑惑｜生气｜委屈｜得意｜害羞｜打招呼｜累了｜认真｜吃饭｜爱心"),
      Param("face_id", "integer",
@@ -241,9 +250,9 @@ def send_sticker(emotion: str = "", *, face_id: int | None = None,
 @register(
     "send_image",
     "发一张图（从图库或文件箱里挑）。必须显式指定收件会话，即使发给当前会话也要填 where；图片和配话发到同一会话。"
-    "QQ 目标为 group:数字 或 private:数字。桌面私密对话 local:desktop 仅能在当前桌面回合发给自身，且仅限受控目录内的可用图片文件。",
+    "QQ 目标为 group:数字 或 private:数字。桌面私密对话 local:desktop 仅限受控目录内的可用图片文件。",
     [Param("path", "string", "图片路径（也可以给图库编号 #3）", required=True),
-     Param("where", "string", "图片及配话的目标会话：group:数字、private:数字，或仅桌面回合可用的 local:desktop", required=True),
+     Param("where", "string", "图片及配话的目标会话：group:数字、private:数字，或本机私密对话 local:desktop", required=True),
      Param("say", "string", "配一句话")],
     scope="图库",
 )
@@ -262,9 +271,8 @@ def send_image(path: str, say: str = "", *, where: str = "", where_key: str = ""
         if ident is None:
             return {"ok": False, "error_code": "invalid_where", "text": "收件会话无效，本次未提交。"}
         where = f"{kind}:{ident}"
-    # where_key 由执行上下文注入，不由模型选定。不可跨越本地附件的信任边界。
-    if local != qq.is_local(where_key):
-        return {"ok": False, "error_code": "desktop_boundary", "text": "桌面图片仅能在当前桌面回合发给自身，本次未提交。"}
+    if local != qq.is_local(where_key) and not execution.explicit_destination(where):
+        return {"ok": False, "error_code": "desktop_boundary", "text": "未绑定有效的桌面发送动作，本次未提交。"}
     target = str(path).strip()
     if target.startswith("#") and target[1:].isdigit():
         g = gallery.get(int(target[1:]))
@@ -275,6 +283,8 @@ def send_image(path: str, say: str = "", *, where: str = "", where_key: str = ""
     if not p.is_file() or p.suffix.lower() not in IMAGE_EXT:
         return {"ok": False, "text": f"发不了这个：{target}"}
     from .. import task_delivery
+    if _private_original(p, where):
+        return {"ok": False, "error_code": "desktop_boundary", "text": "桌面私密附件原件不能直接外发。"}
     if task_delivery.direct_conflict(p):
         return {"ok": False, "text": "这是约定的任务文件，请由原任务用 send_file 提交。"}
     from .. import loop as loop_mod
@@ -365,7 +375,7 @@ def download_file(url: str, name: str = "") -> dict[str, Any]:
 @register(
     "send_file",
     "发送本地文件或受控下载的HTTP(S)直链文件；name与url二选一，直链必须给display_name。"
-    "明确指定 QQ 会话或当前本地回合的 local:desktop；本地文件须在受控目录内，音视频也用本工具发送，播放取决于客户端格式支持。",
+    "明确指定 QQ 会话或本机私密对话 local:desktop；本地文件须在受控目录内，音视频也用本工具发送，播放取决于客户端格式支持。",
     [Param("where", "string", "指定 group:群号、private:QQ号 或 local:desktop；已绑定的任务交付按原约定，不另指定"),
      Param("name", "string", "本地文件名或路径（旧语义不变）"),
      Param("say", "string", "兼容参数；文件上传不另发配话"),
@@ -400,6 +410,8 @@ def send_file(name: str = "", say: str = "", *, url: str = "", display_name: str
             p = get_paths().filebox_dir / str(name)
     if not p.is_file():
         return {"ok": False, "text": "不是可发送的本地文件（不存在或不是普通文件）。", "error_code": "invalid_local_file"}
+    if _private_original(p, where_key):
+        return {"ok": False, "error_code": "desktop_boundary", "text": "桌面私密附件原件不能直接外发。"}
     if task_delivery.direct_conflict(p):
         return {"ok": False, "text": "这份文件已登记交付，请由原任务核验并提交。"}
     from .. import advisor, qq
@@ -475,13 +487,13 @@ def _send_url_file(name, say, url, display_name, where_key, source):
                     "text": f"网关已接受文件提交：{display_name}" + warning}
     except (outbound_gate.GateClosed, execution.BudgetExceeded):
         if submitted:
-            return {"ok": False, "status": "unknown", "error_code": "qq_result_unknown",
+            return {"ok": False, "status": "unknown", "error_code": "local_result_unknown" if local else "qq_result_unknown",
                     "text": "结果未知，可能已发送；禁止自动重试，请先核实。"}
         return {"ok": False, "status": "blocked", "error_code": "file_cancelled",
                 "text": "执行已取消或门禁关闭，本次未提交。"}
     except Exception:
         if submitted:
-            return {"ok": False, "status": "unknown", "error_code": "qq_result_unknown",
+            return {"ok": False, "status": "unknown", "error_code": "local_result_unknown" if local else "qq_result_unknown",
                     "text": "结果未知，可能已发送；禁止自动重试，请先核实。"}
         return {"ok": False, "error_code": "file_download_failed", "text": "直链文件未能安全获取，本次未提交。"}
     finally:
@@ -577,6 +589,8 @@ def _message_receipt(where, result, reference, mentions):
                           or result.get("ok") is not False):
         status = "unknown"
         result = {"ok": False, "status": status, "error_code": "qq_result_unknown"}
+    if status == "unknown" and where == "local:desktop":
+        result = dict(result, error_code="local_result_unknown")
     data = dict(result.get("payload") or {})
     parts = data.get("已确认段", [])
     ids = data.get("message_ids", [])
@@ -605,7 +619,7 @@ def _message_receipt(where, result, reference, mentions):
 @register(
     "send_message",
     "向一个会话发文字。默认整条发送，保留换行。引用和群内点名可一起用，仅在首段生效。"
-    "普通正文不外发，发送后可继续做事或用 no_reply 收尾。local:desktop 仅当前本地回合可用。",
+    "普通正文不外发，发送后可继续做事或用 no_reply 收尾。本机私密对话请显式填 local:desktop。",
     [Param("where", "string", "必须明确指定 group:群号、private:QQ号、local:desktop，不使用 current", required=True),
      Param("text", "string", "正文；真正点名用 mentions", required=True),
      Param("reply_row", "integer", "引用目标 QQ 会话已读记录的 id，与 reply_to 二选一"),
@@ -630,8 +644,8 @@ def send_message(where: str, text: str, split: bool = False, reply_to: str = "",
     local = qq.is_local(where)
     kind, target = qq.split_where(where)
     if local:
-        if source != where:
-            return _message_blocked("desktop_boundary", "仅当前桌面回合能向桌面发送。")
+        if source != where and not execution.explicit_destination(where):
+            return _message_blocked("desktop_boundary", "未绑定有效的桌面发送动作。")
     else:
         ident = qq._strict_id(target)
         if not kind or ident is None:

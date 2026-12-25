@@ -315,7 +315,7 @@ def create(ctx):
     ctx.register_tool(
         "send_voice",
         "把一段话用本机 GPT-SoVITS 固定声音合成语音。用 where 明确指定收件人；也可单独用 group_id 指定群号。按对话需要选用；"
-        "支持当前桌面私密对话 local:desktop，此时 group_id 留空；须语音插件已启用、配置完整且本机服务可用。"
+        "支持显式指定桌面私密对话 local:desktop，此时 group_id 留空；须语音插件已启用、配置完整且本机服务可用。"
         "成功后不要重复发送同一正文，结果未知不得重试。",
         [{"name": "text", "type": "string", "required": True,
           "description": f"要读出来的话，1-{MAX_TEXT} 字，原样合成，不截断"},

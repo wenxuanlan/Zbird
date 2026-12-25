@@ -31,7 +31,7 @@ def download_video(url: str, timeout_s: int = 3600, playlist: bool = False,
                            referer=referer, user_agent=user_agent)
 
 
-@register('video_download_status', '查询当前会话下载状态、进度与实际最终路径；重启后可能 unknown。',
+@register('video_download_status', '按作业号查下载进度和最终路径；重启后可能 unknown。',
           [Param('jid', 'string', '下载作业号', True)], scope='视频下载', danger=True,
           tags=('video', 'download', 'danger'))
 def video_download_status(jid: str):

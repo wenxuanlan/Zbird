@@ -65,7 +65,7 @@ def _call(fn, *args):
             return {'ok': False, 'text': '视频缓存不存在，请用原来源重新调用 open_video，并使用新返回的 video_id 续看。',
                     'error_code': code}
         if code == 'video_cache_expired_or_forbidden':
-            return {'ok': False, 'text': '此 video_id 已过期或不属于当前身份和窗口。可用原来源重新调用 open_video，按新回执续看。',
+            return {'ok': False, 'text': '此 video_id 已过期或当前没有有效的片源凭据。可用原来源重新调用 open_video，按新回执续看。',
                     'error_code': code}
         return {'ok': False, 'text': '视频材料未完成：' + (exc.message or code), 'error_code': code}
     except Exception:
@@ -110,14 +110,14 @@ def _control(action, video_id):
     return host(action, video_id)
 
 
-@register('video_status', '查看后台任务进度、当前可用视频批次及实际提交的采样与缺口。任务完成会自动通知，不必轮询。',
+@register('video_status', '主动查看本主体的后台取材进度、可用视频批次及提交采样与缺口，不附画面或字幕。任务完成会自动通知，不必轮询。',
           [Param('video_id', 'string', '只查指定视频的提交记录；留空查看最近记录与待办', default='')],
           scope='视频', danger=True)
 def video_status(video_id=''):
     return _control('status', video_id)
 
 
-@register('video_context', '收起当前视频的历史图文，或恢复本来源仍有回执且有权查看的影片。不会重新取材。',
+@register('video_context', '收起历史视频图文，或按有效回执恢复有权查看的影片。主过程跨输入恢复须指定 video_id，仅在下次请求附入一次。不会重新取材。',
           [Param('action', 'string', 'park 收起；restore 恢复', required=True, enum=('park', 'restore')),
            Param('video_id', 'string', 'restore 可指定影片；缺省为当前影片', default='')],
           scope='视频', danger=True)

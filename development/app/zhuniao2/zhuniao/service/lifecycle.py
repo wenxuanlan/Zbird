@@ -9,6 +9,7 @@ import asyncio
 import contextvars
 import threading
 import time
+from functools import partial
 from typing import Any
 
 from ..inbound_runtime import Settings, ThreadTracker
@@ -17,6 +18,7 @@ from .. import study_runtime as study_api
 from .. import daily_summary_runtime as daily_api
 from .. import free_activity_runtime as free_api
 from .. import main_runtime as main_api
+from .ingress import Adapter, Ingress
 from .manual import AdmissionDenied, ManualOwner, run_manual_sync
 
 _reservation_lock = threading.Lock()
@@ -26,10 +28,11 @@ _REQUEST_LIMIT = 4
 
 
 class ServiceOwner(ManualOwner):
-    def __init__(self, *, turn_loop: Any, qq: Any, plugins: Any, schedule: Any,
+    def __init__(self, *, turn_loop: Any, qq: Any = None, plugins: Any, schedule: Any,
                  init_schema: Any, settings: Settings | None = None,
                  study_runtime: Any = None, daily_summary_runtime: Any = None,
-                 free_activity_runtime: Any = None) -> None:
+                 free_activity_runtime: Any = None, qq_enabled: bool = True,
+                 adapters: tuple[Adapter, ...] = ()) -> None:
         super().__init__(gate=None)
         self.settings = settings if settings is not None else Settings()
         if type(self.settings) is not Settings:
@@ -50,6 +53,7 @@ class ServiceOwner(ManualOwner):
         self._host_commands_owned = False
         self._browser = None
         self.turn_loop, self.qq = turn_loop, qq
+        self.ingress = Ingress(qq, qq_enabled, adapters)
         self.plugins, self.schedule, self.init_schema = plugins, schedule, init_schema
         self.phase = 'NEW'
         self._closing = True
@@ -60,7 +64,7 @@ class ServiceOwner(ManualOwner):
         self._jobs: dict[str, asyncio.Task] = {}
         self._request_tasks: set[asyncio.Task[Any]] = set()
         self._deadline: float | None = None
-        self._plugins_owned = self._schedule_owned = self._qq_owned = False
+        self._plugins_owned = self._schedule_owned = False
         self._loop_owned = False
         self._main_owned = False
         self.errors: dict[str, str] = {}
@@ -131,11 +135,9 @@ class ServiceOwner(ManualOwner):
                 state = self.free_activity_runtime.lifecycle_status()
                 if state['closing'] or self.free_activity_runtime._gate is not None:
                     raise RuntimeError('free activity runtime already consumed')
-            if (self.plugins.plugin_snapshot() or self.schedule.alive() or self.qq.client() is not None
-                    or getattr(self.qq, '_close_task', None) is not None
-                    or getattr(self.qq, '_sync', None) is not None
-                    or getattr(self.qq, '_sync_users', 0)):
+            if self.plugins.plugin_snapshot() or self.schedule.alive():
                 raise RuntimeError('external plugins/QQ/schedule resources already exist')
+            self.ingress.preflight()
             # 已有活作业/待批提案：未知归属，绝不替别人收尾，直接拒绝启动（fail-closed）。
             from .. import host_commands
             host_state = host_commands.snapshot()
@@ -149,10 +151,7 @@ class ServiceOwner(ManualOwner):
         manager.open_admission()
         self._browser = manager
         self.gate = start_service()
-        # Preflight established no foreign QQ resources. Plugin startup and the
-        # first scheduler tick may borrow the shared sync transport before
-        # qq.start; failed startup must collect those resources as well.
-        self._qq_owned = True
+        self.ingress.claim_shared()
         await self._lifecycle_tracker.run(self.init_schema)
         if self.study_runtime is None:
             if study_api.binding_state() != 'unbound':
@@ -185,7 +184,8 @@ class ServiceOwner(ManualOwner):
         got = await self._lifecycle_tracker.run(self.start_worker)
         if not got.get('ok'):
             raise RuntimeError('schedule startup failed: ' + str(got))
-        self.qq.start(self.on_qq_incoming, gate=self.gate, on_request=self.on_qq_request)
+        self.ingress.start(runtime=self.turn_loop.main_runtime, gate=self.gate,
+                           on_qq_incoming=self.on_qq_incoming, on_qq_request=self.on_qq_request)
         if self.phase != 'STARTING':
             raise RuntimeError('startup interrupted by shutdown')
         self.phase = 'RUNNING'
@@ -193,10 +193,8 @@ class ServiceOwner(ManualOwner):
         self._controls_closed = False
 
     def on_qq_incoming(self, incoming: dict[str, Any]) -> Any:
-        # This Python callback is the trusted transport boundary, not a JSON flag.
-        from ..message_provenance import issue_qq
         if self.phase == 'RUNNING':
-            return self.turn_loop.submit(incoming, _credential=issue_qq(incoming))
+            return self.ingress.submit_qq(self.turn_loop, incoming)
         return None
 
     def on_incoming(self, incoming: dict[str, Any]) -> Any:
@@ -211,7 +209,7 @@ class ServiceOwner(ManualOwner):
         都走 run('business', ...) + run_manual_sync，进现有 gate 与线程追踪。
         解析失败、非 RUNNING、并发已满都静默丢弃（前者不是申请，后两者只留日志）。
         """
-        if self.phase != 'RUNNING':
+        if self.phase != 'RUNNING' or not self.ingress.qq_enabled:
             return
         from .. import request_notifications as request_api
         request = request_api.parse(event)
@@ -324,9 +322,9 @@ class ServiceOwner(ManualOwner):
         if self._startup_task is not None and self._startup_task.done() and not self._startup_task.cancelled():
             self._startup_task.exception()
         # Start independent drains together; every wrapper is retained, never wait_for-cancelled.
-        calls = {}
-        if self._qq_owned:
-            calls['receive'] = lambda: self.qq.stop_receiving(deadline=self._deadline)
+        receivers = self.ingress.receivers
+        calls = {key: partial(adapter.stop_receiving, deadline=self._deadline)
+                 for key, adapter in receivers.items()}
         if self._loop_owned:
             calls['inbound'] = lambda: self.turn_loop.stop(deadline=self._deadline)
         if self._schedule_owned:
@@ -344,6 +342,9 @@ class ServiceOwner(ManualOwner):
                 self._browser.shutdown, self._deadline)
         calls['manual'] = lambda: self.wait_idle(deadline=self._deadline)
         results = dict(zip(calls, await asyncio.gather(*(self._job(k, v) for k, v in calls.items()))))
+        for key in tuple(receivers):
+            if results[key] and results[key].get('clean'):
+                del receivers[key]
         host_result = results.get('host_commands') or {}
         # ok+clean 双真才算真收尾：畸形回执（缺 clean、ok 真但 clean 假）一律保留所有权。
         if host_result.get('ok') is True and host_result.get('clean') is True:
@@ -377,18 +378,21 @@ class ServiceOwner(ManualOwner):
                       or manual['business'] or manual['control'] or manual['threads']
                       or any(inbound[k] for k in ('pending', 'running', 'threads', 'workers', 'tokens'))
                       or self._lifecycle_tracker.snapshot()
-                      or (self._qq_owned and not bool(results.get('receive')
-                          and results['receive'].get('clean')))
+                      or receivers
                       or (self._schedule_owned and not bool(results.get('schedule')
                           and results['schedule'].get('ok')))
                       or any(not t.done() for t in self._jobs.values())
                       or self._request_tasks
                       or self._study_owned or self._daily_owned or self._free_activity_owned
                       or self._host_commands_owned or self._browser is not None or self._main_owned)
-        transports_clean = not self._qq_owned
-        if self._qq_owned:
-            result = await self._job('transports', lambda: self.qq.close_transports(deadline=self._deadline))
-            transports_clean = bool(result and result.get('clean'))
+        transports = self.ingress.transports
+        closed = await asyncio.gather(*(
+            self._job(key, partial(adapter.close_transports, deadline=self._deadline))
+            for key, adapter in transports.items()))
+        for key, result in zip(tuple(transports), closed):
+            if result and result.get('clean'):
+                del transports[key]
+        transports_clean = not transports
         plugins_live = self._plugins_owned
         if not users_live and self._plugins_owned:
             def unload() -> bool:

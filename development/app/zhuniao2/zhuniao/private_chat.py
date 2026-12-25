@@ -791,12 +791,8 @@ def _failure(why: str) -> dict:
             "为什么": why, "说了": [], "payload": {}}
 
 
-def can_send(where: object) -> bool:
-    """loop.speak 的本地分支判据：当前轮有有效 operation + 本机就是这一轮。
-
-    不能放行没有 loop 轮次绑定的直接调用；execution 未绑定时用 qq 的轮次 ContextVar
-    兜底（loop 的发送阶段两者在同一个上下文里都有）。
-    """
+def _active_operation(where: object) -> bool:
+    """Transport availability is not evidence of an incoming owner instruction."""
     if _SHUTDOWN or not is_local(where):
         return False
     if not _master_uid():
@@ -806,7 +802,20 @@ def can_send(where: object) -> bool:
         return False
     try:
         token.gate.check(token)
+        return True
     except Exception:  # noqa: BLE001 - 关门/撤销一律当不能发
+        return False
+
+
+def can_send(where: object) -> bool:
+    if execution.job_owner(execution.current()) is not None:
+        return _active_operation(where) and execution.explicit_destination(WHERE)
+    return local_turn_active(where)
+
+
+def local_turn_active(where: object) -> bool:
+    """Legacy local turn; owner actions must additionally check a real local credential."""
+    if not _active_operation(where):
         return False
     try:
         from . import qq

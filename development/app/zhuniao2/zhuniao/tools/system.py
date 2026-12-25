@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -20,11 +21,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from .. import execution
 from ..config import get_config
 from ..db import db_info, scalar
 from ..paths import get_paths
 from ..textutil import truncate
-from . import Param, register
+from . import TOOLS, Param, register
 
 
 # --------------------------------------------------------------------------
@@ -203,6 +205,8 @@ def _phone_state() -> tuple[str, str]:
 def _phone_ready() -> tuple[bool, str]:
     """确认手机真能干活；offline/掉线时先自救一轮（reconnect、必要时重启本机 adb 服务）。"""
 
+    if not get_config().get("phone_enabled", True):
+        return False, "手机这块关着。"
     state, detail = _phone_state()
     if state == "device":
         return True, detail
@@ -231,8 +235,6 @@ def _phone_ready() -> tuple[bool, str]:
     scope="手机",
 )
 def phone_check() -> dict[str, Any]:
-    if not get_config().get("phone_enabled", True):
-        return {"ok": False, "text": "手机这块关着。"}
     ok, detail = _phone_ready()
     if not ok:
         return {"ok": False, "text": detail}
@@ -335,43 +337,85 @@ def phone_screenshot() -> dict[str, Any]:
     )}
 
 
+_CONTROL_ACTIONS = {
+    "tap": "phone_control", "swipe": "phone_swipe", "text": "phone_text",
+    "key": "phone_key", "open": "phone_open_app", "home": "phone_key", "back": "phone_key",
+}
+
+
+def _phone_unknown(detail: str) -> dict[str, Any]:
+    return {"ok": False, "status": "unknown", "error_code": "phone_result_unknown",
+            "text": f"{detail}；结果未确认，请先观察手机，勿自动重试。"}
+
+
+def _coordinate(value: Any) -> int:
+    # JSON 的 12.0 也是整数；不把 false、缺值或小数截成可能误点的 0。
+    if type(value) is int or (type(value) is float and value.is_integer()):
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        return int(value)
+    raise ValueError("需要整数坐标")
+
+
 @register(
     "phone_control",
-    "操作手机：点一下、滑一下、打字、开应用、按返回。",
-    [Param("action", "string", "tap｜swipe｜text｜key｜open｜home｜back", required=True),
-     Param("x", "int", "横坐标（tap/swipe 用）", default=0),
-     Param("y", "int", "纵坐标（tap/swipe 用）", default=0),
-     Param("x2", "int", "终点横坐标（swipe 用）", default=0),
-     Param("y2", "int", "终点纵坐标（swipe 用）", default=0),
-     Param("text", "string", "要打的字或要开的应用包名")],
+    "按屏幕坐标点击（tap）。兼容旧模板；中文输入用 phone_text，指定滑动时长用 phone_swipe，"
+    "按键用 phone_key，开应用用 phone_open_app。动作后重新观察确认。",
+    [Param("action", "string", "tap｜swipe｜text｜key｜open｜home｜back", required=True, enum=tuple(_CONTROL_ACTIONS)),
+     Param("x", "int", "横坐标（tap/swipe 必填）"),
+     Param("y", "int", "纵坐标（tap/swipe 必填）"),
+     Param("x2", "int", "终点横坐标（swipe 必填）"),
+     Param("y2", "int", "终点纵坐标（swipe 必填）"),
+     Param("text", "string", "text 的内容、key 的键名或键码、open 的应用包名或关键字")],
     scope="手机",
     danger=True,
 )
-def phone_control(action: str, x: int = 0, y: int = 0, x2: int = 0, y2: int = 0, text: str = "") -> dict[str, Any]:
+def phone_control(action: str, x: int | None = None, y: int | None = None,
+                  x2: int | None = None, y2: int | None = None, text: str = "") -> dict[str, Any] | str:
+    act = str(action).strip().lower()
+    target = _CONTROL_ACTIONS.get(act)
+    if target is None:
+        return {"ok": False, "text": "不认这个动作（tap/swipe/text/key/open/home/back）。"}
+
+    # 不做第二次分派/记账，也不能借兼容名绕过目标工具的委派或动态撤销。
+    ctx = execution.current()
+    for name in dict.fromkeys(("phone_control", target)):
+        spec = _CONTROL_SPECS[name]
+        if ctx is None or TOOLS.get(name) is not spec or not ctx.permits(spec):
+            return {"ok": False, "error_code": "execution_capability_denied",
+                    "text": f"本次没有内置 {name} 的有效授权。"}
+    ctx.budget.check()
+
+    if act == "text":
+        return phone_text(text)
+    if act == "open":
+        return phone_open_app(text)
+    if act in ("home", "back"):
+        return phone_key(act)
+    if act == "key":
+        key = str(text).strip() if type(text) in (int, str) else ""
+        # 旧模板还可传单个 Android 数字键码或常量；不扩大独立 phone_key 的键集。
+        if key.lower() not in _KEY_CODES and re.fullmatch(r"[0-9]+|[A-Z][A-Z0-9_]*", key):
+            return _press_key(key, key)
+        return phone_key(key)
+
+    # 注册处会自动补非空默认值，故不能以 0 表示坐标缺失。
+    try:
+        x, y = _coordinate(x), _coordinate(y)
+        if act == "swipe":
+            x2, y2 = _coordinate(x2), _coordinate(y2)
+    except ValueError:
+        fields = "x、y" if act == "tap" else "x、y、x2、y2"
+        return {"ok": False, "text": f"{act} 要明确给出整数坐标 {fields}。"}
+    if act == "swipe":
+        return phone_swipe(x, y, x2, y2)
     ok, msg = _phone_ready()
     if not ok:
         return {"ok": False, "text": f"没做成：{msg}"}
-    act = str(action).strip().lower()
-    if act == "tap":
-        code, out = _adb_run(["shell", "input", "tap", str(int(x)), str(int(y))])
-    elif act == "swipe":
-        code, out = _adb_run(["shell", "input", "swipe", str(int(x)), str(int(y)), str(int(x2)), str(int(y2)), "300"])
-    elif act == "text":
-        safe = str(text).replace(" ", "%s")
-        code, out = _adb_run(["shell", "input", "text", safe])
-    elif act == "key":
-        code, out = _adb_run(["shell", "input", "keyevent", str(text or "4")])
-    elif act in ("open", "home", "back"):
-        key = {"home": "3", "back": "4"}.get(act)
-        if act == "open":
-            code, out = _adb_run(["shell", "monkey", "-p", str(text), "-c", "android.intent.category.LAUNCHER", "1"])
-        else:
-            code, out = _adb_run(["shell", "input", "keyevent", str(key)])
-    else:
-        return {"ok": False, "text": "不认这个动作（tap/swipe/text/key/open/home/back）。"}
+    code, out = _tap_xy(x, y)
     if code != 0:
-        return {"ok": False, "text": f"没做成：{truncate(out, 200)}"}
-    return f"做了：{act}" + (f" 结果：{truncate(out, 100)}" if out.strip() else "")
+        return _phone_unknown(f"点击命令异常：{truncate(out, 160)}")
+    return f"做了：tap（{x},{y}）"
 
 
 # ---------------------------------------------------------------- 看界面再动手
@@ -580,7 +624,7 @@ def phone_tap_text(text: str) -> dict[str, Any]:
         )}
     code, out = _tap_xy(hit["x"], hit["y"])
     if code != 0:
-        return {"ok": False, "text": f"点「{want}」没成：{truncate(out, 160)}"}
+        return _phone_unknown(f"点击「{want}」命令异常：{truncate(out, 160)}")
     return f"点了「{hit['文字'] or hit['描述']}」（{hit['x']},{hit['y']}）"
 
 
@@ -593,21 +637,22 @@ def phone_tap_text(text: str) -> dict[str, Any]:
 def phone_text(text: str) -> dict[str, Any]:
     # Best-effort restoration only: external concurrent IME changes and process
     # hard kills are outside this guarantee. No retry of possibly submitted input.
-    broadcast_attempted = False
+    if not isinstance(text, str) or not text:
+        return {"ok": False, "text": "要打什么？"}
+    input_attempted = False
     try:
         ok, msg = _phone_ready()
         if not ok:
             return {"ok": False, "text": f"打不了：{msg}"}
-        content = str(text or "")
-        if not content:
-            return {"ok": False, "text": "要打什么？"}
         code, imes = _adb_run(["shell", "ime", "list", "-s"], timeout=20)
         has_adb_ime = code == 0 and "adbkeyboard" in (imes or "").lower()
-        if content.isascii():
-            safe = content.replace(" ", "%s")
+        if text.isascii():
+            # adb shell 会把参数重新拼成命令，标点也必须只当作输入内容。
+            safe = shlex.quote(text.replace(" ", "%s"))
+            input_attempted = True
             code, out = _adb_run(["shell", "input", "text", safe], timeout=25)
             if code != 0:
-                return {"ok": False, "text": f"输入命令失败：{truncate(out, 160)}；可能已部分输入，请勿自动重试。"}
+                return _phone_unknown(f"输入命令失败：{truncate(out, 160)}；可能已部分输入")
             return {"ok": True, "text": "输入命令已提交；未确认文字已进入目标输入框。"}
         if not has_adb_ime:
             return {"ok": False, "text": "未确认手机已安装 ADBKeyboard，不能提交中文输入；请安装并启用后再操作。"}
@@ -623,7 +668,7 @@ def phone_text(text: str) -> dict[str, Any]:
         component = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+/\.?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*"
         if code != 0 or not isinstance(before, str) or _re.fullmatch(component, before) is None:
             return {"ok": False, "text": "读取原输入法失败或组件值不可信；未切换输入法，也未广播输入。"}
-        b64 = _b64.b64encode(content.encode("utf-8")).decode("ascii")
+        b64 = _b64.b64encode(text.encode("utf-8")).decode("ascii")
         restore_needed = False
         termination = None
         failure = ""
@@ -637,7 +682,7 @@ def phone_text(text: str) -> dict[str, Any]:
                     failure = f"切换输入法失败：{truncate(out, 160)}；未广播输入。"
             if not failure:
                 time.sleep(0.8)
-                broadcast_attempted = True
+                input_attempted = True
                 code, out = _adb_run(["shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64], timeout=25)
                 if code != 0:
                     failure = f"输入广播失败：{truncate(out, 160)}。"
@@ -660,12 +705,31 @@ def phone_text(text: str) -> dict[str, Any]:
                             raise
                         restore_failure = f"原输入法恢复未确认（恢复异常）：{type(exc).__name__}: {truncate(str(exc), 160)}。"
         if failure or restore_failure:
-            caution = "文字可能已经输入，请勿自动重试。" if broadcast_attempted else "未广播输入。"
-            return {"ok": False, "text": failure + restore_failure + caution}
+            if input_attempted:
+                return _phone_unknown(failure + restore_failure + "文字可能已经输入")
+            return {"ok": False, "text": failure + restore_failure + "未广播输入。"}
         return {"ok": True, "text": "输入广播命令已提交；未确认文字已进入目标输入框。"}
     except Exception as exc:
-        caution = "文字可能已经输入，请勿自动重试。" if broadcast_attempted else "请先核对手机状态，勿自动重试。"
-        return {"ok": False, "text": f"输入命令异常：{type(exc).__name__}: {truncate(str(exc), 160)}。{caution}"}
+        detail = f"输入命令异常：{type(exc).__name__}: {truncate(str(exc), 160)}。"
+        if input_attempted:
+            return _phone_unknown(detail + "文字可能已经输入")
+        return {"ok": False, "text": detail + "请先核对手机状态，勿自动重试。"}
+
+
+_KEY_CODES = {
+    "back": "4", "home": "3", "enter": "66", "recent": "187",
+    "delete": "67", "power": "26", "volume_up": "24", "volume_down": "25",
+}
+
+
+def _press_key(key: str, keycode: str) -> dict[str, Any] | str:
+    ok, msg = _phone_ready()
+    if not ok:
+        return {"ok": False, "text": f"按不了：{msg}"}
+    code, out = _adb_run(["shell", "input", "keyevent", keycode], timeout=20)
+    if code != 0:
+        return _phone_unknown(f"按「{key}」命令异常：{truncate(out, 160)}")
+    return f"按了 {key}"
 
 
 @register(
@@ -674,27 +738,11 @@ def phone_text(text: str) -> dict[str, Any]:
     [Param("key", "string", "按键名", required=True)],
     scope="手机",
 )
-def phone_key(key: str) -> dict[str, Any]:
-    ok, msg = _phone_ready()
-    if not ok:
-        return {"ok": False, "text": f"按不了：{msg}"}
-    names = {
-        "back": "4",
-        "home": "3",
-        "enter": "66",
-        "recent": "187",
-        "delete": "67",
-        "power": "26",
-        "volume_up": "24",
-        "volume_down": "25",
-    }
-    code_s = names.get(str(key or "").strip().lower())
+def phone_key(key: str) -> dict[str, Any] | str:
+    code_s = _KEY_CODES.get(str(key or "").strip().lower())
     if not code_s:
         return {"ok": False, "text": "不认这个键（back/home/enter/recent/delete/power/volume_up/volume_down）。"}
-    code, out = _adb_run(["shell", "input", "keyevent", code_s], timeout=20)
-    if code != 0:
-        return {"ok": False, "text": f"按「{key}」没成：{truncate(out, 160)}"}
-    return f"按了 {key}"
+    return _press_key(key, code_s)
 
 
 @register(
@@ -707,7 +755,7 @@ def phone_key(key: str) -> dict[str, Any]:
      Param("ms", "int", "滑多久（毫秒）", default=300)],
     scope="手机",
 )
-def phone_swipe(x: int = 540, y: int = 1600, x2: int = 540, y2: int = 600, ms: int = 300) -> dict[str, Any]:
+def phone_swipe(x: int = 540, y: int = 1600, x2: int = 540, y2: int = 600, ms: int = 300) -> dict[str, Any] | str:
     ok, msg = _phone_ready()
     if not ok:
         return {"ok": False, "text": f"滑不了：{msg}"}
@@ -716,7 +764,7 @@ def phone_swipe(x: int = 540, y: int = 1600, x2: int = 540, y2: int = 600, ms: i
         timeout=25,
     )
     if code != 0:
-        return {"ok": False, "text": f"滑不动：{truncate(out, 160)}"}
+        return _phone_unknown(f"滑动命令异常：{truncate(out, 160)}")
     return "滑了一下"
 
 
@@ -726,13 +774,15 @@ def phone_swipe(x: int = 540, y: int = 1600, x2: int = 540, y2: int = 600, ms: i
     [Param("app", "string", "包名或名字关键字", required=True)],
     scope="手机",
 )
-def phone_open_app(app: str) -> dict[str, Any]:
+def phone_open_app(app: str) -> dict[str, Any] | str:
+    want = app.strip() if isinstance(app, str) else ""
+    if not want:
+        return {"ok": False, "text": "开哪个应用？"}
+    if "." in want and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", want):
+        return {"ok": False, "text": "请给出单个应用包名或名称关键字。"}
     ok, msg = _phone_ready()
     if not ok:
         return {"ok": False, "text": f"打不开：{msg}"}
-    want = str(app or "").strip()
-    if not want:
-        return {"ok": False, "text": "开哪个应用？"}
     pkg = want if "." in want else ""
     if not pkg:
         code, out = _adb_run(["shell", "pm", "list", "packages", "-e"], timeout=30)
@@ -743,11 +793,15 @@ def phone_open_app(app: str) -> dict[str, Any]:
         if not hits:
             return {"ok": False, "text": f"手机里没找到名字含「{want}」的应用。"}
         pkg = hits[0]
-        if len(hits) > 1:
-            pkg = hits[0]
     code2, out2 = _adb_run(
         ["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=40
     )
-    if code2 != 0 or "No activities found" in (out2 or ""):
+    if "No activities found" in (out2 or ""):
         return {"ok": False, "text": f"启动 {pkg} 没成：{truncate(out2, 160)}"}
+    if code2 != 0:
+        return _phone_unknown(f"启动 {pkg} 命令异常：{truncate(out2, 160)}")
     return f"打开了 {pkg}"
+
+
+# 固定初始内置登记对象；同名替换即使也在当前 grants 中也不能代替原授权。
+_CONTROL_SPECS = {name: TOOLS[name] for name in set(_CONTROL_ACTIONS.values())}

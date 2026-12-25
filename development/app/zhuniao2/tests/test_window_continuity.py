@@ -8,6 +8,7 @@ import time
 import pytest
 from zhuniao.work_grants import WRITE_TOOLS
 from catalog_helpers import capabilities, schemas_by_name
+from zhuniao.tools.qq_actions import project
 
 from test_chat_windows import host, item, reply, wait_for, say
 from test_daily_impressions_runtime import reply as tools_reply
@@ -71,7 +72,7 @@ def test_same_complete_tools_across_recovery_activity_and_ordinary_chat(host, mo
     asyncio.run(run())
     assert actions == [(grants["read_file"], {"path": "fixture.txt"})]
     assert len(menus) == 3
-    assert menus[0] == menus[1] == menus[2] == (set(grants) - WRITE_TOOLS) | {"chat_inbox"}
+    assert menus[0] == menus[1] == menus[2] == (set(project(grants)) - WRITE_TOOLS) | {"chat_inbox"}
 
 
 def test_scheduled_activity_yields_to_inflight_chat_then_resumes(host, monkeypatch):
@@ -575,7 +576,7 @@ def test_restored_request_after_activity_and_actual_reply_has_no_second_tail(hos
             await turn.stop()
     asyncio.run(run())
     assert len(chat) == 1 and all(x in chat[0] for x in ("INITIAL_731", "FOLLOW_731", "RESULT_731", "ANSWER_731"))
-    assert all(menu == (set(grants) - WRITE_TOOLS) | {"chat_inbox"} for menu in menus)
+    assert all(menu == (set(project(grants)) - WRITE_TOOLS) | {"chat_inbox"} for menu in menus)
     assert actions == ["recent_chat", "run_command", "command_status", "send_message", "no_reply"]
     assert sent == [(PEER, "ANSWER_731")] and not host.sent
 

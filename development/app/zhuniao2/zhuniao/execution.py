@@ -1,8 +1,8 @@
 """Service-issued capabilities and process-local shared inference budget.
 
 Trusted Python is not a sandbox. Never construct these objects from model fields.
-Execution contexts come from service_context/management_context/preauthorized_context
-only; the last one re-checks a work authorization on every permits() call.
+main_input carries evidence. Only the main driver binds the acting principal.
+Management and commissioned contexts retain independent live authorization.
 """
 from __future__ import annotations
 
@@ -157,7 +157,18 @@ class ContinuousBudget(Budget):
 
 
 @dataclass(frozen=True)
+class InputSource:
+    """Material provenance, never a capability, a recipient or the owner of a job."""
+    actor: str
+    where_key: str
+
+
+OPEN_POLICY = 'open:tool-policy'
+
+
+@dataclass(frozen=True)
 class ExecutionContext:
+    # Compatibility fields: tasks and receipts still need the original sender/address.
     actor: str
     where_key: str
     grants: Mapping[str, Any]
@@ -178,6 +189,8 @@ class ExecutionContext:
 
     # 只由主驱动在普通决策内绑定；不从参数、历史或委派继承，不参与可序列化的作业记录。
     main_owner: object | None = field(default=None, repr=False, compare=False)
+    # Explicit runtime boundary: no permission decision based on a human-readable purpose.
+    entrusted: bool = False
     # Transport grouping only. Never a permission or credential.
     main_decision: bool = field(default=False, repr=False, compare=False)
 
@@ -188,6 +201,18 @@ class ExecutionContext:
             raise ValueError('invalid execution depth')
         object.__setattr__(self, 'grants', MappingProxyType(dict(self.grants)))
         object.__setattr__(self, 'approvals', frozenset(self.approvals))
+
+    @property
+    def source(self) -> InputSource:
+        return InputSource(self.actor, self.where_key)
+
+    def for_decision(self, owner: object, *, independent: bool = False) -> ExecutionContext:
+        """Only the main driver supplies owner. Never infer it from the sender/address."""
+        root = not (self.depth or self.parent_id or self.delegation_root_id)
+        ordinary = (root and not self.entrusted and not independent and self.memory_scope == 'session'
+                    and self.approval_source == OPEN_POLICY
+                    and (not self.skill_origin or self.skill_origin.startswith('activity:')))
+        return replace(self, main_owner=owner if ordinary else None, main_decision=root)
 
     def permits(self, spec: Any) -> bool:
         if self.grants.get(spec.name) is not spec:
@@ -250,7 +275,67 @@ class ExecutionContext:
         )
 
 
+def main_input(source: InputSource, grants: Mapping[str, Any], budget: Budget, *,
+               skill_origin: str = '') -> ExecutionContext:
+    """Adapters supply facts and a policy snapshot. No choice of tools based on provenance."""
+    return ExecutionContext(source.actor, source.where_key, grants, budget,
+                            approvals=frozenset(grants), approval_source=OPEN_POLICY,
+                            skill_origin=skill_origin)
+
+
+def job_owner(ctx: ExecutionContext | None) -> object | None:
+    """Opaque, process-local identity. None means no shared claim (never compare two Nones)."""
+    if (ctx is None or not ctx.main_decision or ctx.entrusted or ctx.depth or ctx.parent_id or ctx.delegation_root_id
+            or ctx.memory_scope != 'session' or ctx.approval_source != OPEN_POLICY):
+        return None
+    return ctx.main_owner
+
+
 _CURRENT: ContextVar[ExecutionContext | None] = ContextVar('execution_context', default=None)
+
+
+_PRINCIPALS: dict[int, tuple[object, str]] = {}
+_PRINCIPAL_LOCK = Lock()
+
+
+def principal_label(context, *, register=False):
+    """Storage correlation only. A label cannot reconstruct or install an owner."""
+    owner = job_owner(context)
+    if owner is None:
+        return None
+    with _PRINCIPAL_LOCK:
+        entry = _PRINCIPALS.get(id(owner))
+        if entry is None and register:
+            entry = _PRINCIPALS[id(owner)] = (owner, uuid.uuid4().hex)
+        return entry[1] if entry and entry[0] is owner else None
+
+
+def release_principal(owner):
+    with _PRINCIPAL_LOCK:
+        _PRINCIPALS.pop(id(owner), None)
+
+
+def executor_id(ctx: ExecutionContext | None) -> str:
+    """A scoped worker can resume only its own jobs, not those of a sibling or parent."""
+    if ctx and (ctx.entrusted or ctx.depth or ctx.parent_id or ctx.delegation_root_id):
+        return ctx.id
+    return ''
+
+
+UNKNOWN_CODES = ('qq_result_unknown', 'phone_result_unknown', 'local_result_unknown', 'tool_result_unknown')
+
+
+def unknown_result(raw) -> str:
+    if not isinstance(raw, dict):
+        return ''
+    code = raw.get('error_code')
+    if isinstance(code, str) and code in UNKNOWN_CODES:
+        return code
+    return 'tool_result_unknown' if raw.get('status') == 'unknown' else ''
+
+
+def unknown_error(error: str) -> str:
+    return next((code for code in UNKNOWN_CODES if code in (error or '')), '')
 
 
 def current() -> ExecutionContext | None:
@@ -264,6 +349,36 @@ def bind(context: ExecutionContext):
         yield context
     finally:
         _CURRENT.reset(token)
+
+
+_DESTINATION = ContextVar("explicit_send_destination", default=None)
+
+
+@contextmanager
+def bind_action(context, spec, args):
+    """Only a dispatched send action can select a destination. Never retag the input."""
+    destination = None
+    if spec.name in {"send_message", "send_image", "send_file", "send_sticker", "send_voice"}:
+        where = args.get("where")
+        if type(where) is str and where:
+            destination = (context, spec, where)
+    token = _DESTINATION.set(destination)
+    try:
+        with bind(context):
+            yield
+    finally:
+        _DESTINATION.reset(token)
+
+
+def explicit_destination(where):
+    item = _DESTINATION.get()
+    ctx = current()
+    if not item or item[0] is not ctx or item[2] != where or job_owner(ctx) is None:
+        return False
+    from .tools import TOOLS
+    spec = item[1]
+    ctx.budget.check()
+    return TOOLS.get(spec.name) is spec and ctx.permits(spec)
 
 
 def contextual(fn):
@@ -327,7 +442,7 @@ def chat_task_context(snapshot: ExecutionContext, current_policy: ExecutionConte
     if (snapshot.actor != owner or current_policy.actor != owner or
             snapshot.where_key != source_where or current_policy.where_key != source_where):
         raise PermissionError('聊天任务当前输入身份或会话已失效')
-    return replace(current_policy, id=run_id, where_key=source_where,
+    return replace(current_policy, id=run_id, where_key=source_where, entrusted=True, main_owner=None,
                    budget=ContinuousBudget(seconds=None, monotonic=monotonic))
 
 

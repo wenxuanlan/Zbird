@@ -19,6 +19,8 @@ class Attachment:
     author: str
     url: str
     expires: float
+    owner: object | None = None
+    account: str = ""
 
 
 def allowed_host(host):
@@ -36,6 +38,8 @@ def _expire():
 def receive(incoming):
     """Trusted Python caller only, after get_msg's session validation; never a tool."""
     from .file_url import parse_url, DownloadError
+    from .qq_file_attachments import receiving_owner, receiving_account
+    owner, account = receiving_owner(), receiving_account()
     actor, where = str(incoming.get('uid') or ''), str(incoming.get('where') or '')
     with _LOCK:
         _expire()
@@ -51,7 +55,8 @@ def receive(incoming):
                         del _ITEMS[next(iter(_ITEMS))]
                     ident = secrets.token_hex(16)
                     _ITEMS[ident] = Attachment(actor, where, str(item.get('message_id') or item.get('id') or ''),
-                                              source, str(item.get('uid') or ''), url, time.monotonic() + TTL)
+                                              source, str(item.get('uid') or ''), url, time.monotonic() + TTL,
+                                              owner, account)
                 except DownloadError:
                     pass
                 issued.append({'attachment_id': ident})
@@ -64,6 +69,24 @@ def resolve(ident, actor, where):
         _expire()
         item = _ITEMS.get(ident) if isinstance(ident, str) else None
         if item is None or item.actor != actor or item.where != where:
+            raise ValueError('video_attachment_unavailable_resend_or_quote')
+        return item
+
+
+def resolve_for_context(ident, ctx):
+    from . import execution
+    from .qq_file_attachments import receiving_account
+    owner = execution.job_owner(ctx)
+    if owner is None:
+        item = resolve(ident, ctx.actor, ctx.where_key)
+        if item.account and item.account != receiving_account():
+            raise ValueError('video_attachment_unavailable_resend_or_quote')
+        return item
+    with _LOCK:
+        _expire()
+        item = _ITEMS.get(ident) if isinstance(ident, str) else None
+        if (item is None or item.owner is not owner or not item.actor or not item.where
+                or not item.message_id or not item.account or item.account != receiving_account()):
             raise ValueError('video_attachment_unavailable_resend_or_quote')
         return item
 

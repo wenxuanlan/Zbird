@@ -64,9 +64,8 @@ class AppContext:
             # 沿用 legacy 按名字、非 legacy 按 spec 身份收窄，保留身份、预算和生命周期。
             return inherited.narrow(grants if self.legacy else
                 (n for n,s in grants.items() if inherited.grants.get(n) is s))
-        return execution.ExecutionContext(actor or 'qq-anonymous', where, grants,
-            budget=execution.ContinuousBudget(seconds=None, monotonic=self.clock.monotonic),
-            approvals=frozenset(grants), approval_source='open:tool-policy')
+        return execution.main_input(execution.InputSource(actor or 'qq-anonymous', where), grants,
+            budget=execution.ContinuousBudget(seconds=None, monotonic=self.clock.monotonic))
 
     def think(self, text, **kwargs):
         from . import brain

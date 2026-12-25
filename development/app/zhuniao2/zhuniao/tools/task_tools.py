@@ -17,7 +17,7 @@ from .observations import _page
 
 @register(
     "start_task",
-    "登记已接下的多步委托，self_continue=false 仅登记。约好回传私聊文件时填 delivery_file，由原任务核验并发送。",
+    "登记多步工作，self_continue=false 或主过程没有真实来信时仅登记。约好回传私聊文件时填 delivery_file，由原任务核验并发送。",
     [Param("goal", "string", "要干什么（一句话）", required=True),
      Param("next_step", "string", "下一步具体做什么", required=True),
      Param("self_continue", "bool", "没人催的时候要不要自己接着干", default=True),
@@ -39,9 +39,17 @@ def _start_task(goal, next_step, self_continue, delivery_file, delivery_contains
     if self_continue and owned_run and owned_run["owner"] == ctx.actor:
         tasks.require_owned(owned_run["tid"], ctx)
         return {"ok": True, "text": "当前已归属任务，继续原任务即可。", "payload": owned_run}
-    ctx, message_id = execution.trusted_chat_owner() if self_continue or delivery_file else (ctx, "")
     if ctx is None:
         return {"ok": False, "text": "缺少可信执行身份。"}
+    message_id = ""
+    if self_continue or delivery_file:
+        try:
+            ctx, message_id = execution.trusted_chat_owner()
+        except PermissionError:
+            if delivery_file or execution.job_owner(ctx) is None:
+                raise
+            # 队列只接受有出处的聊天或管理工作；本地任务可直接推进，不伪造来源。
+            self_continue = False
     goal = task_scene.text(goal, "goal", required=True, limit=2000)
     next_step = task_scene.text(next_step, "next_step", required=True, limit=2000)
     if (delivery_file is None and task_delivery.needs_clarification(ctx, goal)) or (delivery_contains and not delivery_file):
@@ -55,7 +63,10 @@ def _start_task(goal, next_step, self_continue, delivery_file, delivery_contains
     else:
         old = work_runs.matching_chat_request(ctx, message_id, goal, next_step) if self_continue else None
     if old:
+        tasks.require_owned(old["tid"], ctx)
         return {"ok": True, "text": f"本条消息已登记任务 #{old['tid']}（{old['status']}），未重复排队。", "payload": old}
+    if tasks.delegated(ctx) and (self_continue or delivery):
+        return dict(ok=False, text="委派内仅可本地登记；不能另开完整权限的后台执行或交付。")
     with write_scope() as conn:
         res = tasks.create(goal, next_step=next_step, where_key=ctx.where_key, who=ctx.actor, self_continue=False, _batch=conn)
         if res.get("ok") and delivery:
@@ -99,7 +110,10 @@ def revise_delivery(tid: str, goal: str, delivery_file: str, delivery_contains: 
     scope="任务",
 )
 def my_tasks(status: str = "", limit: int = 10) -> dict[str, Any]:
-    out = tasks.listing(status=status, limit=int(limit or 10))
+    ctx = execution.current()
+    if ctx is None:
+        raise PermissionError("缺少任务查阅身份。")
+    out = tasks.listing(status=status, limit=int(limit or 10), context=ctx)
     if not out:
         return "手头没有活。"
     lines = []
@@ -183,24 +197,27 @@ def task_progress(tid: str, detail: bool = False, offset: int = 0, page_version:
             task = conn.execute("SELECT * FROM tasks WHERE tid=?", (tid,)).fetchone()
             if not task:
                 raise ValueError("没有这个活。")
+            access = tasks.principal_access(task, ctx, conn)
+            if access is False:
+                raise ValueError("没有这个活。")
             where = ctx.where_key
             if not where and ctx.approval_source == "management:explicit-tool-action":
                 where = "management:tasks"
-            same_source = task["who"] == ctx.actor and task["where_key"] == where
+            can_read = access is True or (task["who"] == ctx.actor and task["where_key"] == where)
             run = None
-            if same_source or (task["who"] == ctx.actor and where == "management:tasks"):
+            if can_read or (task["who"] == ctx.actor and where == "management:tasks"):
                 try:
                     run = _source_run(conn, ctx.id, ctx.actor, where)
                     root_id = ctx.delegation_root_id or ctx.parent_id
                     if not run and root_id:
                         run = _source_run(conn, root_id, ctx.actor, where)
                 except ValueError:
-                    if not same_source and not detail:
+                    if not can_read and not detail:
                         return _basic_progress(task, conn)
                     raise
             # 管理明确续办的历史任务沿用原记录；原私聊文件约定不随之接管。
-            if not same_source and not (run and run.get("origin") == "management" and run["tid"] == tid
-                                        and not task_scene.load(tid, conn).get("delivery")):
+            if not can_read and not (run and run.get("origin") == "management" and run["tid"] == tid
+                                     and not task_scene.load(tid, conn).get("delivery")):
                 if not detail:
                     return _basic_progress(task, conn)
                 raise ValueError("请从原任务来源查阅。")
@@ -272,7 +289,7 @@ def _desktop_owner_can_cancel() -> bool:
     return (ctx.where_key == private_chat.WHERE and ctx.actor == persona.master_uid()
             and ctx.depth == 0 and not ctx.parent_id and ctx.memory_scope == "session"
             and ctx.permits(TOOLS["give_up_task"]) and work_runs.get(ctx.id) is None
-            and private_chat.can_send(ctx.where_key))
+            and private_chat.local_turn_active(ctx.where_key))
 
 
 @register(
@@ -306,23 +323,32 @@ def resume_task(tid: str) -> dict[str, Any]:
     run = task_scene.latest_run(str(tid))
     scene = task_scene.load(tid)
     owned_run = work_runs.get(ctx.id)
-    if not owned_run or owned_run["tid"] != tid or owned_run["owner"] != ctx.actor:
-        ctx, message_id = execution.trusted_chat_owner()
-    else:
-        message_id = ""
-    if run is None:
-        if task["status"] != tasks.OPEN:
-            return {"ok": False, "text": "任务已结束"}
-        run = work_runs.enqueue_chat(tid, ctx, message_id)
-    if run["status"] == "running" and owned_run and owned_run["id"] == run["id"]:
+    if run and run["status"] == "running" and owned_run and owned_run["id"] == run["id"]:
         tasks.set_self_continue(tid, True)
         return {"ok": True, "text": "当前任务继续执行"}
     wait = scene.get("wait") or {}
-    if scene.get("delivery") and wait.get("kind") == "message" and wait.get("status") == "waiting":
+    delivery = scene.get("delivery")
+    supplement = delivery and wait.get("kind") == "message" and wait.get("status") == "waiting"
+    if tasks.delegated(ctx):
+        return dict(ok=False, text="委派不能另开或恢复后台执行。")
+    with db.ro() as conn:
+        own_main = execution.job_owner(ctx) is not None and tasks.principal_access(task, ctx, conn)
+    if not run or supplement or not own_main:
+        ctx, message_id = execution.trusted_chat_owner()
+        if (task["who"], task["where_key"]) != (ctx.actor, ctx.where_key):
+            return dict(ok=False, text="新建执行或补充材料须有原来源的真实来信。")
+        if delivery:
+            task_delivery.check_source(task, delivery, ctx)
+    if run is None:
+        if task["status"] != tasks.OPEN:
+            return {"ok": False, "text": "任务已结束"}
+        run = work_runs.enqueue_chat(tid, ctx, scene.get("source_message_id") or message_id)
+    if supplement:
         from .. import message_provenance
-        if not message_id or message_id in (run["message_id"], scene["delivery"]["message_id"]):
+        if not message_id or message_id in (run["message_id"], delivery["message_id"], delivery.get("original_message_id")):
             return dict(ok=False, text="等待原私聊的新补充。")
-        return task_scene.control(tid, "resume", note=message_provenance.current.get().payload[2])
+        return task_scene.control(tid, "resume", note=message_provenance.current.get().payload[2],
+                                  expected_run_id=run["id"], expected_delivery_revision=delivery["revision"])
     return task_scene.control(tid, "resume")
 
 
