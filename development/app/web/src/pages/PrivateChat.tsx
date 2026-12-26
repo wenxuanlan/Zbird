@@ -118,6 +118,7 @@ const BAD = ['failed', 'error', 'rejected', 'timeout'];
 export function statusLabel(raw: unknown): string {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (s === 'confirmed') return '已确认';
+  if (s === 'seen') return '已读';
   if (s === 'silent') return '本轮未回复';
   if (s === 'send_failed') return '发送失败';
   if (!s) return '未知';

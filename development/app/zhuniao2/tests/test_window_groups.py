@@ -333,10 +333,172 @@ def test_global_overview_does_not_enable_updates_or_block_explicit_speech(zb_db)
     assert state() == [(0, 0, "")] * 2
 
 
-def test_delta_requires_a_named_qq_window(zb_db):
+DESKTOP = "local:desktop"
+
+
+def desktop_row(w, n, body, *, attachments=(), status="queued", extra=""):
+    from zhuniao import private_chat
+    mid = f"{n:032x}"
+    with db.tx() as conn:
+        doc = private_chat._load(conn)
+        doc["messages"].append(dict(role="user", id=mid, text=body, status=status,
+                                    attachments=list(attachments)))
+        private_chat._save(conn, doc)
+    incoming = item(DESKTOP, n, text=body)
+    incoming["ask"] = "【来源】这是本机桌面的私密对话；地址为 local:desktop，不是 QQ；没有默认收件人。\n" + extra + body
+    incoming["inc"].update(message_id=mid, ts_ms=n, attachment_ids=[])
+    w.receive([incoming])
+
+
+def desktop_states():
+    from zhuniao import private_chat
+    with db.ro() as conn:
+        return [m["status"] for m in private_chat._load(conn)["messages"]]
+
+
+def test_desktop_seen_survives_restart_full_history_is_explicit(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    desktop_row(w, 10, "OLDER")
+    desktop_row(w, 20, "LATER")
+    sent(DESKTOP, 30, "ACTUAL")
+    page = read(w, views, DESKTOP, limit=1)
+    assert "LATER" in page and "OLDER" not in page and "ACTUAL" not in page
+    assert state() == [(0, 0, ""), (1, 0, "")] and desktop_states() == ["queued", "seen"]
+    assert "OLDER" in read(w, views, DESKTOP, delta=True)
+    assert not w.notices() and not w.take(DESKTOP)
+    restarted = ChatWindows()
+    restarted.start(lambda: None, lambda _: True)
+    for opts in ({}, {"delta": True}, {"limit": 80}):
+        page = read(restarted, RecentViews(), DESKTOP, **opts)
+        assert "没有新增" in page and not any(x in page for x in ("LATER", "OLDER", "ACTUAL"))
+    restored = read(restarted, RecentViews(), DESKTOP, delta=False)
+    assert "已读历史" in restored and all(s in restored for s in ("LATER", "OLDER", "ACTUAL"))
+    assert desktop_states() == ["seen", "seen"] and state() == [(1, 0, "")] * 2
+
+
+def test_desktop_default_on_wire_does_not_replay_at_different_limits(desk):
+    w = desk.windows
+    desktop_row(w, 10, "PAST_DESKTOP", status="replied")
+    w.seen([1])
+    w.settle([1], processed=True, delivery="confirmed")
+    desktop_row(w, 20, "NOW_DESKTOP")
+    wires = []
+    def model(messages, **kw):
+        wires.append(str(messages))
+        if len(wires) < 4:
+            return tools_reply(calls=[("recent_chat", dict(where=DESKTOP, limit=len(wires)*4))])
+        return reply(text="done")
+    assert not drive(desk, model).error
+    assert "PAST_DESKTOP" not in str(wires[1:])
+    assert wires[1].count("NOW_DESKTOP") == 1
+    assert all("NOW_DESKTOP" not in m and "没有新增" in m for m in wires[2:])
+    assert desktop_states() == ["replied", "seen"] and not w.take(DESKTOP)
+
+
+@pytest.mark.parametrize("mode", ["attachment", "missing", "extra", "clipped", "budget", "edited", "empty", "revoked"])
+def test_desktop_incomplete_or_unconfirmed_is_not_consumed(zb_db, mode):
+    w, views = ChatWindows(), RecentViews()
+    if mode == "missing":
+        receive(w, DESKTOP, 1, "INCOMPLETE")
+    else:
+        desktop_row(w, 10, "INCOMPLETE" + ("x"*1300 if mode == "clipped" else ""),
+                    attachments=["fixture"] if mode == "attachment" else (),
+                    extra="DO_NOT_EXPOSE\n" if mode == "extra" else "")
+    shown, request = attach(w, views, DESKTOP, fits=lambda _: mode != "budget")
+    assert "DO_NOT_EXPOSE" not in str(request)
+    if mode == "edited":
+        request[0]["content"] = "DROPPED"
+    elif mode == "empty":
+        shown = []
+    elif mode == "revoked":
+        w.available = lambda _: False
+    finish(w, views, shown, request)
+    assert state() == [(0, 0, "")] and "seen" not in desktop_states()
+    w.available = lambda _: True
+    if mode in ("attachment", "missing", "extra", "clipped"):
+        assert "INCOMPLETE" not in read(w, views, DESKTOP)
+    assert "INCOMPLETE" in w.render(DESKTOP, w.take(DESKTOP))
+
+
+def test_desktop_ack_does_not_reopen_or_replace_an_existing_result(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    desktop_row(w, 10, "ACCEPTED")
+    desktop_row(w, 20, "FINISHED", status="replied")
+    desktop_row(w, 30, "RUNNING", status="running")
+    read(w, views, "")
+    assert desktop_states() == ["queued", "replied", "running"]
+    assert state() == [(0, 0, "")]*3
+    read(w, views, DESKTOP)
+    assert desktop_states() == ["seen", "replied", "running"]
+    assert state() == [(1, 0, "")]*3
+
+
+def test_desktop_ack_is_atomic_and_failure_can_retry(zb_db, monkeypatch):
+    from zhuniao import private_chat
+    w, views = ChatWindows(), RecentViews()
+    desktop_row(w, 10, "TO_READ")
+    shown, request = attach(w, views, DESKTOP)
+    def fail(*args):
+        raise RuntimeError("offline write failure")
+    with monkeypatch.context() as patch:
+        patch.setattr(private_chat, "_save", fail)
+        with pytest.raises(RuntimeError):
+            finish(w, views, shown, request)
+    assert state() == [(0, 0, "")] and desktop_states() == ["queued"]
+    assert "TO_READ" in read(w, views, DESKTOP)
+    assert not w.take(DESKTOP)
+
+
+def test_desktop_same_words_new_arrival_and_tail_are_distinct(zb_db):
+    from zhuniao import loop
+    w, views = ChatWindows(), RecentViews()
+    desktop_row(w, 10, "SAME")
+    shown, request = attach(w, views, DESKTOP)
+    assert not w.take(DESKTOP, reserve=True)
+    desktop_row(w, 20, "SAME")
+    finish(w, views, shown, request)
+    assert state() == [(1, 0, ""), (0, 0, "")]
+    assert views.recheck(w, DESKTOP)
+    request = []
+    shown = views.attach(SPEC, w, request, lambda _: True)
+    assert len(shown) == 2 and shown[0][1].unread == (2,) and not shown[1][1].unread
+    assert "不是实时未读" in request[0]["content"] and '"seen":false' not in request[0]["content"]
+    assert "同址新增" in request[1]["content"]
+    finish(w, views, shown, request)
+    assert not views.recheck(w, DESKTOP) and desktop_states() == ["seen"]*2
+    desktop_row(w, 30, "IN_FLIGHT")
+    with views.review_speech(w), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(loop, "_can_speak", lambda _: True)
+        result = loop.speak_sync(DESKTOP, "未提交", explicit_message=True)
+        assert result.refresh_reason and not result.submitted_text
+
+
+def test_complete_desktop_read_follows_new_same_address_only(zb_db):
+    w, views = ChatWindows(), RecentViews()
+    desktop_row(w, 10, "OPEN")
+    batch = w.take(DESKTOP, reserve=True)
+    scene = w.render(DESKTOP, batch)
+    opening = {}
+    event = SimpleNamespace(context=SimpleNamespace(where_key=DESKTOP), user_text=scene,
+                            kwargs={"inbox_ids": [1]}, id="e", seen=False)
+    opened, _ = w.opened([event], opening=opening)
+    assert opening == {DESKTOP: 1}
+    w.seen([1])
+    views.confirm_opened(opened.values(), windows=w)
+    w.release()
+    desktop_row(w, 20, "FRESH")
+    receive(w, A, 30, "ANOTHER")
+    wire = []
+    shown = views.attach(SPEC, w, wire, lambda _: True)
+    assert "FRESH" in str(wire) and "ANOTHER" not in str(wire) and "OPEN" not in str(wire)
+    finish(w, views, shown, wire)
+    assert state() == [(1, 0, ""), (1, 0, ""), (0, 0, "")]
+
+
+def test_delta_requires_a_named_chat(zb_db):
     properties = SPEC.schema()["function"]["parameters"]["properties"]
     assert properties.get("delta", {}).get("type") == "boolean"
     receive(ChatWindows(), C, 10, "NO_ACCIDENTAL_OVERVIEW")
-    for where in ("", "local:desktop"):
+    for where in ("", "local:other"):
         result = call_spec(SPEC, dict(where=where, delta=True), context=tool_context())
         assert not result["ok"] and "NO_ACCIDENTAL_OVERVIEW" not in result["text"]

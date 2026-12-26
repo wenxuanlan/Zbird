@@ -33,6 +33,7 @@ from .outbound_gate import GateClosed
 from .paths import get_paths
 
 WHERE = "local:desktop"            # 固定会话地址，唯一合法值
+SOURCE_NOTE = "【来源】这是本机桌面的私密对话；地址为 local:desktop，不是 QQ；没有默认收件人。"
 ATTACHMENT_URL_SCHEME = "local-attachment:"
 ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 REQUEST_RE = re.compile(r"[^\x00-\x1f\x7f]{1,200}")
@@ -47,7 +48,7 @@ MAX_IMAGES_PER_TURN = 2
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_ASR_BYTES = 32 * 1024 * 1024
 
-USER_STATUSES = ("queued", "running", "replied", "silent", "unknown",
+USER_STATUSES = ("queued", "running", "seen", "replied", "silent", "unknown",
                  "error", "send_failed", "rejected")
 PENDING_STATUSES = ("queued", "running")
 
@@ -408,6 +409,26 @@ def append_assistant(text: str, attachment_ids=(), *, reply_to: str = "") -> dic
             doc["messages"].append(message)
             _save(conn, doc)
     return _public(doc, message)
+
+
+def plain_message_ids(conn) -> set[str]:
+    """只据服务端存档确认无附件；旧消息无存档时仍可经完整查阅读取。"""
+    return {m["id"] for m in _load(conn)["messages"]
+            if isinstance(m, dict) and m.get("role") == "user" and m.get("attachments") == []
+            and isinstance(m.get("id"), str) and ID_RE.fullmatch(m["id"])}
+
+
+def mark_text_seen(conn, message_ids: set[str]) -> None:
+    """与收件行同一写事务；不用独立事务或嵌套锁，不改运行中或已有结果。"""
+    doc = _load(conn)
+    changed = False
+    for m in doc["messages"]:
+        if (isinstance(m, dict) and m.get("role") == "user" and m.get("status") == "queued"
+                and m.get("id") in message_ids and m.get("attachments") == []):
+            m["status"] = "seen"
+            changed = True
+    if changed:
+        _save(conn, doc)
 
 
 def note_status(message_id: object, status: str, error: str = "") -> None:

@@ -70,6 +70,11 @@ def is_chat(where):
     return isinstance(where, str) and (where.startswith(('group:', 'private:')) or where == 'local:desktop')
 
 
+def default_delta(where):
+    # 桌面即时查看默认查未读。QQ 的缺省行为仍是双方时间线。
+    return where == 'local:desktop'
+
+
 def dumps(data):
     return json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
@@ -221,13 +226,14 @@ class RecentPage(NamedTuple):
         body = [r.text for r in lines]
         gaps = []
         if self.older:
-            gaps.append('有更早记录在 limit 范围外，可调大 limit 回看')
+            gaps.append('还有更早未读，可继续查阅' if self.delta and self.where == 'local:desktop'
+                        else '有更早记录在 limit 范围外，可调大 limit 回看')
         if self.clipped or len(lines) < len(self.records):
             gaps.append('本页篇幅不足，有行未展示，可取增量或用 chat_inbox 查阅')
         elif self.delta and not lines:
             body.append(dumps(dict(where=self.where, result='截至本次检查，查阅范围内没有新增。')))
         if self.previewed or any(r.position.preview for r in lines):
-            gaps.append('有记录仅作预览，未据此确认已读')
+            gaps.append('有记录仅作预览，未据此确认已读；完整材料用 chat_inbox.read')
         if gaps:
             body.append(dumps(dict(where=self.where, 缺口='；'.join(gaps))))
         return '\n'.join(body) or '没有额外的聊天记录。'
@@ -260,6 +266,16 @@ class RecentPage(NamedTuple):
         # A short, immutable tail, not a live feed or a second acknowledgement.
         rows = tuple(r._replace(unread=False) for r in self._tail(3200)
                      if not (self.delta and r.position.preview))
+        if self.where == 'local:desktop':
+            # 后续推理可参考原话，但不重放查阅前的未读状态。
+            def recap(line):
+                if not isinstance(line.key, int):
+                    return line
+                data = json.loads(line.text)
+                data.pop('seen', None)
+                data['history'] = '上次查阅，非新增'
+                return line._replace(text=dumps(data))
+            rows = tuple(map(recap, rows))
         return RecentPage(self.where, rows) if rows else None
 
 
@@ -292,7 +308,7 @@ class RecentViews:
             if not text.startswith(OBSERVE + '\n'):
                 continue
             view = json.loads(text.split('\n', 1)[1])
-            if view['where'].startswith(('private:', 'group:')):
+            if is_chat(view['where']):
                 ids = view['new_ids'] + view.get('continuing_ids', [])
                 if ids:
                     self._follow(view['where'], windows.read_edge(ids) if windows else max(ids))
@@ -306,7 +322,7 @@ class RecentViews:
         page = result.get('payload')
         if (not isinstance(page, RecentPage) or spec.handler is not media.recent_chat
                 or page.text != result.get('text') or page.where != (args.get('where') or '')
-                or page.delta != args.get('delta', False)):
+                or page.delta != args.get('delta', default_delta(page.where))):
             return False
         if page.delta:
             page = page.changes(self._shown)
@@ -327,11 +343,12 @@ class RecentViews:
         if not isinstance(where, str):
             return ''
         from . import qq
-        kind, target = qq.split_where(where)
-        ident = qq._strict_id(target)
-        if ident is None:
-            return ''
-        where = f'{kind}:{ident}'
+        if not qq.is_local(where):
+            kind, target = qq.split_where(where)
+            ident = qq._strict_id(target)
+            if ident is None:
+                return ''
+            where = f'{kind}:{ident}'
         if windows.awaiting_read(where):
             return '完整材料尚未呈现，先让出本次工作供查阅。'
         if where not in self.pending:
@@ -391,6 +408,9 @@ class RecentViews:
                 'update': '本次查阅后同址新增，结合前文一起判断，不必逐条回应；附件需另行查阅',
                 'tail': '上次查阅时的聊天节选，不是实时未读；后续发言以工具回执和新记录为准',
             }[kind]
+            if kind == 'query' and page.where == 'local:desktop':
+                label = ('桌面私密对话·查阅前未读；未读不代表刚到或尚未答复' if page.delta else
+                         '桌面私密对话·主动回看；已读历史与实际发言不是新来信')
             entry = {'role': 'user', 'content': f'【{label}】\n' + page.text}
             if fits([entry]):
                 if page.unread:
@@ -432,12 +452,22 @@ class RecentViews:
         self.pending.clear()
 
 
-def _incoming_entry(row, directed):
+def _incoming_entry(row, directed, desktop_plain=()):
     item = _unpack(row)
     inc = item['inc']
     data = record(item)
     # The full material read owns attachments, local paths and their authority hints.
-    partial = (row['where_key'] == 'local:desktop' or item.get('muted') or '引用' in inc
+    desktop = row['where_key'] == 'local:desktop'
+    plain = False
+    if desktop:
+        from .private_chat import SOURCE_NOTE
+        # 只去掉确定的来源说明。其余前缀可能携带附件、转写、引用或特殊处理信息。
+        plain = (inc.get('message_id') in desktop_plain
+                 and item['ask'] in (item['text'], SOURCE_NOTE + '\n' + item['text']))
+        data['content'] = item['text']
+        if row['seen']:
+            data['history'] = '已读历史，非新增'
+    partial = ((desktop and not plain) or item.get('muted') or '引用' in inc
                or any(inc.get(k) for k in ('图片', '视频', '文件', '转发图片', '引用id', '合并转发')))
     if partial:
         data['content'] = item['text']
@@ -457,31 +487,51 @@ def _recent_line(stamp, data, available):
     return _RecentLine(_row_key(data), data['where'], dumps(data), available, _Position.of(data))
 
 
-def recent_page(where, limit, *, delta=False):
+def _desktop_plain(conn, where):
+    if where != 'local:desktop':
+        return ()
+    from . import private_chat
+    try:
+        return private_chat.plain_message_ids(conn)
+    except private_chat.StateError:
+        return ()  # 本地记录不可核实时只展示过滤后的预览，不据此消未读。
+
+
+def recent_page(where, limit, *, delta=None):
     """Merge filtered inbox packets with actual sends and pre-window history."""
+    if delta is None:
+        delta = default_delta(where)
+    unread_only = where == 'local:desktop' and delta
     scope = 'WHERE where_key=?' if where else ''
     args = (where, limit + 1) if where else (limit,)
     with db.ro() as conn:
         conn.execute('BEGIN')
-        incoming = conn.execute(f'SELECT * FROM chat_inbox {scope} ORDER BY id DESC LIMIT ?', args).fetchall()
-        entries = []
-        for row in incoming:
-            entries.append(_incoming_entry(row, where.startswith(('private:', 'group:'))))
-        # Raw text arriving before plugin/filter completion is not a second inbox.
-        history = conn.execute(f"""
-            SELECT id,ts_ms,where_key,text FROM messages
-            {scope} {'AND' if where else 'WHERE'} is_bot=1 ORDER BY ts_ms DESC,id DESC LIMIT ?""", args)
-        for row in history:
-            data = dict(_sent(row), where=row['where_key'])
-            entries.append((row['ts_ms'], row['id'], data, False))
-    if where and len(entries) < limit:
+        # 查未读时先过滤再限条，自己的发言和已读历史不能挤掉真正的未读行。
+        clause = scope + (' AND seen=0' if unread_only else '')
+        incoming = conn.execute(f'SELECT * FROM chat_inbox {clause} ORDER BY id DESC LIMIT ?', args).fetchall()
+        boundary = None
+        if unread_only:
+            boundary = conn.execute('SELECT COALESCE(MAX(id),0) FROM chat_inbox WHERE where_key=?',
+                                    (where,)).fetchone()[0]
+        elif is_chat(where):
+            boundary = incoming[0]['id'] if incoming else 0
+        desktop_plain = _desktop_plain(conn, where) if incoming else ()
+        entries = [_incoming_entry(row, is_chat(where), desktop_plain) for row in incoming]
+        if not unread_only:
+            # Raw text arriving before plugin/filter completion is not a second inbox.
+            history = conn.execute(f"""
+                SELECT id,ts_ms,where_key,text FROM messages
+                {scope} {'AND' if where else 'WHERE'} is_bot=1 ORDER BY ts_ms DESC,id DESC LIMIT ?""", args)
+            for row in history:
+                data = dict(_sent(row), where=row['where_key'])
+                entries.append((row['ts_ms'], row['id'], data, False))
+    if where and not unread_only and len(entries) < limit:
         edge = json.loads(incoming[-1]['packet'])['inc']['ts_ms'] if incoming else 2**63 - 1
         for old in ChatInbox._older_dialogue(where, edge):
             entries.append((old['time'], 0, dict(old, where=where), False))
     records = []
     for stamp, _, data, available in sorted(entries, key=lambda x: x[:2], reverse=True)[:limit]:
         records.append(_recent_line(stamp, data, available))
-    boundary = (incoming[0]['id'] if incoming else 0) if where.startswith(('private:', 'group:')) else None
     return RecentPage(where, tuple(reversed(records)), delta, older=len(entries) > limit, edge=boundary)
 
 
@@ -775,11 +825,14 @@ class ChatInbox:
                                     'ORDER BY id LIMIT 25', (where, edge))
                 lines = []
                 clipped = False
+                desktop_plain = None
                 for row in rows:
                     if row['id'] in self.reserved or len(lines) == 24:
                         clipped = True
                         break
-                    stamp, _, data, full = _incoming_entry(row, True)
+                    if desktop_plain is None:
+                        desktop_plain = _desktop_plain(conn, where)
+                    stamp, _, data, full = _incoming_entry(row, True, desktop_plain)
                     line = _recent_line(stamp, data, full)
                     cost = len(line.text) + 1
                     if cost > remaining:
@@ -806,7 +859,7 @@ class ChatInbox:
         self.wake()
 
     def read_recent(self, page):
-        """Only a successfully presented, directed QQ text page advances reading."""
+        """Only a successfully presented, directed, complete text page advances reading."""
         with self.lock:
             ids = set(page.unread) - self.reserved
             if not ids or not self.available(page.where):
@@ -815,7 +868,7 @@ class ChatInbox:
             rows = db.rows(f'SELECT id FROM chat_inbox WHERE where_key=? AND seen=0 AND id IN ({marks})',
                            (page.where, *ids))
             if rows:
-                self.seen([r['id'] for r in rows])
+                self.seen([r['id'] for r in rows], desktop_text=page.where == 'local:desktop')
 
     def _take(self, where, *, ids=()):
         subset = ' AND id IN (' + ','.join('?' for _ in ids) + ')' if ids else ''
@@ -843,12 +896,18 @@ class ChatInbox:
                 break
         return batch
 
-    def seen(self, ids):
+    def seen(self, ids, *, desktop_text=False):
         with self.lock:
             reviews = self.reviews.copy()
             with db.tx() as conn:
                 conn.executemany("UPDATE chat_inbox SET seen=1, notified=1, delivery=CASE "
                                  "WHEN delivery='processing_failed' THEN '' ELSE delivery END WHERE id=?", [(i,) for i in ids])
+                if desktop_text:
+                    from . import private_chat
+                    marks = ','.join('?' for _ in ids)
+                    mids = conn.execute(f"SELECT json_extract(packet,'$.inc.message_id') FROM chat_inbox "
+                                        f"WHERE where_key=? AND id IN ({marks})", (private_chat.WHERE, *ids))
+                    private_chat.mark_text_seen(conn, {mid for mid, in mids})
                 for where, (edge, due, explicit) in self.reviews.items():
                     if edge not in ids:
                         continue
@@ -1081,7 +1140,7 @@ class ChatInbox:
             if rows and {r['id'] for r in rows} == set(ids):
                 groups.setdefault(where, []).append((event, rows))
         for where, batches in groups.items():
-            if opening is not None and where.startswith(('private:', 'group:')):
+            if opening is not None and is_chat(where):
                 opening[where] = self.read_edge([r['id'] for _, rows in batches for r in rows])
             first = batches[0][0]
             if len(batches) == 1 and not first.seen:

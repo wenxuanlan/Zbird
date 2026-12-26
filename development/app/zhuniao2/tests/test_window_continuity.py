@@ -335,9 +335,9 @@ def test_directed_read_follows_new_text_but_not_older_holes_or_unopened_chats(de
 
 
 @pytest.mark.parametrize("query", ["global", "preview", "unfinished", "failed", "empty",
-                                   "attachment", "truncated", "desktop"])
+                                   "attachment", "truncated", "desktop_without_metadata"])
 def test_partial_or_unsubmitted_observations_do_not_consume(desk, query):
-    where = "local:desktop" if query == "desktop" else PEER
+    where = "local:desktop" if query == "desktop_without_metadata" else PEER
     incoming = item(where, 1, text="BODY" + ("x" * 20000 if query == "truncated" else ""))
     if query == "attachment":
         incoming["inc"]["图片"] = ["fixture.png"]
@@ -704,6 +704,37 @@ def test_arrival_after_read_before_material_submission_needs_no_extra_round(desk
     assert step.idle and not step.settled[0].thought.error
     assert wires[-1].count("INITIAL_BODY") == wires[-1].count("DURING_PREPARATION") == 1
     assert "【聊天通知】" not in wires[-1] and state() == [(1, 0, "")] * 2
+
+
+def test_desktop_queue_and_inbox_agree_after_recent_chat(host, monkeypatch):
+    """桌面标准提交 → 过滤 → 提醒 → 主会话即时阅读，不再另派一轮完整来信。"""
+    from zhuniao import persona, private_chat
+    monkeypatch.setattr(persona, "master_uid", lambda: "101")
+    monkeypatch.setattr(persona, "master_name", lambda: "Fixture")
+    monkeypatch.setattr(private_chat, "_BOOTED", False)
+    where = private_chat.WHERE
+    def model(ctx, messages, **kw):
+        if len(host.requests) == 1:
+            return tools_reply(calls=[("recent_chat", {"where": where})])
+        return reply(text="看过了。")
+    host.model = model
+
+    async def go():
+        turn = host.turn
+        turn.start(OutboundGate("service"))
+        try:
+            rec = private_chat.create_user_message("RAW_REWRITE", [], request_id="fixture-desktop")
+            assert rec["ok"] and turn.submit(rec["incoming"], _credential=rec["credential"]).accepted
+            await wait_for(lambda: len(host.requests) >= 2 and not turn.busy)
+            assert state() == [(1, 0, "")] and not turn.windows.take(where)
+            assert not turn.windows.notices()
+            assert private_chat._read()["messages"][-1]["status"] == "seen"
+            assert all(source == NOTICE for source, *_ in host.requests)
+            actual = str(host.requests[-1][2])
+            assert actual.count("CLEAN") == 1 and "RAW_REWRITE" not in actual
+        finally:
+            await turn.stop()
+    asyncio.run(go())
 
 
 def test_directed_lookup_and_speech_in_one_group_must_present_before_send(desk):

@@ -1274,7 +1274,7 @@ class Loop:
         local_lines = []
         if local:
             # 固定来源说明：这是桌面私聊，不是 QQ；由服务端加，绝不让用户自称。
-            local_lines.append("【来源】这是本机桌面的私密对话；地址为 local:desktop，不是 QQ；没有默认收件人。")
+            local_lines.append(private_chat.SOURCE_NOTE)
             try:
                 committed = await self._tracker.run(
                     private_chat.prepare_incoming, inc,
@@ -1909,7 +1909,7 @@ def speak_sync(where_key: str, text: str, *, split: bool = True, reply_to: str =
             if spec is None or not context.permits(spec):
                 sent.status = "blocked"
                 break
-        if i == 0 and not local:
+        if i == 0:
             # 限流、拆句、润色期间也可能来信。一旦提交过第一段就只认原发送回执。
             from .chat_windows import before_first_segment
             reason = before_first_segment(where_key)
