@@ -8,6 +8,7 @@ import pytest
 
 from zhuniao import daily_impressions as daily, db, execution, main_runtime, profile_entries
 from zhuniao.brain import Thought
+from zhuniao.tools.basic import impression_study_page
 
 
 NOW = 2 * daily.DAY_MS
@@ -42,7 +43,8 @@ def message(mid, text, stamp=NOW):
 
 
 def page(ctx, **options):
-    assert daily.read_page(**options)['ok']
+    receipt = impression_study_page(**options)
+    assert receipt['ok'], receipt
     rows = json.loads(daily.current_page(ctx).split('\n', 1)[1])['消息']
     daily.mark_page_submitted(ctx)
     return rows
@@ -76,6 +78,7 @@ def test_only_bound_context_and_batch_share_the_request(host):
 def test_manual_and_legacy_entry_keep_their_receipts_and_no_batch(host):
     def respond(ctx):
         assert not daily.bound_batch(ctx, '') and not daily.bound_batch(ctx, BATCH)
+        assert not impression_study_page(window='recent')['ok']
         assert page(ctx) == []
         return Thought(rounds=2, text='没有新材料。')
 
@@ -130,6 +133,181 @@ def test_two_topics_resume_one_frozen_page_and_commit_both_progress_keys(host, m
     assert db.meta_get(KEYS[0]) == db.meta_get(KEYS[1])
     assert json.loads(db.meta_get(KEYS[0]))['progress']['3'][1] == -2
     assert out['changes_by_topic'] == {'memory': 0, 'associations': 0}
+
+
+@pytest.fixture
+def frozen(host, monkeypatch):
+    message(1, '旧' * 400 + '旧尾')
+
+    def start(ctx):
+        assert page(ctx)[0]['next_offset'] == 400
+        return Thought(rounds=2, text='下次继续。')
+
+    host.respond = start
+    assert routine()['status'] == 'partial'
+    saved = json.loads(db.meta_get(KEYS[0]))
+    assert 'recent_until' not in saved and saved['until'] == NOW
+    monkeypatch.setattr(daily, 'now_ms', lambda: NOW+100)
+    return host
+
+
+def test_recent_and_resume_share_fragments_but_not_the_frozen_cutoff(frozen, monkeypatch):
+    message(2, '筛选以外也要核对', NOW+1)
+    message(3, '新' * 400 + '中' * 400 + '新尾', NOW+50)
+    db.run("UPDATE messages SET where_key='group:6' WHERE id=3")
+
+    def alternate(ctx):
+        for bad in ('', 'latest', None, True):
+            assert not impression_study_page(window=bad)['ok']
+        rows = page(ctx, window='recent', where_key_filter='group:6')
+        assert [(r['id'], r['offset']) for r in rows] == [(3, 0)]
+        assert page(ctx, message_id='3', offset=800)[0]['text'] == '新尾'
+        assert [r['text'] for r in page(ctx, window='resume')] == ['旧尾']
+        section = profile_entries.PROFILE_SECTIONS[0]
+        assert not daily.add('101', '不同会话', section, ['1', '3'])['ok']
+        assert daily.add('101', '新材料', section, ['3'])['ok']
+        return Thought(rounds=4, text='先到这里。')
+
+    frozen.respond = alternate
+    out = routine()
+    assert out.get('status') == 'partial' and out['remaining'] == 2, out
+    assert out['until_ms'] == NOW
+    assert db.meta_get(KEYS[0]) == db.meta_get(KEYS[1])
+    saved = json.loads(db.meta_get(KEYS[0]))
+    assert (saved['until'], saved['recent_until']) == (NOW, NOW+100)
+    assert saved['progress']['3'][1] == 400
+
+    monkeypatch.setattr(daily, 'now_ms', lambda: NOW+200)
+    message(4, '不自动扩大', NOW+101)
+
+    def resume(ctx):
+        assert [(r['id'], r['offset']) for r in page(ctx)] == [(3, 400), (2, 0)]
+        assert page(ctx, message_id='3', offset=800)[0]['text'] == '新尾'
+        return Thought(rounds=3, text='读完。')
+
+    frozen.respond = resume
+    out = routine()
+    assert out['ok'] and out['until_ms'] == NOW+100, out
+    assert db.meta_get(KEYS[0]) == db.meta_get(KEYS[1])
+    assert json.loads(db.meta_get(KEYS[0]))['until'] == NOW+100
+
+
+def test_recent_first_page_and_restart_do_not_erase_earlier_gaps(frozen, monkeypatch):
+    for mid in range(2, 9):
+        message(mid, '同一时间的消息', NOW+1)
+
+    def newest(ctx):
+        assert [r['id'] for r in page(ctx, window='recent')] == [8, 7, 6, 5, 4, 3]
+        assert not impression_study_page(window='recent', before_id=3)['ok']
+        assert impression_study_page(window='recent', before_ts_ms=NOW+1, before_id=3)['ok']
+        # 下一页仅取出，未随请求提交；重启后 2 仍未读。
+        rows = json.loads(daily.current_page(ctx).split('\n', 1)[1])['消息']
+        assert [r['id'] for r in rows] == [2]
+        return Thought(rounds=2, text='只看最新页。')
+
+    frozen.respond = newest
+    out = routine()
+    assert out.get('status') == 'partial' and out['remaining'] == 2, out
+    assert out['until_ms'] == NOW
+    monkeypatch.setattr(daily, 'now_ms', lambda: NOW+200)
+    message(9, '又有更新', NOW+150)
+
+    def next_round(ctx):
+        assert [r['id'] for r in page(ctx, window='recent')] == [9, 2]
+        assert [r['text'] for r in page(ctx)] == ['旧尾']
+        return Thought(rounds=3, text='新旧都看了。')
+
+    frozen.respond = next_round
+    out = routine()
+    assert out['ok'] and out['until_ms'] == NOW+200, out
+
+
+def test_resume_rechecks_changed_newer_material_before_declaring_completion(frozen):
+    message(2, '变更后的消息', NOW+1)
+    saved = json.loads(db.meta_get(KEYS[0]))
+    saved['recent_until'] = NOW+50
+    saved['progress']['2'] = ['stale', -1]
+    for key in KEYS:
+        db.meta_set(key, json.dumps(saved))
+
+    def old_only(ctx):
+        assert [r['text'] for r in page(ctx)] == ['旧尾']
+        return Thought(rounds=2, text='原范围读完。')
+
+    frozen.respond = old_only
+    out = routine()
+    assert out.get('status') == 'partial' and out['remaining'] == 1, out
+    assert out['until_ms'] == NOW
+
+    def recheck(ctx):
+        assert [r['text'] for r in page(ctx)] == ['变更后的消息']
+        db.run("UPDATE messages SET text='' WHERE id=2")
+        assert not daily.add('101', '已撤回', profile_entries.PROFILE_SECTIONS[0], ['2'])['ok']
+        return Thought(rounds=2, text='已撤回。')
+
+    frozen.respond = recheck
+    out = routine()
+    assert out['ok'] and out['until_ms'] == NOW+50, out
+
+
+def test_empty_replaced_or_unsubmitted_recent_page_does_not_expand_coverage(frozen):
+    message(2, '新材料', NOW+1)
+    saved = db.meta_get(KEYS[0])
+
+    def no_body(ctx):
+        assert page(ctx, window='recent', uid='999') == []
+        assert impression_study_page(window='recent')['ok']
+        assert '新材料' in daily.current_page(ctx)
+        return Thought(rounds=2, text='先不看。')
+
+    frozen.respond = no_body
+    out = routine()
+    assert out.get('status') == 'skipped', out
+    assert db.meta_get(KEYS[0]) == db.meta_get(KEYS[1]) == saved
+
+    def only_old(ctx):
+        assert impression_study_page(window='recent')['ok']
+        assert [r['id'] for r in page(ctx)] == [1]
+        assert not impression_study_page(message_id='2')['ok']
+        assert impression_study_page(window='recent')['ok']
+        return Thought(rounds=2, text='看完原范围。')
+
+    frozen.respond = only_old
+    out = routine()
+    assert out['ok'] and out['until_ms'] == NOW, out
+    assert 'recent_until' not in json.loads(db.meta_get(KEYS[0]))
+
+
+def test_failure_after_recent_submission_keeps_both_checkpoints_and_old_watermark(frozen):
+    message(2, '新页', NOW+1)
+
+    def interrupted(ctx):
+        assert [r['id'] for r in page(ctx, window='recent')] == [2]
+        return Thought(error='中断')
+
+    frozen.respond = interrupted
+    out = routine()
+    assert not out['ok'] and out['until_ms'] == NOW, out
+    assert db.meta_get(KEYS[0]) == db.meta_get(KEYS[1])
+    saved = json.loads(db.meta_get(KEYS[0]))
+    assert saved['recent_until'] == NOW+100 and saved['progress']['2'][1] == -1
+
+    db.run("""CREATE TRIGGER reject_promotion BEFORE UPDATE ON meta
+              WHEN NEW.key='fixture_associations'
+              AND json_extract(NEW.value,'$.until') > json_extract(OLD.value,'$.until')
+              BEGIN SELECT RAISE(ABORT,'fixture'); END""")
+
+    def finish(ctx):
+        assert [r['id'] for r in page(ctx)] == [1]
+        return Thought(rounds=2, text='看完。')
+
+    frozen.respond = finish
+    out = routine()
+    assert not out['ok'] and out['until_ms'] == NOW, out
+    assert db.meta_get(KEYS[0]) == db.meta_get(KEYS[1])
+    saved = json.loads(db.meta_get(KEYS[0]))
+    assert (saved['until'], saved['recent_until']) == (NOW, NOW+100)
+    assert saved['progress']['1'][1] == -1
 
 
 def test_failed_second_key_rolls_back_first_page(host):

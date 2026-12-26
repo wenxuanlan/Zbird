@@ -324,14 +324,17 @@ def recall_memory(query: str, limit: int = 8, uid: str = '', history: bool = Fal
      Param('offset', 'integer', '续读长消息时使用 next_offset', default=0),
      Param('profile_offset', 'integer', '配合 message_id 续看该人当前认识的后续起点', default=0),
      Param('skip_tail', 'boolean', '定时整理时明确略过已展示消息的余文', default=False),
-     Param('where_key_filter', 'string', '可选：按资料中的真实会话 where_key 筛选，与 UID 筛选一起沿用')],
+     Param('where_key_filter', 'string', '可选：按资料中的真实会话 where_key 筛选，与 UID 筛选一起沿用'),
+     Param('window', 'string', '默认续读原范围；仅周期整理可选 recent 优先看新消息', default='resume',
+           enum=('resume', 'recent'))],
     scope='学习',
 )
 def impression_study_page(uid: str = '', before_ts_ms: int = 0, before_id: int = 0,
                           message_id: str = '', offset: int = 0, where_key_filter: str = '',
-                          skip_tail: bool = False, profile_offset: int = 0) -> dict:
+                          skip_tail: bool = False, profile_offset: int = 0, window: str = 'resume') -> dict:
     from ..daily_impressions import read_page
-    return read_page(uid, before_ts_ms, before_id, message_id, offset, where_key_filter, skip_tail, profile_offset)
+    return read_page(uid, before_ts_ms, before_id, message_id, offset, where_key_filter, skip_tail,
+                     profile_offset, window)
 
 
 @register(

@@ -17,17 +17,15 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 import struct
 import threading
 import time
-import unicodedata
 from typing import Any, Sequence
 from uuid import uuid4
 
 import httpx
 
-from . import db, embedding_spaces, embedding_permissions as permissions, memory_privacy, person_search
+from . import db, embedding_spaces, embedding_permissions as permissions, person_search
 from . import execution, work_events
 from .config import get_config
 from .logx import get_logger
@@ -38,36 +36,12 @@ _SPACE_CONFIGS: dict[str, dict[str, Any]] = {}
 log = get_logger(__name__)
 
 
-def _compact(text):
-    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
-
-
-_NUMBER = r"[零〇一二两三四五六七八九十百千万幺\d]"
-_DATE = re.compile(r"(?<!\d)(?:19|20)\d\d[-./](?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01])(?!\d)")
-_CONTACT = re.compile(
-    r"联[系络]方式|联系我|电话|座机|手机号码?|邮箱|邮件地址|微信|微讯|扣扣|加我|"
-    r"qq|wechat|weixin|wxid|(?:vx|wx)(?:号|是|[a-z0-9])|telegram|whatsapp|"
-    r"住址|地址|门牌|收件人|收货地|家庭住处|"
-    rf"{_NUMBER}{{7,}}|(?:路|街|巷|弄|胡同|大道|小区|公寓|花园){_NUMBER}+|"
-    rf"{_NUMBER}+(?:号院|号楼|栋|幢|单元|室|层)|\d{{1,5}}[a-z]+(?:street|road|avenue)"
-)
-
-
-def private_text(text: str) -> bool:
-    """普通记忆与知识库的向量外发检查；不用于人物档案。"""
-    if memory_privacy.has_group_sensitive_form(text):
-        return True
-    normal = unicodedata.normalize("NFKC", text)
-    # 在严格的长号码检查之后，避免把单个带分隔符的履历日期误判为座机。
-    compact = _compact(_DATE.sub("日期", normal))
-    return bool(re.search(r"@\s*[\w.-]+\s*\.\s*\w+", normal) or _CONTACT.search(compact))
-
-
+_INDEX_LOCK = threading.Lock()
 _MEMO_MAX_ENTRIES = 1024  # 跨身份共享条数上限；dict 顺序为最旧到最近使用
 _MEMO: dict[str, list[float]] = {}  # namespace:text_hash -> 向量（进程内热缓存）
 _MEMO_LOCK = threading.Lock()
 _LAST_ERROR = ""  # 最近一次通道报错（状态页看）
-_KIND = "memories"  # 现在只投影 memories 表；要扩 impressions 再说
+_KIND = "memories"  # 普通记忆；人物、知识分开维护
 
 
 class EmbeddingError(RuntimeError):
@@ -143,25 +117,27 @@ def _authorized(cfg):
         with db.ro() as conn:
             conn.execute('BEGIN')
             safe = permissions.safe(conn)
+            live = _config_snapshot()
+            if not _enabled(live):
+                return False
+            purpose = cfg.get('_processing_purpose')
+            if purpose == 'index' and _cache_identity(live) != _cache_identity(cfg):
+                return False
             if cfg.get('_person'):
-                live = _config_snapshot()
-                if (safe or live.get('person_embedding_enabled') is not True or not _enabled(live)
+                if (safe or live.get('person_embedding_enabled') is not True
                         or _cache_identity(live) != _cache_identity(cfg)):
                     return False
                 if cfg.get('_processing_purpose') == 'index':
                     return person_search.sources_current(conn, cfg['_processing_rows'])
-            elif any(private_text(text) for text in cfg.get('_processing_texts', ())):
-                return False
+            elif purpose == 'index' and cfg.get('_processing_rows'):
+                eligible = _memory_policy(conn, cfg)
+                since = _memory_since()
+                return all(_current_source(conn, row, since) and eligible(row["id"], row["content"])
+                           for row in cfg['_processing_rows'])
             if not safe:
                 return True
-            purpose = cfg.get('_processing_purpose')
-            domains = [cfg.get('_processing_where', '')]
-            if purpose == 'index':
-                sources = cfg.get('_processing_rows') or []
-                if not sources:
-                    return False
-                domains = [permissions.index_source(conn, row['id'], row['content']) for row in sources]
-            return all(_granted(conn, cfg, purpose, domain) for domain in domains)
+            # 独立处理授权不能凭空替没有原始来源的索引作业签字。
+            return purpose == "query" and _granted(conn, cfg, purpose, cfg.get("_processing_where", ""))
     except Exception:
         return False  # Installed-but-invalid authority never falls back to legacy.
 
@@ -277,12 +253,12 @@ def _embed(texts: Sequence[str], cfg: dict[str, Any], *, purpose="query", where_
     """Use the caller's operation snapshot for identity, batching and transport."""
     # 在截断、命中缓存和重试前核验本次处理范围。
     cfg = dict(cfg, _processing_purpose=purpose, _processing_where=where_key,
-               _processing_rows=source_rows, _processing_texts=tuple(texts))
+               _processing_rows=source_rows)
     _require_processing(cfg)
     namespace = _cache_identity(cfg)
     items = [_trim(t) for t in texts]
     out: list[list[float] | None] = [None] * len(items)
-    missing: dict[int, str] = {}
+    missing: dict[str, list[int]] = {}
     with _MEMO_LOCK:
         for i, t in enumerate(items):
             h = namespace + ':' + text_hash(t)
@@ -291,19 +267,22 @@ def _embed(texts: Sequence[str], cfg: dict[str, Any], *, purpose="query", where_
                 _MEMO[h] = v  # 命中刷新最近使用顺序
                 out[i] = v
             else:
-                missing[i] = h
+                missing.setdefault(h, []).append(i)
     batch = max(1, int(cfg.get("embedding_batch", 32)))
-    idxs = sorted(missing)
-    for start in range(0, len(idxs), batch):
-        chunk = idxs[start : start + batch]
-        vecs = _run_texts([items[i] for i in chunk], cfg)
+    hashes = list(missing)
+    for start in range(0, len(hashes), batch):
+        chunk = hashes[start : start + batch]
+        vecs = _run_texts([items[missing[h][0]] for h in chunk], cfg)
+        if len(vecs) != len(chunk) or any(not v or not all(math.isfinite(x) for x in v) for v in vecs):
+            raise EmbeddingError("invalid embedding batch")
         with _MEMO_LOCK:
-            for i, v in zip(chunk, vecs):
-                _MEMO.pop(missing[i], None)
-                _MEMO[missing[i]] = v
+            for h, v in zip(chunk, vecs):
+                _MEMO.pop(h, None)
+                _MEMO[h] = v
                 while len(_MEMO) > _MEMO_MAX_ENTRIES:
                     _MEMO.pop(next(iter(_MEMO)))
-                out[i] = v
+                for i in missing[h]:
+                    out[i] = v
     if any(v is None for v in out):  # 防御：分批逻辑写坏时宁可炸在本地
         raise EmbeddingError("分批嵌入有遗漏，内部错误")
     return out  # type: ignore[return-value]
@@ -336,18 +315,70 @@ def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
     return dot / (na * nb)
 
 
-def _memory_policy(conn, cfg, *, query=None, where_key=""):
-    """普通记忆的发布、完整性检查和旧向量匹配共用当前事务内的授权。"""
+def _unavailable(conn) -> set[int]:
+    """和召回一样，不再把被人物档案接管或已推翻的旧内容当作普通记忆。"""
+    from . import memory_manage, person_book
+    excluded = person_book.excluded(conn)
+    if memory_manage._exists(conn, "memory_revisions"):
+        revisions = [dict(r) for r in conn.execute(
+            "SELECT * FROM memories WHERE id IN (SELECT rid FROM memory_revisions WHERE kind='memories')")]
+        visible = memory_manage.reviewed(_KIND, revisions, conn=conn)
+        excluded.update({r["id"] for r in revisions} - {r["id"] for r in visible})
+    return excluded
+
+
+def _memory_policy(conn, cfg, *, query=None, where_key="", excluded=None):
+    """索引与检索只核验有效记录和既有处理授权，不按正文猜测权限。"""
     safe = permissions.safe(conn)
-    if query is not None and (private_text(query)
-                              or (safe and not _granted(conn, cfg, 'query', where_key))):
+    if query is not None and safe and not _granted(conn, cfg, 'query', where_key):
         raise ProcessingDenied("embedding processing not authorized")
+    if excluded is None:
+        excluded = _unavailable(conn)
+
     def eligible(rid, content):
-        if private_text(content):
-            return False
-        return not safe or _granted(conn, cfg, 'index', permissions.index_source(conn, rid, content))
+        return rid not in excluded and (
+            not safe or _granted(conn, cfg, 'index', permissions.index_source(conn, rid, content)))
 
     return eligible
+
+
+def _memory_since():
+    from .memory import short_recall_since
+    return short_recall_since(int(time.time() * 1000))
+
+
+def _current_source(conn, row, since):
+    current = conn.execute(
+        "SELECT content FROM memories WHERE id=? AND (kind='长期' OR (kind='短期' AND ts_ms>=?))",
+        (row["id"], since)).fetchone()
+    return current is not None and current[0] == row["content"]
+
+
+def _index_rows(conn, cfg, dual, since):
+    """维护和状态页共用同一只读快照。逐行扫描元数据，不把向量正文载入内存。"""
+    model = _cache_identity(cfg)
+    table = 'mem_vec_spaces' if dual else 'mem_vec'
+    protect_old = not dual and permissions.safe(conn)
+    excluded = _unavailable(conn)
+    eligible = _memory_policy(conn, cfg, excluded=excluded)
+    # 单空间下另一个模型占用同一槽：独立授权模式不覆盖，等待明确切换到双空间。
+    join = "AND v.model=:model" if dual else ""
+    rows = conn.execute(f"""
+        SELECT m.id, m.content, v.text_hash, v.model, v.dim, length(v.vector) AS size
+        FROM memories m LEFT JOIN {table} v ON v.kind=:kind AND v.rid=m.id {join}
+        WHERE m.kind='长期' OR (m.kind='短期' AND m.ts_ms>=:since)
+        ORDER BY m.ts_ms DESC,m.id DESC""", dict(kind=_KIND, model=model, since=since))
+    for row in rows:
+        if row["id"] in excluded:
+            continue
+        if ((protect_old and row["model"] not in (None, model))
+                or not eligible(row["id"], row["content"])):
+            yield row, "blocked"
+        elif (row["model"] == model and row["text_hash"] == text_hash(row["content"])
+              and type(row["dim"]) is int and row["dim"] > 0 and row["size"] == 4 * row["dim"]):
+            yield row, "indexed"
+        else:
+            yield row, "pending"
 
 
 def ensure_indexed(*, batch: int = 0) -> int:
@@ -360,8 +391,24 @@ def ensure_indexed(*, batch: int = 0) -> int:
 
 
 def _ensure_indexed(cfg: dict[str, Any], *, batch: int = 0) -> int:
-    """Index one batch using the enclosing operation's configuration snapshot."""
-    if not _enabled(cfg):
+    """手动补建和心跳不重复领取同一批；已有工作时交给后续心跳。"""
+    if type(batch) is not int or batch < 0:
+        raise ValueError("embedding batch must be a non-negative integer")
+    if not _INDEX_LOCK.acquire(blocking=False):
+        return 0
+    try:
+        return _index_batch(cfg, batch)
+    finally:
+        _INDEX_LOCK.release()
+
+
+def _index_current(cfg):
+    live = _config_snapshot()
+    return _enabled(live) and _cache_identity(live) == _cache_identity(cfg)
+
+
+def _index_batch(cfg, batch):
+    if not _enabled(cfg) or not _index_current(cfg):
         return 0
     model = _cache_identity(cfg)
     try:
@@ -389,34 +436,15 @@ def _ensure_indexed(cfg: dict[str, Any], *, batch: int = 0) -> int:
         db.run("DELETE FROM mem_vec WHERE model<>? AND kind=?", (model, _KIND))
 
     want = batch or max(1, int(cfg.get("embedding_batch", 32)))
-    # 长期记忆全量入索引；短期只取最近 30 天（短期本来就会被 purge）。
-    # 按稳定游标分页，已索引的新记忆不能挡住更早的长期记忆；只加载本页的 hash。
-    since = int(time.time() * 1000) - 30 * 86400_000
-    picked: list[dict[str, Any]] = []
-    cursor: tuple[int, int] | None = None
-    while len(picked) < want:
-        cursor_sql = " AND (m.ts_ms, m.id) < (?, ?)" if cursor is not None else ""
-        page = db.rows(
-            "SELECT m.id, m.ts_ms, m.content, v.text_hash FROM memories AS m "
-            f"LEFT JOIN {table} AS v ON v.kind=? AND v.rid=m.id AND v.model=? "
-            "WHERE (m.kind='长期' OR (m.kind='短期' AND m.ts_ms>=?))" + cursor_sql +
-            " ORDER BY m.ts_ms DESC, m.id DESC LIMIT 512",
-            (_KIND, model, since, *cursor) if cursor is not None else (_KIND, model, since),
-        )
-        if not page:
-            break
-        for r in page:
-            if r["text_hash"] != text_hash(str(r["content"] or "")):
-                if private_text(str(r["content"] or "")):
-                    continue  # 不让单条被排除的记忆挡住整批。
-                if safe and not dual and db.scalar('SELECT 1 FROM mem_vec WHERE kind=? AND rid=? AND model<>?', (_KIND, r['id'], model)):
-                    continue  # Preserve old vectors; explicit dual-space installation enables rebuilding.
-                if safe and not _authorized(dict(cfg, _processing_purpose='index', _processing_rows=[r])):
-                    continue
-                picked.append(r)
-                if len(picked) >= want:
+    since = _memory_since()
+    picked = []
+    with db.ro() as conn:
+        conn.execute("BEGIN")
+        for row, category in _index_rows(conn, cfg, dual, since):
+            if category == "pending":
+                picked.append({"id": row["id"], "content": row["content"]})
+                if len(picked) == want:
                     break
-        cursor = (int(page[-1]["ts_ms"]), int(page[-1]["id"]))
     try:
         vecs = _embed([str(r["content"] or "") for r in picked], cfg, purpose='index', source_rows=picked) if picked else []
     except ProcessingDenied:
@@ -426,18 +454,23 @@ def _ensure_indexed(cfg: dict[str, Any], *, batch: int = 0) -> int:
     now = int(time.time() * 1000)
     written = 0
     with db.tx() as conn:
+        if not _index_current(cfg):
+            return 0
+        since = _memory_since()
         if dual:
             building = conn.execute("SELECT building FROM mem_vec_active WHERE kind=?", (_KIND,)).fetchone()[0]
             if building != model:
                 return 0  # A newer build owns publication; discard this stale response.
-            dims = {row[0] for row in conn.execute("SELECT DISTINCT dim FROM mem_vec_spaces WHERE model=?", (model,))}
+        if vecs:
+            dims = {row[0] for row in conn.execute(
+                f"SELECT DISTINCT dim FROM {table} WHERE kind=? AND model=? AND dim>0 AND length(vector)=4*dim",
+                (_KIND, model))}
             if len(dims | {len(v) for v in vecs}) > 1:
                 raise EmbeddingError("embedding dimension changed within one identity")
         eligible = _memory_policy(conn, cfg)
         for r, v in zip(picked, vecs):
             # Do not resurrect deleted/edited input after a slow request.
-            current = conn.execute("SELECT content FROM memories WHERE id=?", (r['id'],)).fetchone()
-            if current is None or current[0] != r["content"] or not eligible(r["id"], current[0]):
+            if not _current_source(conn, r, since) or not eligible(r["id"], r["content"]):
                 continue
             conflict = 'kind, rid, model' if dual else 'kind, rid'
             conn.execute(
@@ -509,8 +542,10 @@ def _memory_vectors(query, candidates, cfg, table, where_key, *, probe=False):
         eligible = _memory_policy(conn, cfg, query=query, where_key=where_key)
         for rid, content, digest, vector in conn.execute(
             f"SELECT v.rid,m.content,v.text_hash,v.vector FROM {table} v JOIN memories m ON m.id=v.rid "
-            f"WHERE v.kind=? AND v.model=? AND v.rid IN ({marks})",
-            (_KIND, _cache_identity(cfg), *expected),
+            f"WHERE v.kind=? AND v.model=? AND v.rid IN ({marks}) "
+            "AND v.dim>0 AND length(v.vector)=v.dim*4 "
+            "AND (m.kind='长期' OR (m.kind='短期' AND m.ts_ms>=?))",
+            (_KIND, _cache_identity(cfg), *expected, _memory_since()),
         ):
             if expected[rid] != content or digest != text_hash(content) or not eligible(rid, content):
                 continue
@@ -526,12 +561,14 @@ def _semantic_scores(query, candidates, cfg, table, where_key=""):
         if not _memory_vectors(query, candidates, cfg, table, where_key, probe=True):
             return {}
         qv = _embed([query], cfg, purpose="query", where_key=where_key)[0]
+        if not enabled():
+            return {}
         vectors = _memory_vectors(query, candidates, cfg, table, where_key)
     except ProcessingDenied:
         return {}
     except Exception as exc:
-        _LAST_ERROR = f"{type(exc).__name__}: {exc}"[:300]
-        log.warning("嵌入查询失败，本轮退回关键词召回：%s", exc)
+        _LAST_ERROR = type(exc).__name__
+        log.warning("嵌入查询失败，本轮退回关键词召回：%s", _LAST_ERROR)
         return {}
     min_sim = float(cfg.get("embedding_min_sim", 0.45))
     out: dict[int, float] = {}
@@ -547,31 +584,45 @@ def _semantic_scores(query, candidates, cfg, table, where_key=""):
 # --------------------------------------------------------------------------
 
 
+def _memory_status(cfg):
+    model = _cache_identity(cfg)
+    with db.ro() as conn:
+        conn.execute("BEGIN")
+        dual = embedding_spaces.installed(conn)
+        state = conn.execute("SELECT active,building,previous FROM mem_vec_active WHERE kind=?",
+                             (_KIND,)).fetchone() if dual else None
+        total = conn.execute("SELECT count(*) FROM memories").fetchone()[0]
+        counts = dict(indexed=0, pending=0, blocked=0)
+        for _, category in _index_rows(conn, cfg, dual, _memory_since()):
+            counts[category] += 1
+    scoped = sum(counts.values())
+    mode = "restricted" if counts["blocked"] else "enabled"
+    block = dict(state=mode if _enabled(cfg) else "disabled", total=scoped, excluded=total-scoped, **counts)
+    return block, total, dual, state
+
+
 def status() -> dict[str, Any]:
+    """按当前配置模型核对有效覆盖。只读，不调用模型、建库或触发维护。"""
+    from . import knowledge_vectors, memory
     cfg = _config_snapshot()
+    coverage = {}
+    result = {"开了": _enabled(cfg), "通道": _provider(cfg), "模型": str(cfg.get("embedding_model")),
+              "最近报错": _LAST_ERROR, "short_days": memory.SHORT_RECALL_DAYS, "coverage": coverage}
     try:
-        total = int(db.scalar("SELECT COUNT(*) FROM memories", default=0) or 0)
-        with db.ro() as conn:
-            dual = embedding_spaces.installed(conn)
-            state = conn.execute("SELECT active,building,previous FROM mem_vec_active WHERE kind=?", (_KIND,)).fetchone() if dual else None
-        table = 'mem_vec_spaces' if dual else 'mem_vec'
-        indexed = int(db.scalar(f"SELECT COUNT(*) FROM {table} WHERE kind=? AND model=?",
-                               (_KIND, state[0] if state else _cache_identity(cfg)), default=0) or 0)
+        block, total, dual, state = _memory_status(cfg)
+        coverage["memory"] = block
+        result.update(记忆总数=total, 已嵌=block["indexed"], 待嵌=block["pending"], 双空间=dual,
+                      活动空间=state[0] if state else '', 构建空间=state[1] if state else '',
+                      回退空间=state[2] if state else '')
     except Exception as exc:
-        return {"开了": _enabled(cfg), "模型": str(cfg.get("embedding_model")), "错了": str(exc)[:200]}
-    return {
-        "开了": _enabled(cfg),
-        "通道": _provider(cfg),
-        "模型": str(cfg.get("embedding_model")),
-        "记忆总数": total,
-        "已嵌": indexed,
-        "待嵌": max(0, total - indexed),
-        "最近报错": _LAST_ERROR,
-        "双空间": dual,
-        "活动空间": state[0] if state else '',
-        "构建空间": state[1] if state else '',
-        "回退空间": state[2] if state else '',
-    }
+        coverage["memory"] = dict(state="error", error=type(exc).__name__)
+        result["错了"] = type(exc).__name__
+    for key, module in (("person", person_search), ("knowledge", knowledge_vectors)):
+        try:
+            coverage[key] = module.coverage(cfg)
+        except Exception as exc:
+            coverage[key] = dict(state="error", error=type(exc).__name__)
+    return result
 
 
 def selftest() -> dict[str, Any]:

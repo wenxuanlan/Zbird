@@ -44,6 +44,14 @@ class _Study:
     error: str = ''
     batch: str = ''
     coverage_keys: tuple[str, ...] = (KEY_COVERAGE,)
+    # until_ms 冻结原范围；本轮可选的上限只有在新页随请求提交后才参与核对。
+    latest_ms: int = 0
+    recent_until_ms: int = 0
+    pending_recent: bool = False
+
+    @property
+    def coverage_until_ms(self) -> int:
+        return self.recent_until_ms or self.until_ms
 
 
 _current: ContextVar[_Study | None] = ContextVar('daily_impression_study', default=None)
@@ -89,6 +97,8 @@ def _save_progress(state, remaining=None):
         return
     from .db import meta_set, tx
     coverage = dict(since=state.since_ms, until=state.until_ms, progress=state.progress)
+    if state.recent_until_ms:
+        coverage['recent_until'] = state.recent_until_ms
     if remaining is not None:
         coverage['remaining'] = remaining
     value = json.dumps(coverage)
@@ -106,6 +116,13 @@ def _save_progress(state, remaining=None):
 def mark_page_submitted(context: execution.ExecutionContext) -> None:
     state = _study(context, _READ_TOOL)
     if state is not None and state.page:
+        if state.pending_recent:
+            state.pending_recent = False
+            if not state.pending:
+                state.page = ''
+                return
+            if state.latest_ms > state.until_ms:
+                state.recent_until_ms = state.latest_ms
         state.shown.update(state.pending)
         state.reviewed_page = True
         for mid, (digest, _, offset) in state.pending.items():
@@ -129,7 +146,7 @@ def _uncovered(state):
     args = [value for key, edge in state.skip_through.items() for value in (key, *edge)]
     rows = source_rows('SELECT ' + ','.join(messages.FIELDS) + ' FROM {messages} '
                        "WHERE ts_ms>? AND ts_ms<=? AND is_bot=0 AND text<>'' " + skip_sql,
-                       (state.since_ms, state.until_ms, *args))
+                       (state.since_ms, state.coverage_until_ms, *args))
     done = set()
     for row in rows:
         key = row['id']
@@ -163,10 +180,14 @@ def _skip_through(raw: str) -> dict[str, tuple[int, int]]:
 
 def read_page(uid: str = '', before_ts_ms: int = 0, before_id: int = 0,
               message_id: str = '', offset: int = 0, where_key: str = '', skip_tail: bool = False,
-              profile_offset: int = 0) -> dict:
+              profile_offset: int = 0, window: str = 'resume') -> dict:
     state = _study(execution.current(), _READ_TOOL)
     if state is None:
         return _no('仅本次印象整理来源可以翻阅资料。')
+    if type(window) is not str or window not in ('resume', 'recent'):
+        return _no('window 请用 resume 或 recent。')
+    if window == 'recent' and not state.batch:
+        return _no('仅周期整理可选 recent。')
     if uid and (type(uid) is not str or not re.fullmatch(r'[1-9][0-9]*', uid)):
         return _no('人物请用资料中的 UID。')
     if state.uid and uid and uid != state.uid:
@@ -211,14 +232,27 @@ def read_page(uid: str = '', before_ts_ms: int = 0, before_id: int = 0,
         if state.resume and not mid:
             skip_sql += 'AND id NOT IN (SELECT value FROM json_each(?)) '
             skip_args.append(json.dumps(sorted(state.resume)))
-        rows = source_rows(
-            'SELECT ' + ','.join(messages.FIELDS) + ' FROM {messages} '
-            'WHERE ts_ms>? AND ts_ms<=? AND is_bot=0 AND text<>\'\' '
-            'AND (?=\'\' OR who_id=?) AND (?=\'\' OR where_key=?) '
-            'AND (?=0 OR (ts_ms,id)<(?,?)) AND (?=0 OR id=?) '
-            + skip_sql + 'ORDER BY ts_ms DESC,id DESC LIMIT 7',
-            (state.since_ms, state.until_ms, uid, uid, where_key, where_key,
-             before_ts_ms, before_ts_ms, before_id, mid, mid, *skip_args))
+
+        def fetch(since, until):
+            return source_rows(
+                'SELECT ' + ','.join(messages.FIELDS) + ' FROM {messages} '
+                'WHERE ts_ms>? AND ts_ms<=? AND is_bot=0 AND text<>\'\' '
+                'AND (?=\'\' OR who_id=?) AND (?=\'\' OR where_key=?) '
+                'AND (?=0 OR (ts_ms,id)<(?,?)) AND (?=0 OR id=?) '
+                + skip_sql + 'ORDER BY ts_ms DESC,id DESC LIMIT 7',
+                (since, until, uid, uid, where_key, where_key,
+                 before_ts_ms, before_ts_ms, before_id, mid, mid, *skip_args))
+
+        if mid:
+            # 已展示的消息可直接续读，切换窗口不影响分片或人物资料。
+            rows = fetch(state.since_ms, state.coverage_until_ms)
+        elif window == 'recent' and state.latest_ms > state.until_ms:
+            rows = fetch(state.until_ms, state.latest_ms)
+        else:
+            rows = fetch(state.since_ms, state.until_ms)
+            if not rows and state.recent_until_ms:
+                # 原范围读完后，默认续读已打开的新段，不自动追到本轮时间。
+                rows = fetch(state.until_ms, state.recent_until_ms)
         shown = rows[:6]
         if mid and (not shown or messages.full_hash(shown[0]) != state.shown[mid][0]
                     or offset >= len(shown[0]['text'])):
@@ -250,6 +284,7 @@ def read_page(uid: str = '', before_ts_ms: int = 0, before_id: int = 0,
                       + json.dumps(material, ensure_ascii=False))
         state.pending = {row['id']: (messages.full_hash(row), row['where_key'], offsets[row['id']]) for row in shown}
         state.pending_lengths = {row['id']: len(row['text']) for row in shown}
+        state.pending_recent = window == 'recent' and not mid
     except (OSError, RuntimeError, sqlite3.Error) as exc:
         state.error = '资料读取失败：' + type(exc).__name__
         state.page, state.pending = '', {}
@@ -260,8 +295,11 @@ def read_page(uid: str = '', before_ts_ms: int = 0, before_id: int = 0,
                                     if len(shown[0]['text']) > next_offset else '已取最后一个分片。')}
     if len(rows) > 6:
         end = shown[-1]
+        keep = ', window=recent' if window == 'recent' else ''
         return {'ok': True, 'text': f'本页 {len(shown)} 条，正文仅随本来源的下一次模型请求提供。还有资料；'
-                      f'继续用 before_ts_ms={end["ts_ms"]}, before_id={end["id"]}，保留本次 UID、会话筛选。'}
+                      f'继续用 before_ts_ms={end["ts_ms"]}, before_id={end["id"]}{keep}，保留本次 UID、会话筛选。'}
+    if window == 'recent' and state.latest_ms > state.until_ms:
+        return {'ok': True, 'text': f'本页 {len(shown)} 条，已到新材料筛选末尾。可用 window=resume 续读原范围。'}
     return {'ok': True, 'text': f'本页 {len(shown)} 条，已到本筛选范围末尾。'}
 
 
@@ -284,7 +322,7 @@ def _evidence(conn, state: _Study, ids: list[int], uid: str = ''):
         f'SELECT {",".join(messages.FIELDS)} FROM {source_sql(conn)} WHERE id IN ({marks}) ORDER BY id', ids)]
     if ([row['id'] for row in rows] != ids or len({row['where_key'] for row in rows}) != 1
         or any(row['is_bot'] or (uid and str(row['who_id']) != uid)
-               or not state.since_ms < row['ts_ms'] <= state.until_ms
+               or not state.since_ms < row['ts_ms'] <= state.coverage_until_ms
                or (row['ts_ms'], row['id']) <= state.skip_through.get(row['where_key'], (0, 0))
                or messages.full_hash(row) != state.shown[row['id']][0] for row in rows)):
         raise ValueError('evidence must be unchanged, in scope and from one original conversation')
@@ -504,7 +542,8 @@ def _routine_prompt(topics: tuple[str, ...]) -> tuple[str, str]:
         purpose += ('也可以只整理词库，不看消息。可用 association_words 的 search 查重、scan 翻页、get 核对主词与别名，'
                     '有依据时再决定是否 save；修订或删除前用 get 核对并带回原版本 expected_revision。'
                     '不自动建词，无改动也可结束。')
-    purpose += ('想看消息可用 impression_study_page，按需沿游标翻页，长消息用 message_id 和 offset=next_offset 续读。'
+    purpose += ('想看消息可用 impression_study_page：window=resume（默认）续读原范围，window=recent 先看新消息，可切回。'
+                '按需沿游标翻页，长消息用 message_id 和 offset=next_offset 续读。'
                 '可随时早停，未读部分下次接续；明确略过一条的余文可用 message_id 和 skip_tail=true。')
     return title, purpose
 
@@ -573,13 +612,18 @@ def run(uid: str = '', *, since_ms: int | None = None, batch: str = '',
             return result(False, '每日资料的会话跳过边界不合法。')
         host = main_runtime.current()
         context = execution.service_context(ACTOR, WHERE, budget=execution.ContinuousBudget(seconds=None))
-        state = _Study(context.id, uid, start, until_ms, skip, batch=batch,
+        state = _Study(context.id, uid, start, until_ms, skip, batch=batch, latest_ms=until_ms,
                        coverage_keys=coverage_keys if batch else (KEY_COVERAGE,))
         state.automatic = bool(batch) or (since_ms is not None and not uid)
         if state.automatic:
             saved = json.loads(meta_get(state.coverage_keys[0], '{}'))
             if saved.get('since') == start and start < saved['until'] <= until_ms:
                 state.until_ms = until_ms = saved['until']
+                if batch and 'recent_until' in saved:
+                    upper = saved['recent_until']
+                    if type(upper) is not int or not until_ms < upper <= state.latest_ms:
+                        return result(False, '周期整理的新材料上限不合法。')
+                    state.recent_until_ms = upper
                 state.progress = {int(k): tuple(v) for k, v in saved['progress'].items()}
                 if not batch:
                     _uncovered(state)
@@ -621,6 +665,11 @@ def run(uid: str = '', *, since_ms: int | None = None, batch: str = '',
             remaining = _uncovered(state)
             if remaining:
                 _save_progress(state, remaining)
+            elif state.recent_until_ms:
+                # 只在整段无缺口且共读进度写入成功后，向宿主返回新的完成截止。
+                state.until_ms, state.recent_until_ms = state.recent_until_ms, 0
+                _save_progress(state)
+                until_ms = state.until_ms
         except (OSError, RuntimeError, sqlite3.Error) as exc:
             if not batch:
                 raise

@@ -68,6 +68,10 @@ export function EmbeddingSettings({ 配置, 改了, renderRow, onSaveSecret }: {
           <p className="text-mute">
             通道只有两个值：cloudflare（填 Cloudflare 账户 ID + API 令牌，模型名形如 @cf/qwen/qwen3-embedding-0.6b）或 openai（填 OpenAI 兼容的根地址 + 该地址的密钥，模型名如 bge-m3）。开关打开、密钥非空，并且 cloudflare 有账户 ID 或 openai 有根地址时，向量记忆才真正启用；缺任何一项都等于没开，不会退化成纯本地向量。
           </p>
+          <p className="text-warn">
+            开启向量记忆后，系统会分批将符合条件的历史普通记忆和知识片段发送到配置的向量服务，检索时也会发送查询。
+            发送前不按关键词或号码过滤，可能包含私人内容，服务商可能按用量计费。
+          </p>
           {EMBEDDING_ROWS.filter((k) => k in 配置).map((k) => {
             const row = renderRow(k, 配置[k], 改了.includes(k));
             if (k !== 'person_embedding_enabled') return row;

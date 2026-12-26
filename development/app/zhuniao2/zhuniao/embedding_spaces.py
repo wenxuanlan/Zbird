@@ -77,6 +77,7 @@ def complete(conn: sqlite3.Connection, model: str, since: int, text_hash, *, eli
     rows = conn.execute(
         "SELECT m.id,m.content,v.text_hash FROM memories m LEFT JOIN mem_vec_spaces v "
         "ON v.kind='memories' AND v.rid=m.id AND v.model=? "
+        "AND v.dim>0 AND length(v.vector)=v.dim*4 "
         "WHERE m.kind='长期' OR (m.kind='短期' AND m.ts_ms>=?)", (model, since))
     return all(digest == text_hash(content) or not eligible(rid, content)
                for rid, content, digest in rows)

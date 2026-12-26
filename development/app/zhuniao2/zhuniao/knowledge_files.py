@@ -89,7 +89,7 @@ def _legacy_id(path: Path, value):
         return None
 
 
-def _document(path: Path, root: Path) -> tuple[dict, list[dict]]:
+def _document(path: Path, root: Path, *, resolve_legacy: bool = True) -> tuple[dict, list[dict]]:
     raw, info = _read(path)
     text = raw.decode("utf-8-sig")
     metadata = {}
@@ -119,7 +119,7 @@ def _document(path: Path, root: Path) -> tuple[dict, list[dict]]:
            "source": str(metadata.get("source") or ""), "tags": tags,
            "where_key": str(metadata.get("where_key") or ""),
            "path": str(path), "ts_ms": ts_ms,
-           "legacy_id": _legacy_id(path, metadata.get("legacy_id")),
+           "legacy_id": _legacy_id(path, metadata.get("legacy_id")) if resolve_legacy else None,
            "raw_legacy_id": metadata.get("legacy_id"), "content_hash": _digest(raw),
            "metadata_trusted": False}
     pieces = []
@@ -162,15 +162,9 @@ def _remove(conn, doc_id):
     conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))
 
 
-def sync() -> dict:
-    root = _root()
-    seen = set()
-    complete = True
-    errors = []
-    updated = 0
-    removed = 0
+def _markdown_paths(root: Path, errors: list[str]):
+    """同步和只读盘点使用同一文件范围；扫描不完整时不得据此判定删除或覆盖。"""
     def walk(folder):
-        nonlocal complete
         try:
             with os.scandir(folder) as entries:
                 entries = sorted(entries, key=lambda entry: entry.name)
@@ -186,18 +180,40 @@ def sync() -> dict:
                     elif stat.S_ISREG(info.st_mode) and path.suffix.lower() == ".md" and path.name != "目录.md":
                         yield path
                 except OSError as exc:
-                    complete = False
                     errors.append(type(exc).__name__)
         except FileNotFoundError:
             # A missing root is an empty authority; a vanished subdir is an incomplete scan.
             if folder != root:
-                complete = False
                 errors.append("FileNotFoundError")
         except OSError as exc:
-            complete = False
             errors.append(type(exc).__name__)
+    yield from walk(root)
+
+
+def chunk_hashes() -> dict[str, str]:
+    """直接核对现有文件的分片，不读写可重建的文档索引或迁移账本。"""
+    root = _root()
+    errors = []
+    hashes = {}
+    for path in _markdown_paths(root, errors):
+        try:
+            _, parts = _document(path, root, resolve_legacy=False)
+        except (OSError, ValueError):
+            raise OSError("incomplete knowledge scan") from None
+        hashes.update((part["id"], part["content_hash"]) for part in parts)
+    if errors:
+        raise OSError("incomplete knowledge scan")
+    return hashes
+
+
+def sync() -> dict:
+    root = _root()
+    seen = set()
+    errors = []
+    updated = 0
+    removed = 0
     with closing(_connect()) as conn:
-        for path in walk(root):
+        for path in _markdown_paths(root, errors):
             doc_id = _digest(path.relative_to(root).as_posix().encode("utf-8"))
             seen.add(doc_id)
             try:
@@ -213,15 +229,14 @@ def sync() -> dict:
                         (part["id"], doc_id, part["content_hash"], json.dumps(part, ensure_ascii=False)) for part in parts])
                 updated += 1
             except (OSError, ValueError, sqlite3.Error) as exc:
-                complete = False
                 errors.append(type(exc).__name__)
-        if complete:
+        if not errors:
             for row in conn.execute("SELECT id FROM documents").fetchall():
                 if row[0] not in seen:
                     with conn:
                         _remove(conn, row[0])
                     removed += 1
-    return {"complete": complete, "updated": updated, "removed": removed, "errors": errors}
+    return {"complete": not errors, "updated": updated, "removed": removed, "errors": errors}
 
 
 def _documents() -> list[dict]:

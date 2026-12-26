@@ -162,6 +162,43 @@ def test_busy_at_registration_returns_the_opportunity(clock, runtime, monkeypatc
     assert runtime.counter == 1
 
 
+def test_joint_read_can_visit_recent_then_return_to_unfinished_tail(clock, runtime, monkeypatch):
+    from catalog_helpers import schemas_by_name
+    from zhuniao import routines
+    monkeypatch.setattr(daily, "now_ms", lambda: clock[0])
+    with mp.existing_writer(db.db_path()) as conn:
+        old = message(conn, 1990, NOW - 1, text="A"*400 + "未读结尾")
+
+    def read_once(**args):
+        shown = []
+        def model(messages, **kw):
+            schema = schemas_by_name(kw["tools"])[PAGE]["function"]["parameters"]
+            assert set(schema["properties"]["window"]["enum"]) == {"resume", "recent"}
+            if not shown:
+                shown.append(None)
+                return reply(calls=[(PAGE, args)])
+            shown.extend((r["id"], r["text"]) for r in material(messages)["消息"])
+            return reply("看到了。")
+        runtime.model = study_model(model)
+        result = schedule.do_daily_impressions()
+        return result["status"], shown[1:]
+
+    assert read_once() == ("partial", [(old, "A"*400)])
+    clock[0] += daily.DAY_MS
+    recent_until = clock[0]
+    with mp.existing_writer(db.db_path()) as conn:
+        new = message(conn, 1991, clock[0]-1, text="这一天的新内容")
+    assert read_once(window="recent") == ("partial", [(new, "这一天的新内容")])
+    for key in routines._COVERAGE.values():
+        saved = json.loads(db.meta_get(key))
+        assert saved["until"] == NOW and saved["recent_until"] == recent_until
+    assert not any(r["last_success_ms"] for r in study.report()["routines"])
+    clock[0] += daily.DAY_MS
+    assert read_once(window="resume") == ("completed", [(old, "未读结尾")])
+    assert all(r["last_success_ms"] == recent_until for r in study.report()["routines"])
+    assert not any(db.meta_get(k) for k in routines._COVERAGE.values())
+
+
 def test_different_progress_resumes_only_its_own_pages(clock, runtime, monkeypatch):
     from zhuniao import routines
     monkeypatch.setattr(daily, "now_ms", lambda: clock[0])

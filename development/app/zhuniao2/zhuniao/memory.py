@@ -47,6 +47,14 @@ from .textutil import (
 
 SHORT = "短期"
 LONG = "长期"
+SHORT_RECALL_DAYS = 400
+
+
+def short_recall_since(now: int) -> int:
+    """普通召回、向量补建、覆盖检查及双空间切换共用的短期下限（含）。"""
+    return now - SHORT_RECALL_DAYS * 86_400_000
+
+
 
 # 近似重复判定阈值（骨架相似度）
 NEAR_DUP = 0.82
@@ -450,7 +458,7 @@ def _chat_memory_candidates(where_key: str, kinds=(LONG, SHORT), *, cross_chat=F
         safe = provenance.active(conn)
         scoped = daily_summaries.active(conn)
         selected = [dict(r) for r in conn.execute(f"SELECT * FROM memories WHERE kind IN ({marks}) AND "
-                    "(kind=? OR ts_ms>=?) ORDER BY ts_ms DESC", (*kinds, LONG, now_ms()-400*86400_000))]
+                    "(kind=? OR ts_ms>=?) ORDER BY ts_ms DESC", (*kinds, LONG, short_recall_since(now_ms())))]
         if LONG in kinds:
             linked = person_book.excluded(conn)
             selected = [r for r in selected if r['id'] not in linked]

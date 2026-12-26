@@ -10,6 +10,61 @@ import Focus from './Focus';
 const facts = (entries: Record<string, unknown>) => Object.entries(entries)
   .filter(([, value]) => value != null).map(([name, value]) => name + ' ' + value).join(' · ');
 
+const vectorKinds = [['memory', '普通记忆'], ['person', '人物片段'], ['knowledge', '知识片段']] as const;
+const vectorStates = {
+  enabled: ['已启用', 'ok'], disabled: ['已停用', undefined],
+  restricted: ['受限', 'warn'], error: ['读取失败', 'bad'],
+} as const;
+type VectorCoverage = {
+  state: keyof typeof vectorStates;
+  total: number; indexed: number; pending: number; excluded: number; blocked: number;
+};
+type VectorStatus = {
+  开了?: boolean; 模型?: string; 记忆总数?: number; 已嵌?: number; 待嵌?: number;
+  short_days?: number;
+  coverage?: Partial<Record<typeof vectorKinds[number][0], VectorCoverage>>;
+};
+
+const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+
+function VectorSummary({ data }: { data: VectorStatus }) {
+  const model = typeof data.模型 === 'string' ? data.模型 : undefined;
+  const all = isCount(data.记忆总数) ? data.记忆总数 : undefined;
+  if (data.coverage === undefined && data.short_days === undefined) {
+    const legacy = facts({
+      向量: typeof data.开了 === 'boolean' ? data.开了 ? '已启用' : '已停用' : undefined,
+      向量模型: model, 记忆总数: all,
+      已嵌: isCount(data.已嵌) ? data.已嵌 : undefined,
+      待嵌: isCount(data.待嵌) ? data.待嵌 : undefined,
+    });
+    return <p className="focus-meta break-all">{legacy ? '旧版统计 · ' + legacy : '向量状态不可用。'}</p>;
+  }
+  return <>
+    <p className="break-all">向量模型 {model || '未知'}</p>
+    <p className="focus-meta">记忆总数 {all ?? '未知'} · 长期不限 · 短期{isCount(data.short_days) ? `近 ${data.short_days} 天` : '范围未知'}</p>
+    <ul className="obs-rows" aria-label="向量覆盖">
+      {vectorKinds.map(([key, name]) => {
+        const item = data.coverage?.[key];
+        if (!item || !Object.hasOwn(vectorStates, item.state)) {
+          return <li key={key}>{name} <span className="focus-meta">数据不可用</span></li>;
+        }
+        const { state, total, indexed, pending, excluded, blocked } = item;
+        const [label, tone] = vectorStates[state];
+        return <li key={key}>
+          <div className="flex flex-wrap items-center gap-2">{name}<Tag tone={tone}>{label}</Tag></div>
+          {state !== 'error' && <p className="focus-meta">
+            {[total, indexed, pending, excluded, blocked].every(isCount) ? facts({
+              范围内: total, 当前模型有效: indexed,
+              [state === 'disabled' ? '重开后待补' : '待补']: pending,
+              范围外: excluded || undefined, 未授权: blocked || undefined,
+            }) : '数据不可用'}
+          </p>}
+        </li>;
+      })}
+    </ul>
+  </>;
+}
+
 const eventStatus = { pending: '待看', claimed: '已领取', seen: '已见', unknown: '是否已见未知' };
 const decision = { none: '暂不行动', continue: '继续', reschedule: '改期', close: '结束' };
 const receipt = { confirmed: '发送已确认', partial: '部分发送', unknown: '发送未确认', not_sent: '未发送' };
@@ -87,10 +142,8 @@ export default function Overview() {
   const toast = useToast();
   const { data, err, loading, reload } = useLoad(() => api.get<Record<string, any>>('/overview'), []);
   const quality = useLoad(() => api.get<Record<string, any>>('/memory/quality'), []);
-  const vec = useLoad(() => api.get<Record<string, any>>('/embedding/status'), []);
+  const vec = useLoad(() => api.get<VectorStatus>('/embedding/status'), []);
   const continuity = useLoad(() => api.get<Continuity>('/intentions/continuity'), []);
-  const vecAll = num(vec.data?.['记忆总数']);
-  const vecDone = num(vec.data?.['已嵌']);
 
   const refresh = () => { reload(); quality.reload(); vec.reload(); continuity.reload(); };
   const d = data || {};
@@ -237,8 +290,10 @@ export default function Overview() {
             <p>模型探测：{模型.ok == null ? '未知' : 模型.ok ? '上次通过' + (模型.ms != null ? ' ' + 模型.ms + ' ms' : '') : '上次未通过'}</p>
             <p className="focus-meta">{String(模型.model || '')}</p>
             {d['库'] && <p>库 {bytes(d['库'].size)} · schema v{d['库'].schema_version}</p>}
-            <p>{facts({ 工具: d['工具箱']?.['工具数'], 向量: !vec.err && vecAll ? vecDone + '/' + vecAll : undefined })}</p>
-            {vec.err ? <Err msg={vec.err} /> : vec.data && <p className="focus-meta">{facts({ 向量模型: vec.data['模型'], 待嵌: vec.data['待嵌'] })}</p>}
+            {d['工具箱']?.['工具数'] != null && <p>工具 {d['工具箱']['工具数']}</p>}
+            <hr className="bamboo my-3" />
+            {vec.err ? <Err msg="向量状态读取失败。" /> : vec.loading ? <Loading what="读向量状态" /> :
+              vec.data ? <VectorSummary data={vec.data} /> : <p className="focus-meta">向量状态不可用。</p>}
           </Card>
         </aside>
       </div>}
