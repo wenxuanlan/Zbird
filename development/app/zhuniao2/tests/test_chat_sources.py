@@ -129,7 +129,9 @@ def test_registered_adapter_through_real_filtered_loop(host):
                          是群=False, at_me=False, ts_ms=100, message_id="relay-one")
             assert adapter.submit(dict(event, where="private:101")) is None
             assert adapter.submit(event).accepted
-            await wait_for(lambda: len(host.requests) >= 2 and not host.turn.busy)
+            # 入站队列空闲不代表模型的第二次请求已返回，等查阅确认真正落库。
+            await wait_for(lambda: len(host.requests) >= 2 and not host.turn.busy
+                           and any(seen for seen, _, _ in state()))
             assert all(source == NOTICE for source, *_ in host.requests)
             wire = str(host.requests[-1][2])
             assert "RAW_REWRITE" not in wire and wire.count("CLEAN") == 1

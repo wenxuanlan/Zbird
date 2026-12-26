@@ -1,12 +1,14 @@
 # Zbird
 
-> **[竹鸟 2.7.2 · Windows x64 安装包与源码](https://github.com/wenxuanlan/Zbird/releases/tag/v2.7.2)** · [发布说明](development/RELEASE-2.7.2.md) · [使用说明](development/docs/想法与关注-技能与作品使用说明.md)
+> **[竹鸟 2.7.3 · Windows x64 安装包与源码](https://github.com/wenxuanlan/Zbird/releases/tag/v2.7.3)** · [发布说明](development/RELEASE-2.7.3.md) · [使用说明](development/docs/想法与关注-技能与作品使用说明.md)
 >
-> 源码请选择 `Zbird-2.7.2-source.zip`，用 `SHA256SUMS` 校验。自定义长期关注、每日记忆与联想词整理、QQ 主动发言修复均在本版。
+> 源码请选择 `Zbird-2.7.3-source.zip`，用 `SHA256SUMS` 校验。本版统一 QQ 与桌面私密对话的未读查阅，改进向量补建与每日整理。
 >
-> Windows 10/11 x64 请选择 `Zbird-2.7.2-Windows-x64-Setup.exe`，用同名 `.sha256` 校验。[安装说明](packaging/windows/WINDOWS.md)。按当前用户安装，程序未签名，内置 Python，不包含模型和 QQ 网关。2.7 用户目录独立，不会自动导入或覆盖 2.6 的数据。
+> Windows 10/11 x64 请选择 `Zbird-2.7.3-Windows-x64-Setup.exe`，用同名 `.sha256` 校验。[安装说明](packaging/windows/WINDOWS.md)。按当前用户安装，程序未签名，内置 Python，不包含模型和 QQ 网关。升级前退出并备份 2.7 用户目录。
 >
-> **[历史 2.6.0 · Windows x64 安装包与源码](https://github.com/wenxuanlan/Zbird/releases/tag/v2.6.0)** · [历史版本 2.5.0](https://github.com/wenxuanlan/Zbird/releases/tag/v2.5.0)
+> **升级前检查向量设置。** 启用后，历史私人内容和查询可能发送至所配向量服务并计费。不希望外发，请先在旧版关闭向量记忆。
+>
+> [历史 2.7.2](https://github.com/wenxuanlan/Zbird/releases/tag/v2.7.2) · **[历史 2.6.0 · Windows x64 安装包与源码](https://github.com/wenxuanlan/Zbird/releases/tag/v2.6.0)** · [历史版本 2.5.0](https://github.com/wenxuanlan/Zbird/releases/tag/v2.5.0)
 >
 > [源码和离线验证](development/README.md) · [桌面适配与安装包构建](packaging/windows/README.md) · [工具审查](development/docs/竹鸟2.6工具审查.md)。下文和根目录脚本只适用于历史 2.1 工程，请勿混装。
 
