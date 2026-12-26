@@ -2,7 +2,7 @@
 param([Parameter(Mandatory=$true)][string]$Build)
 $ErrorActionPreference = 'Stop'
 $buildDir = (Resolve-Path -LiteralPath $Build).Path
-$source = Join-Path $buildDir 'Zbird-2.7.2-Windows-x64-Setup.exe'
+$source = Join-Path $buildDir 'Zbird-2.7.3-Windows-x64-Setup.exe'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('ZbirdAcceptance-2.7-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $env:TEMP = $work

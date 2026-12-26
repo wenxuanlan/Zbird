@@ -156,7 +156,7 @@ async function verify() {
     const settings = (await get('zb/settings'))['竹鸟配置'];
     const plugins = await get('zb/plugins');
     const valid = document.querySelector('#root')?.innerText.length > 10 && !!window.zhuniao &&
-      (await window.zhuniao.版本()) === '2.7.2' && health['版本'] === '2.7.2' &&
+      (await window.zhuniao.版本()) === '2.7.3' && health['版本'] === '2.7.3' &&
       overview['她']['在跑'] && settings.qq_enabled === false && !settings.llm_api_key &&
       settings.work_permission_mode === 'read-only' && plugins['总数'] === 8;
     if (!valid) throw Error('UI or defaults');

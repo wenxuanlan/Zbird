@@ -1,4 +1,4 @@
-"""Assemble ONLY the v2.7.2 tag, locked upstream inputs and this Windows adapter."""
+"""Assemble ONLY the v2.7.3 tag, locked upstream inputs and this Windows adapter."""
 import hashlib
 import io
 import json
@@ -11,15 +11,15 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-COMMIT = "98efda5370144642f2a2ff12d3ace566f4a60c82"
+COMMIT = "5aa87fc231f49097804ef6c0492e99a061f80453"
 PYTHON = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"
 ELECTRON = "10a89447ef64ac5cb9f782af48ffd83734a40ae91681259d1048ca3c9e6c5da4"
 WEB = {
     "bamboo-study.svg": "0e3304e192089ce8da84b46dc63dd9b4381c904d4c310d723686d19d348a37c1",
-    "index.html": "1614456460281bd60f744d438c8d9a6cae2650177e9cd7e61c83000abfec497c",
+    "index.html": "68ed0b48890d0ecf40e3410eab4a169053195145cee9b0fb037c2ac99c5d61b7",
     "zbird.svg": "348faf5ac324368903dfc819bab239d81b3bc67a1d56bd5473ab60b14e993153",
     "assets/index-DzPolfez.css": "f098626b0eb18244be374efdcb34f06d387144a003d031444ca5824567998596",
-    "assets/index-ENypyGMB.js": "aa9132610c1044c96cdee064398e9607ca1077a673c55477f94bb57fdbcb0d7a",
+    "assets/index-Ckjtao__.js": "906b7e6afdb23c4fde3779bca2a4cc4f026d4619eab303571f1870aece0ad934",
 }
 
 
@@ -54,7 +54,7 @@ def assemble(cache, dist, build):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(ROOT), *args])
 
-    require(git("rev-parse", "v2.7.2^{commit}").decode().strip() == COMMIT, "unexpected tag")
+    require(git("rev-parse", "v2.7.3^{commit}").decode().strip() == COMMIT, "unexpected tag")
     include = ["development/app/zhuniao2/zhuniao", "development/plugins", "LICENSE",
                "THIRD_PARTY_NOTICES.md", "docs/licenses/dsh-free-search.txt", "app/web/build/icon.ico"]
     with zipfile.ZipFile(io.BytesIO(git("archive", "--format=zip", "-0", COMMIT, *include))) as src:
@@ -101,7 +101,7 @@ def assemble(cache, dist, build):
                 continue
             name = {"electron.exe": "Zbird.exe", "LICENSE": "LICENSE.electron.txt"}.get(item.filename, item.filename)
             put("desktop/" + name, el.read(item))
-    info = dict(name="zbird-desktop", productName="竹鸟", version="2.7.2", main="main.cjs")
+    info = dict(name="zbird-desktop", productName="竹鸟", version="2.7.3", main="main.cjs")
     put("desktop/resources/app/package.json", json.dumps(info).encode())
     for name in ("main.cjs", "preload.cjs"):
         put("desktop/resources/app/" + name, (HERE / name).read_bytes())

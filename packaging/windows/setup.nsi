@@ -3,24 +3,24 @@ Unicode true
 !include "x64.nsh"
 !include "FileFunc.nsh"
 !define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\Zbird-2.7"
-Name "竹鸟 Zbird 2.7.2"
-OutFile "Zbird-2.7.2-Windows-x64-Setup.exe"
+Name "竹鸟 Zbird 2.7.3"
+OutFile "Zbird-2.7.3-Windows-x64-Setup.exe"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\Zbird-2.7"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 Icon "payload\icon.ico"
 UninstallIcon "payload\icon.ico"
-VIProductVersion "2.7.2.0"
+VIProductVersion "2.7.3.0"
 VIAddVersionKey "ProductName" "竹鸟 Zbird"
-VIAddVersionKey "FileDescription" "竹鸟 Zbird 2.7.2 安装程序"
-VIAddVersionKey "FileVersion" "2.7.2"
-VIAddVersionKey "ProductVersion" "2.7.2"
+VIAddVersionKey "FileDescription" "竹鸟 Zbird 2.7.3 安装程序"
+VIAddVersionKey "FileVersion" "2.7.3"
+VIAddVersionKey "ProductVersion" "2.7.3"
 VIAddVersionKey "LegalCopyright" "Zbird contributors • MITNC-1.0"
 !define MUI_ICON "payload\icon.ico"
 !define MUI_UNICON "payload\icon.ico"
-!define MUI_WELCOMEPAGE_TITLE "安装竹鸟 2.7.2"
-!define MUI_WELCOMEPAGE_TEXT "将为当前用户安装桌面端和内置 Python 服务，不需要管理员权限。$\r$\n$\r$\n安装前请先从托盘退出正在运行的竹鸟 2.7。程序与用户数据独立存放，卸载会保留用户数据。$\r$\n$\r$\n模型和 QQ 网关不随软件提供。首次使用请在设置中配置模型。"
+!define MUI_WELCOMEPAGE_TITLE "安装竹鸟 2.7.3"
+!define MUI_WELCOMEPAGE_TEXT "将为当前用户安装桌面端和内置 Python 服务，不需要管理员权限。$\r$\n$\r$\n升级前请退出竹鸟 2.7 并备份用户目录。启用向量记忆后，历史内容和查询可能外发并计费；如不希望外发，请先在旧版关闭该功能。$\r$\n$\r$\n模型和 QQ 网关不随软件提供。首次使用请在设置中配置模型。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "payload\LICENSE"
 !insertmacro MUI_PAGE_INSTFILES
@@ -81,8 +81,8 @@ Section "竹鸟" Main
   StrCmp $Verify "yes" done
   CreateShortcut "$DESKTOP\竹鸟 2.7.lnk" "$INSTDIR\desktop\Zbird.exe" "" "$INSTDIR\icon.ico"
   CreateShortcut "$SMPROGRAMS\竹鸟 2.7.lnk" "$INSTDIR\desktop\Zbird.exe" "" "$INSTDIR\icon.ico"
-  WriteRegStr HKCU "${UninstallKey}" "DisplayName" "竹鸟 Zbird 2.7.2"
-  WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "2.7.2"
+  WriteRegStr HKCU "${UninstallKey}" "DisplayName" "竹鸟 Zbird 2.7.3"
+  WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "2.7.3"
   WriteRegStr HKCU "${UninstallKey}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKCU "${UninstallKey}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UninstallKey}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
