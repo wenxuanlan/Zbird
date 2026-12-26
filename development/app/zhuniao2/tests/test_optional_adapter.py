@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from zhuniao import browser_profile, host_commands, main_runtime, message_provenance
+from zhuniao.chat_sources import ChatSource, lookup, registered
 from zhuniao.outbound_gate import OutboundGate
 from zhuniao.service import lifecycle
 
@@ -69,6 +70,16 @@ class Adapter:
         return {"clean": self.clean}
 
 
+class ChatAdapter(Adapter):
+    def __init__(self, log, source):
+        super().__init__(log)
+        self.chat_source = source
+
+    def start(self, *, runtime, gate, on_incoming):
+        super().start(runtime=runtime, gate=gate)
+        self.incoming = on_incoming
+
+
 class QQ(Adapter):
     def client(self):
         return None
@@ -80,6 +91,109 @@ class QQ(Adapter):
 
 EVENT = {"where": "private:123", "uid": "123", "text": "本地材料", "名字": "甲",
          "是群": False, "at_me": False, "ts_ms": 10, "message_id": "m1"}
+RELAY = dict(EVENT, where="relay:123")
+
+
+def test_chat_sources_registered_before_loop_and_callbacks_scoped_to_owner(local):
+    relay = ChatSource("relay")
+    other = ChatSource("other")
+    other_event = dict(EVENT, where="other:123")
+    start_loop = local.turn.start
+
+    def start(gate, settings):
+        assert lookup(RELAY["where"]) is relay
+        assert lookup(other_event["where"]) is other
+        start_loop(gate, settings)
+
+    local.turn.start = start
+
+    class Relay(ChatAdapter):
+        def start(self, **kw):
+            super().start(**kw)
+            assert self.incoming(RELAY) is None  # STARTING
+
+        async def stop_receiving(self, *, deadline):
+            assert lookup(RELAY["where"]) is relay
+            assert self.incoming(RELAY) is None  # CLOSING
+            return await super().stop_receiving(deadline=deadline)
+
+    async def case():
+        first = Relay(local.log, relay)
+        second = ChatAdapter(local.log, other)
+        legacy = Adapter(local.log)  # 严格旧签名，不能收到 on_incoming。
+        stale = None
+        for _ in range(2):
+            owner = local.owner(adapters=(first, legacy, second))
+            await owner.start()
+            try:
+                assert legacy.gate is owner.gate
+                assert first.incoming(RELAY) == (RELAY, {})
+                assert second.incoming(other_event) == (other_event, {})
+                for rejected in (None, "relay:123", {}, EVENT, dict(EVENT, where="group:123"),
+                                 dict(EVENT, where="desktop"), dict(EVENT, where="desktop:local"), other_event):
+                    assert first.incoming(rejected) is None
+                assert second.incoming(RELAY) is None
+                if stale is not None:
+                    assert stale(RELAY) is None  # 同一来源对象重新注册也不能复活上代回调。
+                stale = first.incoming
+            finally:
+                result = await owner.stop()
+            assert result["clean"] and stale(RELAY) is None
+            assert lookup(RELAY["where"]) is lookup(other_event["where"]) is None
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("conflict", ["relay", "other"], ids=["already-registered", "same-batch"])
+def test_source_conflict_does_not_start_loop_or_release_foreign_source(local, conflict):
+    async def case():
+        foreign = ChatSource("relay")
+        with registered(foreign):
+            owner = local.owner(adapters=(ChatAdapter(local.log, ChatSource("other")),
+                                          ChatAdapter(local.log, ChatSource(conflict))))
+            with pytest.raises(ValueError):
+                await owner.start()
+            assert owner.phase == "CLEAN" and lifecycle._reserved is None
+            assert "loop.start" not in local.log and "adapter.start" not in local.log
+            assert lookup(RELAY["where"]) is foreign
+            assert lookup("other:123") is None
+    asyncio.run(case())
+
+
+def test_source_start_failure_collects_partial_adapter_and_releases_sources(local):
+    class Broken(ChatAdapter):
+        def start(self, **kw):
+            super().start(**kw)
+            assert lookup(RELAY["where"]) is self.chat_source
+            raise RuntimeError("partial chat start")
+
+    async def case():
+        broken = Broken(local.log, ChatSource("relay"))
+        owner = local.owner(adapters=(broken, ChatAdapter(local.log, ChatSource("other"))))
+        with pytest.raises(RuntimeError, match="partial chat start"):
+            await owner.start()
+        assert owner.phase == "CLEAN" and lifecycle._reserved is None
+        assert local.log.count("receive") == local.log.count("close") == 1
+        assert broken.incoming(RELAY) is None
+        assert lookup(RELAY["where"]) is lookup("other:123") is None
+    asyncio.run(case())
+
+
+def test_chat_source_retained_but_callback_closed_while_service_nonclean(local):
+    async def case():
+        relay = ChatAdapter(local.log, ChatSource("relay"))
+        pending = Adapter(local.log)
+        pending.clean = False
+        owner = local.owner(adapters=(relay, pending))
+        await owner.start()
+        try:
+            assert not (await owner.stop())["clean"]
+            assert owner.phase == "NONCLEAN" and lookup(RELAY["where"]) is relay.chat_source
+            assert relay.incoming(RELAY) is None
+        finally:
+            pending.clean = True
+            result = await owner.stop()
+        assert result["clean"] and lookup(RELAY["where"]) is None
+    asyncio.run(case())
 
 
 def test_local_service_without_qq(local):

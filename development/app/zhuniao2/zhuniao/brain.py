@@ -2460,9 +2460,10 @@ class _MainEngine:
                             res = dispatch(granted[name], args, context=context)
                         executed = True
                         if window_access and name == 'recent_chat' and res.get('ok'):
-                            if not desk.recent_views.remember(granted[name], args, res, inbox_ids):
-                                desk.window_view += str(res.get('text') or '') + '\n'
-                            res = {**res, 'text': '聊天记录按本次请求预算展示。', 'payload': None}
+                            if desk.recent_views.remember(granted[name], args, res, inbox_ids):
+                                res = {**res, 'text': '聊天记录按本次请求预算展示。', 'payload': None}
+                            else:
+                                res = {'ok': False, 'text': '查阅页未通过核对，没有展示或确认已读。'}
                     ok = res.get("ok") is True
                     if executed and self.video_history:
                         from . import video_context

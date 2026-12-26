@@ -541,23 +541,26 @@ _OMITTED = object()
 
 @register(
     "recent_chat",
-    "定向查看后本次决策会补同址新消息。桌面默认只看未读文字，QQ 默认回看。历史和已读都不是新来信。"
-    "完整读到的定向文字才记为已看，不等于已处理，不改变发言目标。跨会话总览只作预览。需附件或登记委托时优先用 chat_inbox.read 取完整来信；unfinished 查未结算。",
-    [Param("where", "string", "哪个会话（空=全部）"),
+    "查看聊天。指定地址默认只查未读，实际完整阅读才标已读。回看双方历史用 delta=false。"
+    "本次决策可补同址来信；未读不等于没答过。附件或原始收件材料用 chat_inbox.read。",
+    [Param("where", "string", "会话完整地址，见 chat_inbox.list。空为跨会话预览，不标已读"),
      Param("limit", "int", "最近几条（1–80）", default=20),
-     Param("delta", "bool", "local:desktop 默认 true 查未读，false 回看双方历史；指定 QQ 地址时 true 查本次工作中的变化。")],
+     Param("delta", "bool", "指定地址时，true 查未读并补本次查阅后的实际发言与处理变化，false 回看历史。")],
     scope="通用",
 )
 def recent_chat(where: str = "", limit: int = 20, delta=_OMITTED) -> dict[str, Any]:
-    from ..chat_windows import default_delta, is_chat, recent_page
+    from ..chat_records import recent_page
+    from ..chat_sources import is_chat
 
-    where = str(where or "")
+    if not isinstance(where, str) or (where and not is_chat(where)):
+        return {"ok": False, "text": "请用 chat_inbox.list 中已接入的会话地址。"}
     if delta is _OMITTED:
-        delta = default_delta(where)
-    if type(delta) is not bool or (delta and not is_chat(where)):
-        return {"ok": False, "text": "delta 请用布尔值；取增量时请指定 local:desktop、QQ 私聊或群聊。"}
-    n = max(1, min(80, int(limit or 20)))
-    page = recent_page(where, n, delta=delta)
+        delta = bool(where)
+    if type(delta) is not bool or (delta and not where):
+        return {"ok": False, "text": "delta 请用布尔值；取增量时请指定会话地址。"}
+    if type(limit) is not int:
+        return {"ok": False, "text": "limit 请用整数。"}
+    page = recent_page(where, max(1, min(80, limit)), delta=delta)
     return {"text": page.text, "payload": page}
 
 

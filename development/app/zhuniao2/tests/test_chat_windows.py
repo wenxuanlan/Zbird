@@ -436,7 +436,10 @@ def test_unknown_delivery_is_not_replayed_after_reopen(host, monkeypatch):
             await wait_for(lambda: db.scalar('SELECT delivery FROM chat_inbox') == 'unknown')
             assert db.one('SELECT seen,delivery FROM chat_inbox') == dict(seen=1,delivery='unknown')
             assert t.windows.history('group:51', unfinished=True)[0]['delivery'] == 'unknown'
-            assert 'TEST' in t.windows.act(dict(action='read', where='group:51'))
+            now = json.loads(t.windows.act(dict(action='read', where='group:51')))
+            assert not now['records'] and 'TEST' not in str(now)
+            history = json.loads(t.windows.act(dict(action='history', where='group:51')))
+            assert 'TEST' in str(history) and 'unknown' in str(history)
             await asyncio.sleep(.45)
             assert host.sent == [('group:51','ONE_ATTEMPT')] and len(host.requests) == 2
         finally:

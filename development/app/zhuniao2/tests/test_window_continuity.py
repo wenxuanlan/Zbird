@@ -425,7 +425,7 @@ def test_recent_uses_filtered_packets_and_verified_older_turns_only(desk):
     db.run("INSERT INTO turns(ts_ms,where_key,who,text,reply,tags) VALUES(2,?,?,?,?,?)",
            (PEER, "AUTHOR", "LEGACY", "DRAFT", '["qq_chat_input"]'))
     log(3, "SWALLOWED")
-    assert "LEGACY" in recent_page(PEER, 10).text
+    assert "LEGACY" in recent_page(PEER, 10, delta=False).text
     log(4, "ORIGINAL")
     log(5, "WAITING_FOR_FILTER")
     edited = item(PEER, text="EDITED")
@@ -441,7 +441,7 @@ def test_recent_uses_filtered_packets_and_verified_older_turns_only(desk):
         assert all(x not in page.text for x in ("DRAFT", "SWALLOWED", "ORIGINAL",
                                                 "WAITING_FOR_FILTER", "ATTACHMENT_PATH"))
         assert json.dumps(page)
-    assert "LEGACY" in recent_page(PEER, 10).text
+    assert "LEGACY" in recent_page(PEER, 10, delta=False).text
 
 
 @pytest.mark.parametrize("delay", [0, 60, None])

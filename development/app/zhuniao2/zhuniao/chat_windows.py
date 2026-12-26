@@ -10,6 +10,9 @@ import time
 from collections import OrderedDict
 
 from . import db, model_usage
+from .chat_sources import group_outcomes, is_chat, lookup
+from .chat_records import (RecentPage, _Position, _blocks, _incoming_entry, _packet, _recent_line,
+                           _row_key, _sent, _unpack, dumps, recent_page, record, with_receipts)
 
 REVIEWS = 'chat_window_reviews_v1'
 REVISIT_SECONDS = 300
@@ -66,33 +69,6 @@ class InvalidWindowCall(ValueError):
     pass
 
 
-def is_chat(where):
-    return isinstance(where, str) and (where.startswith(('group:', 'private:')) or where == 'local:desktop')
-
-
-def default_delta(where):
-    # 桌面即时查看默认查未读。QQ 的缺省行为仍是双方时间线。
-    return where == 'local:desktop'
-
-
-def dumps(data):
-    return json.dumps(data, ensure_ascii=False, separators=(',', ':'))
-
-
-def group_outcomes():
-    """Only read flags from a bounded inbox sample; never infer intent from an empty reply."""
-    import sqlite3
-    try:
-        rows = db.rows("SELECT where_key,seen,delivery FROM chat_inbox ORDER BY id DESC LIMIT 100")
-    except sqlite3.Error:  # Endpoint can be queried before the inbox exists.
-        return None
-    group = [r for r in rows if r["where_key"].startswith("group:")]
-    return dict(sample=len(rows), groups=len(group),
-                unseen=sum(not r["seen"] and not r["delivery"] for r in group),
-                no_reply=sum(r["delivery"] == "no_reply" for r in group),
-                failed=sum(r["delivery"] == "processing_failed" for r in group))
-
-
 def schema():
     return {'type': 'function', 'function': {
         'name': 'chat_inbox',
@@ -107,176 +83,6 @@ def schema():
             'minutes': {'type': 'integer', 'minimum': 1},
             'before': {'type': 'integer', 'minimum': 1}},
             'required': ['action'], 'additionalProperties': False}}}
-
-
-def _packet(item):
-    # Only the post-plugin display version. Never resurrect a replaced original via inc.text.
-    inc = item['inc']
-    media = {k: inc[k] for k in ('ts_ms', 'message_id', 'event_type', 'at_me', '引用id',
-             '图片', '图片是表情', '转发图片', '视频', '文件') if k in inc}
-    quote = inc.get('引用')
-    if isinstance(quote, dict):
-        media['引用'] = {k: quote[k] for k in ('图片', '图片是表情', '转发图片', '视频') if k in quote}
-    if '合并转发' in inc or (isinstance(quote, dict) and '合并转发' in quote):
-        media['合并转发'] = True
-    media['ts_ms'] = inc.get('ts_ms') or int(time.time() * 1000)
-    packet = dict(uid=item['uid'], name=item['name'], text=item['text'], inc=media,
-                  muted=bool(item.get('muted')), mentioned=item['mentioned'], is_group=item['is_group'])
-    ask = item['ask']
-    if item['text'] and ask.endswith(item['text']):
-        packet['prefix'] = ask[:-len(item['text'])]
-    else:
-        packet['ask'] = ask
-    return dumps(packet)
-
-
-def _unpack(row):
-    item = json.loads(row['packet'])
-    if 'prefix' in item:
-        item['ask'] = item.pop('prefix') + item['text']
-    item.update(where=row['where_key'], inbox_id=row['id'], lease=None, plan={},
-                keep=False, credential=None, trigger={'seq': row['history_id']})
-    item['inc'].update(where=item['where'], uid=item['uid'], text=item['text'])
-    return item
-
-
-def record(item, *, brief=False):
-    inc = item['inc']
-    data = dict(id=item['inbox_id'], time=inc['ts_ms'], uid=item['uid'], name=item['name'],
-                at_me=bool(inc.get('at_me')), message_id=inc.get('message_id'),
-                reply_to=inc.get('引用id'), images=len(inc.get('图片') or ()) or None,
-                quoted_images=len((inc.get('引用') or {}).get('图片') or ()) or None,
-                forwarded_images=len(inc.get('转发图片') or ()) or None,
-                content=item['ask'][:300] if brief else item['ask'])
-    return {k: v for k, v in data.items() if v not in (None, '')}
-
-
-def _blocks(records):
-    """输入已按时间排好；首次出现决定窗序，窗内保留原顺序。"""
-    groups = {}
-    for row in records:
-        groups.setdefault(row['where'], []).append({k: v for k, v in row.items() if k != 'where'})
-    return [dict(where=where, records=rows) for where, rows in groups.items()]
-
-
-def _sent(row):
-    return dict(sent_id=row['id'], time=row['ts_ms'], author='竹鸟（实际发言）', content=row['text'])
-
-
-def _row_key(row):
-    # 只有正整数表示 chat_inbox 行；流水号、旧版摘录和平台 message_id 均不能用于标已读。
-    if 'id' in row:
-        return row['id']
-    if 'sent_id' in row:
-        return ('sent', row['sent_id'])
-    return ('turn', row['turn_id'])
-
-
-class _Position(NamedTuple):
-    # 不比较 seen：本页自己的已读确认不是聊天变化。预览位置不等于读到全文。
-    processed: bool
-    delivery: str
-    preview: bool
-
-    @classmethod
-    def of(cls, row):
-        return cls(bool(row.get('processed')), row.get('delivery', ''),
-                   bool(row.get('preview') or not row.get('content')))
-
-
-class _RecentLine(NamedTuple):
-    key: int | tuple[str, int]
-    where: str
-    text: str
-    unread: bool
-    position: _Position
-
-
-class RecentPage(NamedTuple):
-    """只保存工具调用时的过滤快照。先扣已展示行，再按字符预算取页，确认时不重查正文。"""
-    where: str
-    records: tuple[_RecentLine, ...]
-    delta: bool = False
-    older: bool = False
-    clipped: bool = False
-    previewed: bool = False
-    # 查询时的收件上界只用于识别之后的来信；绝不用它批量确认已读。
-    edge: int | None = None
-
-    @property
-    def lines(self):
-        return self._tail(12000)
-
-    def _tail(self, remaining):
-        for i in range(len(self.records) - 1, -1, -1):
-            remaining -= len(self.records[i].text) + 1
-            if remaining < 0:
-                return self.records[i + 1:]
-        return self.records
-
-    @property
-    def unread(self):
-        return tuple(line.key for line in self.lines if line.unread)
-
-    @property
-    def text(self):
-        lines = self.lines
-        if not self.where:
-            return dumps(_blocks(json.loads(r.text) for r in lines))
-        body = [r.text for r in lines]
-        gaps = []
-        if self.older:
-            gaps.append('还有更早未读，可继续查阅' if self.delta and self.where == 'local:desktop'
-                        else '有更早记录在 limit 范围外，可调大 limit 回看')
-        if self.clipped or len(lines) < len(self.records):
-            gaps.append('本页篇幅不足，有行未展示，可取增量或用 chat_inbox 查阅')
-        elif self.delta and not lines:
-            body.append(dumps(dict(where=self.where, result='截至本次检查，查阅范围内没有新增。')))
-        if self.previewed or any(r.position.preview for r in lines):
-            gaps.append('有记录仅作预览，未据此确认已读；完整材料用 chat_inbox.read')
-        if gaps:
-            body.append(dumps(dict(where=self.where, 缺口='；'.join(gaps))))
-        return '\n'.join(body) or '没有额外的聊天记录。'
-
-    def changes(self, shown):
-        rows = []
-        previewed = False
-        for row in self.records:
-            prior = shown.get(row.key)
-            current = row.position
-            if prior is None or (prior.preview and not current.preview):
-                rows.append(row)
-            elif prior.processed != current.processed or prior.delivery != current.delivery:
-                # 同一行只变了结算状态，不再展开原话。
-                status = dict(where=self.where, id=row.key, processed=current.processed,
-                              delivery=current.delivery, change='处理状态变化')
-                rows.append(row._replace(text=dumps(status), unread=False))
-            elif prior.preview:
-                previewed = True
-        return self._replace(records=tuple(rows), previewed=previewed)
-
-    def without(self, ids):
-        if not ids:
-            return self
-        lines = self.lines
-        return self._replace(records=tuple(r for r in lines if r.key not in ids),
-                             clipped=self.clipped or len(lines) < len(self.records))
-
-    def followup(self):
-        # A short, immutable tail, not a live feed or a second acknowledgement.
-        rows = tuple(r._replace(unread=False) for r in self._tail(3200)
-                     if not (self.delta and r.position.preview))
-        if self.where == 'local:desktop':
-            # 后续推理可参考原话，但不重放查阅前的未读状态。
-            def recap(line):
-                if not isinstance(line.key, int):
-                    return line
-                data = json.loads(line.text)
-                data.pop('seen', None)
-                data['history'] = '上次查阅，非新增'
-                return line._replace(text=dumps(data))
-            rows = tuple(map(recap, rows))
-        return RecentPage(self.where, rows) if rows else None
 
 
 _speech_review = ContextVar('speech_review', default=None)
@@ -296,6 +102,7 @@ class RecentViews:
         self._shown: dict[int | tuple[str, int], _Position] = {}  # 无正文，不用最大 ID 推断已看。
 
         self._after: dict[str, int] = {}
+        self._sent_floor: dict[str, int] = {}
         self.refreshing = False
         self._refreshes = 0
 
@@ -322,10 +129,12 @@ class RecentViews:
         page = result.get('payload')
         if (not isinstance(page, RecentPage) or spec.handler is not media.recent_chat
                 or page.text != result.get('text') or page.where != (args.get('where') or '')
-                or page.delta != args.get('delta', default_delta(page.where))):
+                or page.delta != args.get('delta', bool(page.where))):
             return False
         if page.delta:
             page = page.changes(self._shown)
+            if args.get('delta') is True:
+                page = with_receipts(page, self._shown, self._sent_floor.get(page.where))
         self.pending[page.where] = page.without(inbox_ids)
         return True
 
@@ -342,13 +151,12 @@ class RecentViews:
         self.refreshing = False
         if not isinstance(where, str):
             return ''
-        from . import qq
-        if not qq.is_local(where):
-            kind, target = qq.split_where(where)
-            ident = qq._strict_id(target)
-            if ident is None:
-                return ''
-            where = f'{kind}:{ident}'
+        source = lookup(where)
+        if source is None:
+            return ''
+        where = source.speech_target(where)
+        if not where:
+            return ''
         if windows.awaiting_read(where):
             return '完整材料尚未呈现，先让出本次工作供查阅。'
         if where not in self.pending:
@@ -408,9 +216,9 @@ class RecentViews:
                 'update': '本次查阅后同址新增，结合前文一起判断，不必逐条回应；附件需另行查阅',
                 'tail': '上次查阅时的聊天节选，不是实时未读；后续发言以工具回执和新记录为准',
             }[kind]
-            if kind == 'query' and page.where == 'local:desktop':
-                label = ('桌面私密对话·查阅前未读；未读不代表刚到或尚未答复' if page.delta else
-                         '桌面私密对话·主动回看；已读历史与实际发言不是新来信')
+            if kind == 'query' and page.where:
+                label = ('查阅前未读及本次变化；未读不代表刚到或尚未答复' if page.delta else
+                         '主动回看；已读历史与实际发言不是新来信')
             entry = {'role': 'user', 'content': f'【{label}】\n' + page.text}
             if fits([entry]):
                 if page.unread:
@@ -439,100 +247,18 @@ class RecentViews:
                     or entry.get('role') != 'user' or not isinstance(entry.get('content'), str)
                     or not entry['content'].endswith('\n' + page.text)):
                 continue
-            if page.edge is None and page.where not in self.pending:
+            if page.edge is None:
                 continue  # 短摘录被去重后也不是新的阅读事实。
             windows.read_recent(page)
-            if page.edge is not None:
-                self._follow(page.where, page.edge)
+            if page.sent_edge is not None:
+                self._sent_floor.setdefault(page.where, page.sent_edge)
+            self._follow(page.where, page.edge)
             self._shown.update((r.key, r.position) for r in page.lines)
             if page.lines:
                 if self.tail and self.tail.where == page.where:
                     page = page._replace(records=self.tail.records + page.lines)
                 self.tail = page.followup()
         self.pending.clear()
-
-
-def _incoming_entry(row, directed, desktop_plain=()):
-    item = _unpack(row)
-    inc = item['inc']
-    data = record(item)
-    # The full material read owns attachments, local paths and their authority hints.
-    desktop = row['where_key'] == 'local:desktop'
-    plain = False
-    if desktop:
-        from .private_chat import SOURCE_NOTE
-        # 只去掉确定的来源说明。其余前缀可能携带附件、转写、引用或特殊处理信息。
-        plain = (inc.get('message_id') in desktop_plain
-                 and item['ask'] in (item['text'], SOURCE_NOTE + '\n' + item['text']))
-        data['content'] = item['text']
-        if row['seen']:
-            data['history'] = '已读历史，非新增'
-    partial = ((desktop and not plain) or item.get('muted') or '引用' in inc
-               or any(inc.get(k) for k in ('图片', '视频', '文件', '转发图片', '引用id', '合并转发')))
-    if partial:
-        data['content'] = item['text']
-        data['preview'] = '已屏蔽，仅作背景' if item.get('muted') else '仅文字预览'
-    full = directed and not partial and 0 < len(data.get('content', '')) <= 1200
-    data.update(where=row['where_key'], seen=bool(row['seen']), processed=bool(row['processed']))
-    if row['delivery']:
-        data['delivery'] = row['delivery']
-    return data['time'], row['history_id'], data, full and not row['seen']
-
-
-def _recent_line(stamp, data, available):
-    data['time'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stamp / 1000))
-    if len(data.get('content', '')) > 1200:
-        data['content'] = data['content'][:1200] + '…（节选）'
-        data['preview'] = '正文未完整展示'
-    return _RecentLine(_row_key(data), data['where'], dumps(data), available, _Position.of(data))
-
-
-def _desktop_plain(conn, where):
-    if where != 'local:desktop':
-        return ()
-    from . import private_chat
-    try:
-        return private_chat.plain_message_ids(conn)
-    except private_chat.StateError:
-        return ()  # 本地记录不可核实时只展示过滤后的预览，不据此消未读。
-
-
-def recent_page(where, limit, *, delta=None):
-    """Merge filtered inbox packets with actual sends and pre-window history."""
-    if delta is None:
-        delta = default_delta(where)
-    unread_only = where == 'local:desktop' and delta
-    scope = 'WHERE where_key=?' if where else ''
-    args = (where, limit + 1) if where else (limit,)
-    with db.ro() as conn:
-        conn.execute('BEGIN')
-        # 查未读时先过滤再限条，自己的发言和已读历史不能挤掉真正的未读行。
-        clause = scope + (' AND seen=0' if unread_only else '')
-        incoming = conn.execute(f'SELECT * FROM chat_inbox {clause} ORDER BY id DESC LIMIT ?', args).fetchall()
-        boundary = None
-        if unread_only:
-            boundary = conn.execute('SELECT COALESCE(MAX(id),0) FROM chat_inbox WHERE where_key=?',
-                                    (where,)).fetchone()[0]
-        elif is_chat(where):
-            boundary = incoming[0]['id'] if incoming else 0
-        desktop_plain = _desktop_plain(conn, where) if incoming else ()
-        entries = [_incoming_entry(row, is_chat(where), desktop_plain) for row in incoming]
-        if not unread_only:
-            # Raw text arriving before plugin/filter completion is not a second inbox.
-            history = conn.execute(f"""
-                SELECT id,ts_ms,where_key,text FROM messages
-                {scope} {'AND' if where else 'WHERE'} is_bot=1 ORDER BY ts_ms DESC,id DESC LIMIT ?""", args)
-            for row in history:
-                data = dict(_sent(row), where=row['where_key'])
-                entries.append((row['ts_ms'], row['id'], data, False))
-    if where and not unread_only and len(entries) < limit:
-        edge = json.loads(incoming[-1]['packet'])['inc']['ts_ms'] if incoming else 2**63 - 1
-        for old in ChatInbox._older_dialogue(where, edge):
-            entries.append((old['time'], 0, dict(old, where=where), False))
-    records = []
-    for stamp, _, data, available in sorted(entries, key=lambda x: x[:2], reverse=True)[:limit]:
-        records.append(_recent_line(stamp, data, available))
-    return RecentPage(where, tuple(reversed(records)), delta, older=len(entries) > limit, edge=boundary)
 
 
 class Notice:
@@ -568,7 +294,7 @@ class ChatInbox:
     def __init__(self):
         self.wake = lambda: None
         self.flush = lambda addresses: True
-        self.available = lambda where: True
+        self._available = lambda where: True
         self.live = OrderedDict()
         self.lock = RLock()
         self.paused = {}
@@ -583,8 +309,11 @@ class ChatInbox:
         self._cost = {}
         self._selection_cost = {}
 
+    def available(self, where):
+        return is_chat(where) and self._available(where)
+
     def start(self, wake, available):
-        self.wake, self.available = wake, available
+        self.wake, self._available = wake, available
         with self._cost_lock:
             self._cost.clear()
             self._selection_cost.clear()
@@ -818,21 +547,23 @@ class ChatInbox:
         pages = []
         remaining = 12000
         with self.lock, db.ro() as conn:
+            conn.execute('BEGIN')
             for where, edge in targets.items():
-                if self.awaiting_read(where):
+                source = lookup(where)
+                if source is None or not self.available(where) or self.awaiting_read(where):
                     continue  # 完整收件的原始材料与凭据仍由该次查阅领取。
                 rows = conn.execute('SELECT * FROM chat_inbox WHERE where_key=? AND id>? AND seen=0 '
                                     'ORDER BY id LIMIT 25', (where, edge))
                 lines = []
                 clipped = False
-                desktop_plain = None
+                reader = None
                 for row in rows:
                     if row['id'] in self.reserved or len(lines) == 24:
                         clipped = True
                         break
-                    if desktop_plain is None:
-                        desktop_plain = _desktop_plain(conn, where)
-                    stamp, _, data, full = _incoming_entry(row, True, desktop_plain)
+                    if reader is None:
+                        reader = source.text_reader(conn, where)
+                    stamp, _, data, full = _incoming_entry(row, reader)
                     line = _recent_line(stamp, data, full)
                     cost = len(line.text) + 1
                     if cost > remaining:
@@ -868,7 +599,7 @@ class ChatInbox:
             rows = db.rows(f'SELECT id FROM chat_inbox WHERE where_key=? AND seen=0 AND id IN ({marks})',
                            (page.where, *ids))
             if rows:
-                self.seen([r['id'] for r in rows], desktop_text=page.where == 'local:desktop')
+                self.seen([r['id'] for r in rows], read_where=page.where)
 
     def _take(self, where, *, ids=()):
         subset = ' AND id IN (' + ','.join('?' for _ in ids) + ')' if ids else ''
@@ -896,18 +627,17 @@ class ChatInbox:
                 break
         return batch
 
-    def seen(self, ids, *, desktop_text=False):
+    def seen(self, ids, *, read_where=''):
         with self.lock:
             reviews = self.reviews.copy()
             with db.tx() as conn:
                 conn.executemany("UPDATE chat_inbox SET seen=1, notified=1, delivery=CASE "
                                  "WHEN delivery='processing_failed' THEN '' ELSE delivery END WHERE id=?", [(i,) for i in ids])
-                if desktop_text:
-                    from . import private_chat
-                    marks = ','.join('?' for _ in ids)
-                    mids = conn.execute(f"SELECT json_extract(packet,'$.inc.message_id') FROM chat_inbox "
-                                        f"WHERE where_key=? AND id IN ({marks})", (private_chat.WHERE, *ids))
-                    private_chat.mark_text_seen(conn, {mid for mid, in mids})
+                if read_where:
+                    source = lookup(read_where)
+                    if source is None:
+                        raise ValueError('chat source no longer registered')
+                    source.on_text_seen(conn, read_where, ids)
                 for where, (edge, due, explicit) in self.reviews.items():
                     if edge not in ids:
                         continue
@@ -956,39 +686,6 @@ class ChatInbox:
             records.append(data)
         return records
 
-    @staticmethod
-    def _older_dialogue(where, edge):
-        """Cold start: use only filtered chat turns matched to their pre-inbox time.
-
-        Never replay turns.reply (drafts and tool logs) or select raw incoming text.
-        A changed, merged or unidentifiable old turn is not a safe timeline anchor.
-        """
-        if not where.startswith(('group:', 'private:')):
-            return []
-        from .reply_context import QQ_CHAT_TURN
-        turns = db.rows('SELECT id,ts_ms,who,text,tags FROM turns WHERE where_key=? AND ts_ms<? '
-                        'ORDER BY ts_ms DESC,id DESC LIMIT 12', (where, edge))
-        found = {}
-        for turn in turns:
-            try:
-                tags = json.loads(turn['tags'])
-            except (TypeError, ValueError):
-                continue
-            if (not isinstance(tags, list) or QQ_CHAT_TURN not in tags or not turn['text']
-                    or turn['who'] == '多人'):
-                continue
-            # Only the timestamp is imported. A match cannot turn a raw row into input.
-            match = db.rows("SELECT id,ts_ms FROM messages WHERE where_key=? AND is_bot=0 "
-                            "AND ts_ms BETWEEN ? AND ? AND text=? AND who_name=? LIMIT 2",
-                            (where, turn['ts_ms'] - 120000, turn['ts_ms'], turn['text'], turn['who']))
-            if len(match) == 1:
-                m = match[0]
-                found[m['id']] = dict(turn_id=turn['id'], time=m['ts_ms'], name=turn['who'], content=turn['text'],
-                                     history='旧版聊天摘录，不是新消息')
-                if len(found) == 4:
-                    break
-        return sorted(found.values(), key=lambda r: r['time'])
-
     def timeline(self, where, *, before=2**63 - 1, limit=12, preview=False, current_ms=None, unfinished=False):
         """Bounded two-sided history. A bot-only tail is never a conversation."""
         current = current_ms is not None
@@ -1000,7 +697,9 @@ class ChatInbox:
             if first and ((old and first['id'] == old[0]['id'])
                           or (current and not old and first['id'] == before)):
                 edge = json.loads(first['packet'])['inc']['ts_ms']
-                old = (self._older_dialogue(where, edge) + old)[-limit:]
+                source = lookup(where)
+                if source:
+                    old = (source.older_dialogue(where, edge) + old)[-limit:]
         if not old and not current:
             return []
         start = min([r['time'] for r in old] + ([current_ms] if current else []))
@@ -1070,13 +769,13 @@ class ChatInbox:
             if op == 'preview':
                 for row in records:
                     row['content'] = row['content'][:300]
-            return dumps(dict(where=where, records=records))
+            return dumps(dict(where=where, view=op, records=records))
         if op != 'read':
             return '请选择收件操作。'
         # 提醒的边界只限制提醒操作。主动阅读以工具调用时的过滤结果为准。
         items = self._take(where)
         if not items:
-            return dumps(dict(where=where, records=self.timeline(where)))
+            return dumps(dict(where=where, records=[], result='没有未读；回看用 history，核对处理结果用 unfinished。'))
         ids = tuple(i['inbox_id'] for i in items)
         if self.reserved.intersection(ids) or self.presenting.intersection(ids):
             return '这批材料正在呈现。'

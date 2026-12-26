@@ -18,7 +18,7 @@ from .. import study_runtime as study_api
 from .. import daily_summary_runtime as daily_api
 from .. import free_activity_runtime as free_api
 from .. import main_runtime as main_api
-from .ingress import Adapter, Ingress
+from .ingress import Adapter, ChatAdapter, Ingress
 from .manual import AdmissionDenied, ManualOwner, run_manual_sync
 
 _reservation_lock = threading.Lock()
@@ -32,7 +32,7 @@ class ServiceOwner(ManualOwner):
                  init_schema: Any, settings: Settings | None = None,
                  study_runtime: Any = None, daily_summary_runtime: Any = None,
                  free_activity_runtime: Any = None, qq_enabled: bool = True,
-                 adapters: tuple[Adapter, ...] = ()) -> None:
+                 adapters: tuple[Adapter | ChatAdapter, ...] = ()) -> None:
         super().__init__(gate=None)
         self.settings = settings if settings is not None else Settings()
         if type(self.settings) is not Settings:
@@ -144,6 +144,7 @@ class ServiceOwner(ManualOwner):
             if host_state.get('jobs') or host_state.get('pending'):
                 raise RuntimeError('host command jobs already live before service owner')
         await self._lifecycle_tracker.run(preflight)
+        self.ingress.register_sources()
         from .. import host_commands
         host_commands.open_admission()  # 还有未清理旧作业会抛错：宁可不启动
         self._host_commands_owned = True
@@ -185,6 +186,7 @@ class ServiceOwner(ManualOwner):
         if not got.get('ok'):
             raise RuntimeError('schedule startup failed: ' + str(got))
         self.ingress.start(runtime=self.turn_loop.main_runtime, gate=self.gate,
+                           on_incoming=self.on_incoming,
                            on_qq_incoming=self.on_qq_incoming, on_qq_request=self.on_qq_request)
         if self.phase != 'STARTING':
             raise RuntimeError('startup interrupted by shutdown')
@@ -415,6 +417,7 @@ class ServiceOwner(ManualOwner):
                      or (self.gate is not None and self.gate.snapshot()['inflight'])) and transports_clean
         self.phase = 'CLEAN' if clean else 'NONCLEAN'
         if clean:
+            self.ingress.release_sources()
             with _reservation_lock:
                 if _reserved is self:
                     _reserved = None

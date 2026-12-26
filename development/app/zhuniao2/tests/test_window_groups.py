@@ -112,7 +112,8 @@ def test_overview_groups_filtered_rows_but_does_not_advance_directed_view(zb_db)
     assert [r["content"] for r in blocks[0]["records"]] == ["FIRST", "REAL", "LAST"]
     assert state() == [(0, 0, "")] * 4
     page = read(w, views, delta=True)
-    assert all(body in page for body in ("FIRST", "REAL", "LAST"))
+    assert "FIRST" in page and "LAST" in page and "REAL" not in page
+    assert "REAL" in read(w, views, delta=False)
     assert state() == [(1, 0, ""), (0, 0, ""), (1, 0, ""), (0, 0, "")]
 
 
@@ -139,7 +140,7 @@ def test_opened_coalesces_events_and_deduplicates_by_inbox_and_actual_send_id(zb
     assert [r["content"] for r in scene["records"]] == ["SAME", "ANSWER", "SAME"]
     assert covered == {1, 2, 3, ("sent", 1)}
     sent(A, 35, "ANSWER")
-    shown, request = attach(w, views, covered=covered)
+    shown, request = attach(w, views, covered=covered, delta=False)
     assert "SAME" not in str(request) and str(request).count("ANSWER") == 1
     assert '"sent_id":2' in str(request)
     finish(w, views, shown, request)
@@ -166,8 +167,8 @@ def test_delta_keeps_holes_and_concurrent_arrivals_and_tracks_receipt_changes(zb
     assert "confirmed" in changed and all(body not in changed for body in ("HOLE", "TAIL", "LATER"))
     assert "没有新增" in read(w, views, delta=True)
     assert views.tail is None and not w.pending_read()
-    assert "TAIL" in read(w, views)  # 显式重读仍是完整页
-    assert "HOLE" in read(w, RecentViews(), delta=True)  # 不把 seen 当会话游标
+    assert "TAIL" in read(w, views, delta=False)  # 显式重读仍是完整页
+    assert "HOLE" not in read(w, RecentViews(), delta=True)  # 工作切换不复活已读消息
 
 
 def test_limited_delta_discloses_older_gap_and_only_claims_the_inspected_range(zb_db):
@@ -177,14 +178,15 @@ def test_limited_delta_discloses_older_gap_and_only_claims_the_inspected_range(z
     first = read(w, views, delta=True, limit=1)
     assert "LATEST" in first and "EARLY" not in first and "limit" in first
     next_page = read(w, views, delta=True, limit=1)
-    assert "没有新增" in next_page and "limit" in next_page and "LATEST" not in next_page
-    assert state() == [(0, 0, ""), (1, 0, "")]
-    assert "EARLY" in read(w, views, delta=True, limit=2)
+    assert "EARLY" in next_page and "LATEST" not in next_page
+    assert state() == [(1, 0, ""), (1, 0, "")]
+    assert "没有新增" in read(w, views, delta=True, limit=2)
 
 
 @pytest.mark.parametrize("failure", ["invalid", "dropped", "edited", "budget", "revoked"])
 def test_unconfirmed_snapshot_reappears_on_delta(zb_db, failure):
     w, views = ChatWindows(), RecentViews()
+    assert "没有新增" in read(w, views, A)
     receive(w, A, 10, "UNCONFIRMED")
     sent(A, 20, "RETRY_SEND")
     shown, request = attach(w, views, delta=True, fits=lambda _: failure != "budget")
@@ -225,6 +227,7 @@ def test_delta_recovers_page_overflow_but_does_not_confirm_previews(zb_db):
 
 def test_excerpt_is_not_a_read_and_does_not_repeat_on_delta(zb_db):
     w, views = ChatWindows(), RecentViews()
+    assert "没有新增" in read(w, views)
     receive(w, A, 10, "INCOMPLETE_" + "z" * 1600)
     sent(A, 20, "LONG_SEND_" + "x" * 1800)
     shown, request = attach(w, views, delta=True)
@@ -237,7 +240,7 @@ def test_excerpt_is_not_a_read_and_does_not_repeat_on_delta(zb_db):
     receipt = read(w, views, delta=True)
     assert "没有新增" in receipt and "预览" in receipt
     assert "INCOMPLETE_" not in receipt and "LONG_SEND_" not in receipt and views.tail is None
-    assert "INCOMPLETE_" in read(w, views)
+    assert "INCOMPLETE_" in read(w, views, delta=False)
     assert state() == [(0, 0, "")]
     assert "INCOMPLETE_" in w.render(A, w.take(A))
 
